@@ -1,52 +1,74 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
-@custom-variant dark (&:is(.dark *));
-
+/*
+ * DevLoop theme — PLAN decision 14.
+ *
+ * Dark only, taking the palette from the client's design concept. Defined once,
+ * here, as tokens. Never as literals in a component.
+ *
+ * The structure on top of that palette is PLAN decision 17 — Vercel-style:
+ * flat surfaces separated by 1 px hairlines, a tight radius scale, and the
+ * accent reserved for primary actions and active indicators.
+ */
 :root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-}
+  /* 8 px base. Controls land on 6 px, cards on 8 px, the dialog on 10 px. */
+  --radius: 0.5rem;
 
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  /* Ground and surfaces */
+  --background: #0d0f12;
+  --foreground: #eef1f5;
+  --card: #12151a;
+  --card-foreground: #eef1f5;
+  --popover: #12151a;
+  --popover-foreground: #eef1f5;
+
+  /* Accent */
+  --primary: #7c5cff;
+  --primary-foreground: #ffffff;
+
+  /* Raised surfaces */
+  --secondary: #1d2229;
+  --secondary-foreground: #eef1f5;
+  --muted: #171b21;
+  --muted-foreground: #959eaa;
+  --accent: #1d2229;
+  --accent-foreground: #eef1f5;
+
+  /* Status. Section 20 keeps these distinguishable by label as well as hue. */
+  --destructive: #ff6b6b;
+  --destructive-foreground: #ffffff;
+  --success: #42d981;
+  --warning: #f3c75f;
+  --info: #64a8ff;
+
+  /* Lines and focus */
+  --border: #2a3039;
+  --input: #2a3039;
+  --ring: #7c5cff;
 }
 
 @theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 2px);
+
+  /* Geist, bundled through @fontsource-variable and served from the app
+     itself. Section 23 and the CSP work in Phase 8 both rule out a webfont
+     CDN, so the fallback stack only has to cover a failed local load. */
+  --font-sans:
+    "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    sans-serif;
+  --font-mono:
+    "Geist Mono Variable", ui-monospace, "Cascadia Mono", "Segoe UI Mono",
+    monospace;
+
+  /* Chrome runs a step below the transcript: 13 px in the rail, top bar, and
+     side panel against the 14 px of `text-sm` in the centre column. */
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.25rem;
+
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -62,20 +84,34 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
+
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground font-sans;
+    /* One window, no page scroll: every scrollable region is a ScrollArea
+       inside the shell. */
+    @apply h-screen overflow-hidden;
+  }
+
+  #root {
+    @apply h-full;
+  }
+
+  /* Section 20 requires a visible focus ring; the dark ground makes the
+     browser default hard to see. */
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
   }
 }

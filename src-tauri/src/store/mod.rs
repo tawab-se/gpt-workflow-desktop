@@ -1,0 +1,80 @@
+//! SQLite access. AGENTS.md section 4: the only module that talks to the database.
+//!
+//! The frontend issues no SQL. It calls typed IPC commands, which call this
+//! module. Section 22's minimum-capability rule is what makes that mandatory
+//! rather than stylistic.
+
+pub mod logs;
+pub mod settings;
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+
+/// Ordered schema versions. Phase 0 ships one; later phases append.
+const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../../migrations/0001_initial.sql"))];
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("the database lock was poisoned by a panic in another thread")]
+    Poisoned,
+
+    #[error("setting `{key}` holds `{value}`, which is not valid for its type")]
+    MalformedSetting { key: String, value: String },
+}
+
+/// Owns the single connection. Held in Tauri managed state.
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        prepare(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Run a unit of work against the connection.
+    pub fn with<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        let guard = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        f(&guard)
+    }
+}
+
+fn prepare(conn: &Connection) -> Result<(), StoreError> {
+    // `journal_mode` returns the resulting mode, so it must be queried rather
+    // than executed. An in-memory database answers "memory" and that is fine.
+    let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    migrate(conn)
+}
+
+/// Apply every migration newer than the recorded `user_version`.
+///
+/// Each migration is written to be idempotent, so a partially applied version
+/// re-runs safely.
+fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    for (version, sql) in MIGRATIONS {
+        if *version > current {
+            conn.execute_batch(sql)?;
+            conn.pragma_update(None, "user_version", *version)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn schema_version(conn: &Connection) -> Result<u32, StoreError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}

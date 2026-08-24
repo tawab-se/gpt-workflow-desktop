@@ -1,3 +1,5 @@
+//! Typed round-trip proving the IPC bridge pattern.
+
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -7,8 +9,8 @@ pub struct AppInfo {
     pub tauri_version: String,
 }
 
-/// Typed round-trip: frontend calls this and gets back a strongly-typed
-/// struct (not a loose JSON blob), proving the IPC bridge pattern.
+/// The frontend gets a strongly-typed struct, not a loose JSON blob. Every
+/// other command follows this shape.
 #[tauri::command]
 pub fn get_app_info(app: tauri::AppHandle) -> AppInfo {
     let package_info = app.package_info();

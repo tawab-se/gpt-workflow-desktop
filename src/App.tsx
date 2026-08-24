@@ -1,124 +1,64 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef } from "react";
+
+import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { getAppInfo, setApiKey, hasApiKey, clearApiKey, type AppInfo } from "@/lib/ipc";
-import { getSetting, setSetting } from "@/lib/settings";
+import { useAppStore } from "@/store/useAppStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
 
-const LAUNCH_COUNT_KEY = "launch_count";
-
+/**
+ * Load the app store, then render the shell.
+ *
+ * The shell itself is `components/layout/AppShell`. Everything App does is the
+ * one thing that has to happen before there is anything to render: read the
+ * backend's state, and seed the layout from the `ui` settings group so the
+ * window comes back the way it was left.
+ */
 function App() {
-  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
-  const [launchCount, setLaunchCount] = useState<number | null>(null);
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [keyStored, setKeyStored] = useState<boolean | null>(null);
-  const [status, setStatus] = useState("");
+  const phase = useAppStore((s) => s.phase);
+  const error = useAppStore((s) => s.error);
+  const settings = useAppStore((s) => s.settings);
+  const load = useAppStore((s) => s.load);
+  const hydrate = useLayoutStore((s) => s.hydrate);
+
+  const hydrated = useRef(false);
 
   useEffect(() => {
-    getAppInfo().then(setAppInfo);
-    hasApiKey().then(setKeyStored);
+    void load();
+  }, [load]);
 
-    (async () => {
-      const current = await getSetting(LAUNCH_COUNT_KEY);
-      const next = (current ? parseInt(current, 10) : 0) + 1;
-      await setSetting(LAUNCH_COUNT_KEY, String(next));
-      setLaunchCount(next);
-    })();
-  }, []);
+  // Once, on the first settings we see. Later saves come from the layout store
+  // itself; re-hydrating from them would fight whatever the user is dragging.
+  useEffect(() => {
+    if (!settings || hydrated.current) return;
+    hydrated.current = true;
+    hydrate(settings.ui);
+  }, [settings, hydrate]);
 
-  async function handleSaveKey() {
-    if (!apiKeyInput.trim()) return;
-    await setApiKey(apiKeyInput.trim());
-    setApiKeyInput("");
-    setKeyStored(true);
-    setStatus("API key stored in the OS credential manager.");
+  if (phase === "loading") {
+    return (
+      <div className="bg-background text-muted-foreground grid h-full place-items-center text-ui">
+        Loading…
+      </div>
+    );
   }
 
-  async function handleClearKey() {
-    await clearApiKey();
-    setKeyStored(false);
-    setStatus("API key cleared.");
-  }
-
-  return (
-    <main className="min-h-screen bg-background text-foreground p-8 flex flex-col items-center gap-6">
-      <h1 className="text-2xl font-semibold">gpt-workflow-desktop</h1>
-
-      <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>App Info (typed IPC round-trip)</CardTitle>
-          <CardDescription>
-            Fetched from Rust via <code>get_app_info</code>
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="text-sm space-y-1">
-          {appInfo ? (
-            <>
-              <p>Name: {appInfo.name}</p>
-              <p>Version: {appInfo.version}</p>
-              <p>Tauri: {appInfo.tauriVersion}</p>
-            </>
-          ) : (
-            <p>Loading…</p>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>Persisted setting</CardTitle>
-          <CardDescription>Stored in SQLite, survives restart</CardDescription>
-        </CardHeader>
-        <CardContent className="text-sm">
-          {launchCount !== null ? (
-            <p>This app has been launched {launchCount} time(s).</p>
-          ) : (
-            <p>Loading…</p>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>API key</CardTitle>
-          <CardDescription>
-            Stored via the OS credential manager (Windows Credential Manager on
-            Windows). The value never returns to this window.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <p className="text-sm">
-            Status:{" "}
-            {keyStored === null ? "checking…" : keyStored ? "key stored" : "no key stored"}
+  if (phase === "error") {
+    return (
+      <div className="bg-background grid h-full place-items-center px-6">
+        <div className="max-w-md space-y-3 text-center">
+          <p className="text-foreground font-medium">
+            DevLoop could not start cleanly
           </p>
-          <div className="space-y-1">
-            <Label htmlFor="api-key">API key</Label>
-            <Input
-              id="api-key"
-              type="password"
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder="sk-..."
-            />
-          </div>
-          <div className="flex gap-2">
-            <Button onClick={handleSaveKey}>Save key</Button>
-            <Button variant="outline" onClick={handleClearKey}>
-              Clear key
-            </Button>
-          </div>
-          {status && <p className="text-sm text-muted-foreground">{status}</p>}
-        </CardContent>
-      </Card>
-    </main>
-  );
+          <p className="text-muted-foreground text-ui">{error}</p>
+          <Button size="sm" onClick={() => void load()}>
+            Try again
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return <AppShell />;
 }
 
 export default App;

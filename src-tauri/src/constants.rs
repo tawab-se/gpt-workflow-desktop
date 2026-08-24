@@ -1,0 +1,62 @@
+//! Every limit and default in AGENTS.md section 14, in one place.
+//!
+//! Section 26 requires exactly one constants module per side; `src/lib/constants.ts`
+//! is the frontend mirror. All thirteen guards are defined here even though the
+//! Basic settings tier will not surface all of them (PLAN decision 12) — enforcement
+//! lives in the Runner and is independent of what the UI chooses to show.
+
+/// Section 14 guards.
+///
+/// A limit of 0 is valid and means "apply, run the pipeline, never repair",
+/// which is why this is unsigned rather than signed with a sentinel.
+pub const MAX_REPAIR_ATTEMPTS: u32 = 3;
+pub const RUN_BUDGET_USD: f64 = 2.00;
+pub const DAILY_BUDGET_USD: f64 = 20.00;
+pub const MAX_EXCERPT_CHARS: usize = 12_000;
+pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
+pub const START_TIMEOUT_SECONDS: u64 = 120;
+pub const TEST_TIMEOUT_SECONDS: u64 = 600;
+pub const READINESS_TIMEOUT_SECONDS: u64 = 60;
+pub const MAX_CONTEXT_FILES: usize = 20;
+pub const MAX_CONTEXT_TOKENS: usize = 24_000;
+pub const MAX_MAP_TOKENS: usize = 2_000;
+pub const MAX_SEARCH_RESULTS: usize = 40;
+pub const DISCOVERY_TIMEOUT_SECONDS: u64 = 15;
+
+/// Application identity. Section 21 fixes the keyring service name.
+pub const APP_DIR_NAME: &str = "DevLoop";
+pub const DB_FILE_NAME: &str = "devloop.db";
+pub const KEYRING_SERVICE: &str = "DevLoop";
+
+/// Section 16: the model name is never hardcoded, but the endpoint has a
+/// sensible default the user can change.
+pub const DEFAULT_PROVIDER_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_PROVIDER_ACCOUNT: &str = "openai";
+
+/// Chrome geometry for the section 20 layout, in CSS pixels.
+///
+/// The defaults seed a fresh `settings` table and the bounds are what
+/// `update_settings` validates a persisted layout against, so they live here
+/// rather than in the layout store. `src/lib/constants.ts` mirrors them and
+/// adds the two the backend never needs.
+pub const RAIL_WIDTH_DEFAULT: i64 = 240;
+pub const RAIL_WIDTH_MIN: i64 = 180;
+pub const RAIL_WIDTH_MAX: i64 = 360;
+pub const PANEL_WIDTH_DEFAULT: i64 = 480;
+pub const PANEL_WIDTH_MIN: i64 = 280;
+pub const PANEL_WIDTH_MAX: i64 = 720;
+
+/// The side panel tabs of section 20, in order. Also the accepted values of
+/// the persisted `ui_panel_tab` setting.
+pub const PANEL_TABS: [&str; 4] = ["files", "diff", "runs", "logs"];
+
+/// Ceiling on how many activity-log rows one `get_logs` call may return.
+/// Section 13's spirit: never hand the UI an unbounded result set.
+pub const MAX_LOG_ROWS: u32 = 500;
+
+/// Section 12 default shell, `cfg`-gated per PLAN decision 10 so Phase 5 has a
+/// boundary to build against rather than a hardcode to unpick.
+#[cfg(windows)]
+pub const DEFAULT_SHELL: &str = "powershell";
+#[cfg(not(windows))]
+pub const DEFAULT_SHELL: &str = "sh";

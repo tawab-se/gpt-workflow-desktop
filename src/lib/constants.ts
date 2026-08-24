@@ -1,0 +1,47 @@
+/**
+ * Frontend mirror of `src-tauri/src/constants.rs`.
+ *
+ * AGENTS.md section 26 requires exactly one constants module per side. These
+ * values are for display only — every guard is enforced in the Runner, never
+ * in the UI (section 14).
+ */
+
+/** Section 14 guards. */
+export const MAX_REPAIR_ATTEMPTS = 3;
+export const RUN_BUDGET_USD = 2.0;
+export const DAILY_BUDGET_USD = 20.0;
+export const MAX_EXCERPT_CHARS = 12_000;
+export const BUILD_TIMEOUT_SECONDS = 600;
+export const START_TIMEOUT_SECONDS = 120;
+export const TEST_TIMEOUT_SECONDS = 600;
+export const READINESS_TIMEOUT_SECONDS = 60;
+export const MAX_CONTEXT_FILES = 20;
+export const MAX_CONTEXT_TOKENS = 24_000;
+export const MAX_MAP_TOKENS = 2_000;
+export const MAX_SEARCH_RESULTS = 40;
+export const DISCOVERY_TIMEOUT_SECONDS = 15;
+
+/** Section 16: the endpoint has a default, the model name never does. */
+export const DEFAULT_PROVIDER_BASE_URL = "https://api.openai.com/v1";
+
+/**
+ * Chrome geometry for the section 20 layout, in CSS pixels.
+ *
+ * The first six mirror `constants.rs`, because `update_settings` validates a
+ * persisted layout against them. The last two are frontend-only: the backend
+ * stores no collapsed width and never needs the centre column's floor.
+ */
+export const RAIL_WIDTH_DEFAULT = 240;
+export const RAIL_WIDTH_MIN = 180;
+export const RAIL_WIDTH_MAX = 360;
+export const PANEL_WIDTH_DEFAULT = 480;
+export const PANEL_WIDTH_MIN = 280;
+export const PANEL_WIDTH_MAX = 720;
+export const RAIL_COLLAPSED_WIDTH = 48;
+export const CENTRE_WIDTH_MIN = 320;
+
+/** How long a layout change sits before it is written to SQLite. */
+export const LAYOUT_PERSIST_DEBOUNCE_MS = 300;
+
+/** Rows the Logs tab asks for. `get_logs` clamps to its own ceiling. */
+export const LOG_PAGE_SIZE = 200;

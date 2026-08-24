@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    gpt_workflow_desktop_lib::run()
+    devloop_lib::run()
 }
