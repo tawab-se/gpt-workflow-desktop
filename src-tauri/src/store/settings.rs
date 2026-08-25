@@ -15,6 +15,7 @@ use crate::constants::{
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
 const KEY_MODEL: &str = "model";
 const KEY_LAUNCH_COUNT: &str = "launch_count";
+const KEY_ACTIVE_PROJECT_ID: &str = "active_project_id";
 const KEY_UI_RAIL_COLLAPSED: &str = "ui_rail_collapsed";
 const KEY_UI_PANEL_OPEN: &str = "ui_panel_open";
 const KEY_UI_PANEL_TAB: &str = "ui_panel_tab";
@@ -32,6 +33,9 @@ pub struct Settings {
     /// Section 16 forbids hardcoding a model name, so this starts empty and the
     /// user supplies it. Phase 2 replaces free text with a fetched list.
     pub model: String,
+    /// Phase 1 (W5): which project the app reopens to. `None` until a project
+    /// has been registered and selected at least once.
+    pub active_project_id: Option<i64>,
     pub ui: UiSettings,
 }
 
@@ -40,6 +44,7 @@ impl Default for Settings {
         Self {
             provider_base_url: DEFAULT_PROVIDER_BASE_URL.to_owned(),
             model: String::new(),
+            active_project_id: None,
             ui: UiSettings::default(),
         }
     }
@@ -79,6 +84,7 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
     Ok(Settings {
         provider_base_url: read(conn, KEY_PROVIDER_BASE_URL)?.unwrap_or(defaults.provider_base_url),
         model: read(conn, KEY_MODEL)?.unwrap_or(defaults.model),
+        active_project_id: read_i64(conn, KEY_ACTIVE_PROJECT_ID)?,
         ui: UiSettings {
             rail_collapsed: read_bool(conn, KEY_UI_RAIL_COLLAPSED)?
                 .unwrap_or(defaults.ui.rail_collapsed),
@@ -93,6 +99,11 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
 pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> {
     write(conn, KEY_PROVIDER_BASE_URL, &settings.provider_base_url)?;
     write(conn, KEY_MODEL, &settings.model)?;
+
+    match settings.active_project_id {
+        Some(id) => write(conn, KEY_ACTIVE_PROJECT_ID, &id.to_string())?,
+        None => delete(conn, KEY_ACTIVE_PROJECT_ID)?,
+    }
 
     let ui = &settings.ui;
     write(conn, KEY_UI_RAIL_COLLAPSED, bool_to_str(ui.rail_collapsed))?;
@@ -176,5 +187,10 @@ fn write(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [key, value],
     )?;
+    Ok(())
+}
+
+fn delete(conn: &Connection, key: &str) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
 }

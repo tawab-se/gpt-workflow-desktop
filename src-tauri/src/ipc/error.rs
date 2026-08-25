@@ -6,6 +6,7 @@
 
 use serde::{Serialize, Serializer};
 
+use crate::model::ModelError;
 use crate::platform::PlatformError;
 use crate::secrets::SecretError;
 use crate::store::StoreError;
@@ -25,7 +26,22 @@ pub enum IpcError {
     Opener(#[from] tauri_plugin_opener::Error),
 
     #[error("{0}")]
+    Model(#[from] ModelError),
+
+    #[error("{0}")]
     InvalidInput(String),
+
+    #[error("{0} was not found")]
+    NotFound(String),
+
+    #[error("{0}")]
+    PathRejected(String),
+
+    /// W3: "refuses a `pin` that the denylist matches, with code `denylisted`
+    /// and the pattern in the message." A dedicated variant rather than
+    /// `InvalidInput`, because the phase file names this exact code.
+    #[error("{0}")]
+    Denylisted(String),
 }
 
 impl IpcError {
@@ -37,7 +53,11 @@ impl IpcError {
             IpcError::Secrets(_) => "credential_store_error",
             IpcError::Platform(_) => "platform_error",
             IpcError::Opener(_) => "opener_error",
+            IpcError::Model(_) => "model_error",
             IpcError::InvalidInput(_) => "invalid_input",
+            IpcError::NotFound(_) => "not_found",
+            IpcError::PathRejected(_) => "path_rejected",
+            IpcError::Denylisted(_) => "denylisted",
         }
     }
 }

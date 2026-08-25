@@ -122,3 +122,21 @@ pub fn clear_api_key(account: &str) -> Result<(), SecretError> {
         Err(e) => Err(e.into()),
     }
 }
+
+/// Read the key value for an outbound provider request.
+///
+/// Deliberately not a `#[tauri::command]` and not exported from `ipc/` —
+/// section 21 forbids a `get_api_key` command reaching the frontend, not
+/// Rust-internal code reading its own keyring entry to build a request. The
+/// caller (`model::openai`) reads this immediately before the HTTP call and
+/// does not hold it in a struct that could be logged.
+pub fn read_api_key(account: &str) -> Result<Option<String>, SecretError> {
+    match entry(account)?.get_password() {
+        Ok(key) => {
+            register_secret(&key);
+            Ok(Some(key))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}

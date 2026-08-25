@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { FileText, GitCompare, PlayCircle, RefreshCw, ScrollText } from "lucide-react";
+import { PlayCircle, RefreshCw, ScrollText } from "lucide-react";
 
+import { FilesTab } from "@/components/context/FilesTab";
+import { DiffPanel } from "@/components/diff/DiffPanel";
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +17,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { LOG_PAGE_SIZE } from "@/lib/constants";
 import * as ipc from "@/lib/ipc";
+import { useChatStore } from "@/store/useChatStore";
 import { useLayoutStore, type PanelTab } from "@/store/useLayoutStore";
 
 /**
@@ -28,6 +31,16 @@ import { useLayoutStore, type PanelTab } from "@/store/useLayoutStore";
 export function SidePanel() {
   const panelTab = useLayoutStore((s) => s.panelTab);
   const setPanelTab = useLayoutStore((s) => s.setPanelTab);
+
+  // `context_selections` rows are keyed to the user message that triggered
+  // resolution (`send_message`'s `user_message.id`), so "Last sent" reads
+  // the most recent `user` row, not the assistant reply it produced.
+  const latestUserMessageId = useChatStore((s) => {
+    for (let i = s.messages.length - 1; i >= 0; i -= 1) {
+      if (s.messages[i].role === "user") return s.messages[i].id;
+    }
+    return undefined;
+  });
 
   return (
     <Tabs
@@ -43,19 +56,11 @@ export function SidePanel() {
       </TabsList>
 
       <TabsContent value="files">
-        <EmptyState
-          icon={FileText}
-          title="No files in context"
-          description="Files sent with the next message will appear here"
-        />
+        <FilesTab latestMessageId={latestUserMessageId} />
       </TabsContent>
 
       <TabsContent value="diff">
-        <EmptyState
-          icon={GitCompare}
-          title="Nothing to review"
-          description="No proposed change to review"
-        />
+        <DiffPanel />
       </TabsContent>
 
       <TabsContent value="runs">

@@ -1,68 +1,102 @@
-import { FolderPlus, MessageSquare } from "lucide-react";
+import { useEffect, useState } from "react";
+import { FolderPlus, MessagesSquare } from "lucide-react";
 
+import { AddProjectDialog } from "@/components/projects/AddProjectDialog";
 import { EmptyState } from "@/components/layout/EmptyState";
+import { Composer } from "@/components/chat/Composer";
+import { Transcript } from "@/components/chat/Transcript";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
 import { useAppStore } from "@/store/useAppStore";
 import { useActiveProject } from "@/store/useProjectStore";
+import { useChatStore } from "@/store/useChatStore";
 
 /**
- * Where the transcript goes (AGENTS.md section 20). Until Phase 2 it is one
- * empty state and a disabled composer, which is the honest rendering of a
- * chat column with no provider behind it.
+ * The chat column (AGENTS.md section 20, phase-2-chat-and-diff.md W5).
+ *
+ * Three states short of "chatting": no project, a project with no
+ * conversation selected yet, and a conversation loading or empty (handled
+ * inside `Transcript`) — each gets its own empty state per section 20.
  */
 export function CentreColumn() {
   const project = useActiveProject();
-  const appInfo = useAppStore((s) => s.appInfo);
-  const launchCount = useAppStore((s) => s.launchCount);
+  const settings = useAppStore((s) => s.settings);
+  const keyStored = useAppStore((s) => s.keyStored);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+
+  const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const messages = useChatStore((s) => s.messages);
+  const streamingMessageId = useChatStore((s) => s.streamingMessageId);
+  const loadingMessages = useChatStore((s) => s.loadingMessages);
+  const newConversation = useChatStore((s) => s.newConversation);
+  const send = useChatStore((s) => s.send);
+  const cancel = useChatStore((s) => s.cancel);
+
+  // Switching projects invalidates whatever conversation was showing —
+  // there is no cross-project conversation id to keep alive.
+  useEffect(() => {
+    if (!project) useChatStore.getState().clear();
+  }, [project]);
+
+  if (!project) {
+    return (
+      <section className="flex h-full min-w-0 flex-col">
+        <EmptyState
+          icon={FolderPlus}
+          title="Add a project to begin"
+          description="DevLoop works against a local project directory. Point it at one and the chat, the diff, and the run loop all follow."
+          action={
+            <Button size="sm" onClick={() => setAddProjectOpen(true)}>
+              <FolderPlus className="size-4" strokeWidth={1.5} />
+              Add project
+            </Button>
+          }
+        />
+        <AddProjectDialog open={addProjectOpen} onOpenChange={setAddProjectOpen} />
+      </section>
+    );
+  }
+
+  if (activeConversationId === null) {
+    return (
+      <section className="flex h-full min-w-0 flex-col">
+        <EmptyState
+          icon={MessagesSquare}
+          title={project.name}
+          description="Start a conversation to ask for a change. DevLoop proposes it as a reviewable diff — nothing is written until you click Apply."
+          action={
+            <Button size="sm" onClick={() => void newConversation(project.id)}>
+              <MessagesSquare className="size-4" strokeWidth={1.5} />
+              New conversation
+            </Button>
+          }
+        />
+      </section>
+    );
+  }
+
+  const disabledReason = !keyStored
+    ? "Add an API key in Settings"
+    : !settings?.model
+      ? "Choose a model in Settings"
+      : null;
 
   return (
     <section className="flex h-full min-w-0 flex-col">
       <div className="min-h-0 flex-1">
-        {project ? (
-          <EmptyState
-            icon={MessageSquare}
-            title={project.name}
-            description="Ask for a change and DevLoop will propose it as a reviewable diff. Nothing is written until you click Apply."
-          />
-        ) : (
-          <EmptyState
-            icon={FolderPlus}
-            title="Add a project to begin"
-            description="DevLoop works against a local project directory. Point it at one and the chat, the diff, and the run loop all follow."
-            action={
-              <Button
-                size="sm"
-                disabled
-                title="Available after projects land in Phase 1"
-              >
-                <FolderPlus className="size-4" strokeWidth={1.5} />
-                Add project
-              </Button>
-            }
-          />
-        )}
+        <Transcript
+          messages={messages}
+          streamingMessageId={streamingMessageId}
+          loading={loadingMessages}
+        />
       </div>
 
-      <div className="border-border shrink-0 border-t p-3">
-        <div className="mx-auto max-w-3xl space-y-2">
-          <Textarea
-            disabled
-            rows={3}
-            placeholder="Chat arrives with the provider in Phase 2"
-            aria-label="Message"
-          />
-          {/* The Phase 0 round-trip still has somewhere to show itself: the
-              version and launch count come from `get_app_info` and
-              `get_launch_count`, so a broken IPC bridge is visible here
-              without opening Settings. */}
-          <p className="text-muted-foreground text-center font-mono text-[11px]">
-            {appInfo ? `${appInfo.name} v${appInfo.version}` : "DevLoop"}
-            {" · "}
-            {launchCount === null ? "—" : `${launchCount} launches`}
-          </p>
-        </div>
-      </div>
+      <Composer
+        model={settings?.model ?? ""}
+        isStreaming={streamingMessageId !== null}
+        disabledReason={disabledReason}
+        onSend={(content) => void send(project.id, content)}
+        onStop={() => void cancel()}
+      />
     </section>
   );
 }

@@ -1,0 +1,287 @@
+//! OpenAI Chat Completions, and anything that speaks the same API (Azure
+//! OpenAI, OpenRouter, local servers) via a user-set base URL. Decision C1:
+//! Chat Completions rather than the Responses API, because it is the surface
+//! every "OpenAI-compatible" endpoint actually implements.
+
+use std::time::Duration;
+
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ChatRequest, ModelError, Provider, Sink, Usage};
+use crate::secrets;
+use crate::store::messages::Role;
+
+const MAX_RETRIES: u32 = 3;
+
+pub struct OpenAiProvider {
+    client: reqwest::Client,
+    /// The keyring account name (`constants::DEFAULT_PROVIDER_ACCOUNT` today;
+    /// a second provider would pass its own).
+    account: String,
+}
+
+impl OpenAiProvider {
+    pub fn new(account: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            account: account.into(),
+        }
+    }
+
+    fn api_key(&self) -> Result<String, ModelError> {
+        secrets::read_api_key(&self.account)
+            .map_err(|e| ModelError::Provider(e.to_string()))?
+            .ok_or(ModelError::MissingApiKey)
+    }
+}
+
+impl Provider for OpenAiProvider {
+    async fn list_models(&self, base_url: &str) -> Result<Vec<String>, ModelError> {
+        let key = self.api_key()?;
+        let url = join_url(base_url, "models")?;
+
+        let resp = self.client.get(&url).bearer_auth(&key).send().await?;
+
+        if !resp.status().is_success() {
+            return Err(provider_error(
+                resp.status(),
+                &resp.text().await.unwrap_or_default(),
+            ));
+        }
+
+        let body: ModelsResponse = resp
+            .json()
+            .await
+            .map_err(|e| ModelError::Parse(e.to_string()))?;
+
+        let mut ids: Vec<String> = body.data.into_iter().map(|m| m.id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    async fn stream_chat(
+        &self,
+        req: &ChatRequest,
+        sink: &mut dyn Sink,
+    ) -> Result<Usage, ModelError> {
+        let key = self.api_key()?;
+        let url = join_url(&req.base_url, "chat/completions")?;
+        let body = build_request_body(req);
+
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .post(&url)
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .await?;
+
+            let status = resp.status();
+            if status.is_success() {
+                return consume_stream(resp, sink).await;
+            }
+
+            let text = resp.text().await.unwrap_or_default();
+            let retryable = status.as_u16() == 429 || status.is_server_error();
+            if retryable && attempt < MAX_RETRIES {
+                let backoff = Duration::from_millis(500 * 2u64.pow(attempt - 1));
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            return Err(provider_error(status, &text));
+        }
+    }
+}
+
+/// Reads the SSE stream, forwarding each delta to `sink` and returning the
+/// usage object from the final chunk (`stream_options.include_usage`, C1).
+async fn consume_stream(resp: reqwest::Response, sink: &mut dyn Sink) -> Result<Usage, ModelError> {
+    let mut usage = Usage::default();
+    let mut stream = resp.bytes_stream().eventsource();
+
+    while let Some(event) = stream.next().await {
+        let event = event.map_err(|e| ModelError::Parse(e.to_string()))?;
+        let data = event.data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+
+        let chunk: ChatCompletionChunk = serde_json::from_str(data)
+            .map_err(|e| ModelError::Parse(format!("could not parse a streamed chunk: {e}")))?;
+
+        if let Some(choice) = chunk.choices.first() {
+            if let Some(text) = &choice.delta.content {
+                if !text.is_empty() {
+                    sink.on_delta(text);
+                }
+            }
+        }
+
+        if let Some(u) = chunk.usage {
+            usage = Usage {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                cached_tokens: u
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .unwrap_or(0),
+                reasoning_tokens: u
+                    .completion_tokens_details
+                    .and_then(|d| d.reasoning_tokens)
+                    .unwrap_or(0),
+            };
+        }
+    }
+
+    Ok(usage)
+}
+
+fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
+    let mut messages = Vec::with_capacity(req.history.len() + 2);
+    messages.push(WireMessage {
+        role: "system",
+        content: req.system_prompt.clone(),
+    });
+    for m in &req.history {
+        messages.push(WireMessage {
+            role: role_wire_name(m.role),
+            content: m.content.clone(),
+        });
+    }
+    messages.push(WireMessage {
+        role: "user",
+        content: req.user_message.clone(),
+    });
+
+    ChatCompletionRequest {
+        model: req.model.clone(),
+        messages,
+        stream: true,
+        stream_options: StreamOptions {
+            include_usage: true,
+        },
+    }
+}
+
+/// `tool_result` (Phase 5's repair feedback) has no Chat Completions role of
+/// its own; it is sent as a `user` turn describing what happened, since
+/// Phase 2 never produces one and this mapping only needs to not panic on a
+/// row that predates Phase 5.
+fn role_wire_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::ToolResult => "user",
+    }
+}
+
+fn join_url(base: &str, path: &str) -> Result<String, ModelError> {
+    let base = base.trim();
+    if base.is_empty() {
+        return Err(ModelError::InvalidBaseUrl("the base URL is empty".into()));
+    }
+    let base = base.trim_end_matches('/');
+    Ok(format!("{base}/{path}"))
+}
+
+/// Surfaces the provider's own message verbatim (section 16), falling back to
+/// the status line only when the body is empty.
+fn provider_error(status: reqwest::StatusCode, body: &str) -> ModelError {
+    let message = extract_error_message(body).unwrap_or_else(|| {
+        if body.trim().is_empty() {
+            status.to_string()
+        } else {
+            body.to_owned()
+        }
+    });
+    ModelError::Provider(message)
+}
+
+fn extract_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("error")?
+        .get("message")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+// --- wire types ----------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionRequest {
+    model: String,
+    messages: Vec<WireMessage>,
+    stream: bool,
+    stream_options: StreamOptions,
+}
+
+#[derive(Debug, Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChunk {
+    choices: Vec<ChunkChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkChoice {
+    delta: ChunkDelta,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChunkDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUsage {
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+}

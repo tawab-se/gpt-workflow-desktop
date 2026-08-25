@@ -1,6 +1,10 @@
+import { useEffect, useState } from "react";
 import { FolderPlus, MessageSquarePlus, Settings, SquareStack } from "lucide-react";
 
+import { AddProjectDialog } from "@/components/projects/AddProjectDialog";
+import { ProjectSettingsSheet } from "@/components/projects/ProjectSettingsSheet";
 import { RailProjectItem } from "@/components/layout/RailProjectItem";
+import { RailConversationItem } from "@/components/layout/RailConversationItem";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -11,17 +15,30 @@ import {
 } from "@/components/ui/tooltip";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useProjectStore } from "@/store/useProjectStore";
-
-/** Phase 1 has not landed, so the two actions it owns say so rather than lie. */
-const PHASE_1_HINT = "Available after projects land in Phase 1";
-const PHASE_2_HINT = "Available after chat lands in Phase 2";
+import { useChatStore } from "@/store/useChatStore";
 
 export function Rail() {
   const collapsed = useLayoutStore((s) => s.railCollapsed);
   const setSettingsOpen = useLayoutStore((s) => s.setSettingsOpen);
+  const projectSettingsOpenId = useLayoutStore((s) => s.projectSettingsOpenId);
+  const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
+  const closeProjectSettings = useLayoutStore((s) => s.closeProjectSettings);
   const projects = useProjectStore((s) => s.projects);
   const activeProjectId = useProjectStore((s) => s.activeProjectId);
   const setActiveProjectId = useProjectStore((s) => s.setActiveProjectId);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+
+  const conversations = useChatStore((s) => s.conversations);
+  const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const loadConversations = useChatStore((s) => s.loadConversations);
+  const selectConversation = useChatStore((s) => s.selectConversation);
+  const newConversation = useChatStore((s) => s.newConversation);
+
+  useEffect(() => {
+    if (activeProjectId !== null) void loadConversations(activeProjectId);
+  }, [activeProjectId, loadConversations]);
+
+  const settingsProject = projects.find((p) => p.id === projectSettingsOpenId) ?? null;
 
   return (
     <nav className="bg-background flex h-full flex-col">
@@ -42,30 +59,42 @@ export function Rail() {
                 active={project.id === activeProjectId}
                 collapsed={collapsed}
                 onSelect={setActiveProjectId}
+                onOpenSettings={(p) => openProjectSettings(p.id)}
               />
             ))
           )}
 
-          <RailAction
+          <AddProjectButton
             collapsed={collapsed}
-            icon={FolderPlus}
-            label="Add project"
-            hint={PHASE_1_HINT}
+            onClick={() => setAddProjectOpen(true)}
           />
 
           <Separator className="my-2" />
 
           <SectionLabel collapsed={collapsed} icon={MessageSquarePlus} label="Chats" />
 
-          {/* Conversations arrive in Phase 2; the empty state is the whole
-              section until then (section 20). */}
-          <EmptySection collapsed={collapsed} text="No conversations yet" />
+          {activeProjectId === null ? (
+            <EmptySection collapsed={collapsed} text="Select a project first" />
+          ) : conversations.length === 0 ? (
+            <EmptySection collapsed={collapsed} text="No conversations yet" />
+          ) : (
+            conversations.map((conversation) => (
+              <RailConversationItem
+                key={conversation.id}
+                conversation={conversation}
+                active={conversation.id === activeConversationId}
+                collapsed={collapsed}
+                onSelect={(id) => void selectConversation(id)}
+              />
+            ))
+          )}
 
-          <RailAction
+          <NewConversationButton
             collapsed={collapsed}
-            icon={MessageSquarePlus}
-            label="New conversation"
-            hint={PHASE_2_HINT}
+            disabled={activeProjectId === null}
+            onClick={() => {
+              if (activeProjectId !== null) void newConversation(activeProjectId);
+            }}
           />
         </div>
       </ScrollArea>
@@ -97,7 +126,54 @@ export function Rail() {
           </Button>
         )}
       </div>
+
+      <AddProjectDialog open={addProjectOpen} onOpenChange={setAddProjectOpen} />
+      <ProjectSettingsSheet
+        project={settingsProject}
+        open={settingsProject !== null}
+        onOpenChange={(open) => {
+          if (!open) closeProjectSettings();
+        }}
+      />
     </nav>
+  );
+}
+
+function AddProjectButton({
+  collapsed,
+  onClick,
+}: {
+  collapsed: boolean;
+  onClick: () => void;
+}) {
+  if (collapsed) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Add project"
+            onClick={onClick}
+            className="text-muted-foreground size-8"
+          >
+            <FolderPlus className="size-4" strokeWidth={1.5} />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="right">Add project</TooltipContent>
+      </Tooltip>
+    );
+  }
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      onClick={onClick}
+      className="text-muted-foreground h-8 w-full justify-start px-2 text-ui font-normal"
+    >
+      <FolderPlus className="size-4" strokeWidth={1.5} />
+      Add project
+    </Button>
   );
 }
 
@@ -134,45 +210,50 @@ function EmptySection({ collapsed, text }: { collapsed: boolean; text: string })
   return <p className="text-muted-foreground px-2 py-1.5 text-ui">{text}</p>;
 }
 
-/**
- * Present but inert. A button that vanishes until its phase lands hides the
- * shape of the product; one that is visibly disabled and says why does not.
- */
-function RailAction({
+/** Live as of W5: creates a conversation for the active project. */
+function NewConversationButton({
   collapsed,
-  icon: Icon,
-  label,
-  hint,
+  disabled,
+  onClick,
 }: {
   collapsed: boolean;
-  icon: typeof Settings;
-  label: string;
-  hint: string;
+  disabled: boolean;
+  onClick: () => void;
 }) {
+  const label = "New conversation";
+
+  if (collapsed) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="block">
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={disabled}
+              aria-label={label}
+              onClick={onClick}
+              className="text-muted-foreground size-8"
+            >
+              <MessageSquarePlus className="size-4" strokeWidth={1.5} />
+            </Button>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent side="right">{label}</TooltipContent>
+      </Tooltip>
+    );
+  }
+
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        {/* A disabled button swallows pointer events, so the tooltip hangs off
-            a wrapper rather than the control. */}
-        <span className="block">
-          <Button
-            variant="ghost"
-            size={collapsed ? "icon" : "sm"}
-            disabled
-            title={hint}
-            aria-label={label}
-            className={
-              collapsed
-                ? "text-muted-foreground size-8"
-                : "text-muted-foreground h-8 w-full justify-start px-2 text-ui font-normal"
-            }
-          >
-            <Icon className="size-4" strokeWidth={1.5} />
-            {!collapsed && label}
-          </Button>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="right">{hint}</TooltipContent>
-    </Tooltip>
+    <Button
+      variant="ghost"
+      size="sm"
+      disabled={disabled}
+      onClick={onClick}
+      className="text-muted-foreground h-8 w-full justify-start px-2 text-ui font-normal"
+    >
+      <MessageSquarePlus className="size-4" strokeWidth={1.5} />
+      {label}
+    </Button>
   );
 }

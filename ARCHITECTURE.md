@@ -14,12 +14,13 @@ directory is a schedule, not a mystery.
 | `secrets.rs` | OS credential store, plus log redaction | 0 ✅ |
 | `logging/` | `tracing` sinks and the `logs`-table writer | 0 ✅ |
 | `ipc/` | Thin command handlers: validate, dispatch, return | 0 ✅ |
-| `model/` | Provider clients, prompt assembly, streaming, usage | 2 |
+| `projects/` | Path validation, Git detection, command suggestion (business logic, not `store/` or `ipc/`) | 1 ✅ |
+| `model/` | Provider clients, prompt assembly, streaming, usage | 2 ✅ |
+| `context/` | The denylist and manual pinning (Phase 2); discovery, the Probe sidecar, and ranking arrive in Phase 6 as additions to the same module, not a replacement | 2 ✅ / 6 |
 | `changeset/` | Edit parsing, validation, diff generation, application | 3 |
 | `git/` | Checkpoint, revert, status, diff | 4 |
 | `exec/` | Command spawning, capture, process lifecycle, readiness | 5 |
 | `runner/` | The run state machine | 5 |
-| `context/` | Discovery, the Probe sidecar, ranking, the denylist | 6 |
 | `cost/` | Price table, usage accounting, budget enforcement | 7 |
 
 Modules are created by the phase that populates them. Ten empty directories
@@ -35,6 +36,12 @@ would be over-building against section 1.
 | `store/useLayoutStore.ts` | Chrome state — rail, panel, tab, widths. Persisted to the `settings` table's `ui` group, debounced |
 | `components/ui/` | shadcn primitives |
 | `components/layout/` | The section 20 frame: `AppShell`, `TopBar`, `Rail`, `CentreColumn`, `SidePanel`, and their parts |
+| `components/projects/` | `AddProjectDialog`, `ProjectSettingsSheet` (Phase 1) |
+| `store/useProjectStore.ts` | The project registry: list, active project, its commands (Phase 1) |
+| `components/chat/` | `Transcript`, `MessageBubble`, `StreamingMessage`, `ToolResultMessage`, `Composer` (Phase 2) |
+| `store/useChatStore.ts` | Conversations, messages, streaming state; registers the `message:*`/`context:resolved` event listeners once, at module scope (Phase 2) |
+| `components/context/FilesTab.tsx` | The Files side-panel tab: pinned files, pin search, last-sent selection (Phase 2) |
+| `components/diff/` | `DiffPanel`, `FileDiffView`, the Shiki singleton, and the `?diffPreview` sample — Phase 3's viewer, pulled forward (decision C5) |
 | `hooks/useShortcuts.ts` | The one keyboard table. No component binds a shortcut of its own |
 | `index.css` | Theme tokens (PLAN decisions 14 and 17). Colours, fonts, and radii are defined here, never inline |
 
@@ -44,11 +51,21 @@ would be over-building against section 1.
 - The Store is the single source of truth for anything surviving a restart.
 - Nothing is written to a user's project without a checkpoint, and nothing is
   applied without a click. Sections 10 and 11.
-- The API key lives only in the OS credential store. There is no `get_api_key`.
+- The API key lives only in the OS credential store. There is no `get_api_key`
+  IPC command. `secrets::read_api_key` is a Rust-internal exception the model
+  layer uses to build a request; it is never exported from `ipc/`.
+- The secret denylist (section 15) applies unconditionally, including to
+  pinned files — `context::pins::resolve_pinned` re-checks it even though
+  `add_context_rule` already refused a denylisted pin at write time.
 
 ## Schema
 
 Migrations are in `src-tauri/migrations/`, applied in order and tracked in
-SQLite's `user_version`. Phase 0 creates `settings` and `logs`; the other ten
-tables in section 6 arrive with their phases. When the schema changes, the
-migration, the Rust structs, and the TypeScript types change together.
+SQLite's `user_version`. Phase 0 creates `settings` (not in section 6's list)
+and `logs`; Phase 1 adds `projects` and `project_commands`; Phase 2 adds
+`conversations`, `messages`, `context_rules`, `usage_events` (one migration)
+and `context_selections` (its own migration, per
+`prompts/phase-2-chat-and-diff.md` W3); the remaining four tables in section 6
+(`changesets`, `edits`, `runs`, `run_steps`) arrive with Phases 3–5. When the
+schema changes, the migration, the Rust structs, and the TypeScript types
+change together.

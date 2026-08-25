@@ -23,6 +23,7 @@ export function TopBar() {
   const panelOpen = useLayoutStore((s) => s.panelOpen);
   const togglePanel = useLayoutStore((s) => s.togglePanel);
   const setSettingsOpen = useLayoutStore((s) => s.setSettingsOpen);
+  const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
   const project = useActiveProject();
 
   return (
@@ -35,9 +36,18 @@ export function TopBar() {
       />
 
       <nav className="flex min-w-0 items-center gap-1 text-ui">
-        <span className="text-foreground truncate font-medium">
-          {project ? project.name : "DevLoop"}
-        </span>
+        {project ? (
+          <button
+            type="button"
+            onClick={() => openProjectSettings(project.id)}
+            className="text-foreground hover:underline truncate font-medium"
+            title="Project settings"
+          >
+            {project.name}
+          </button>
+        ) : (
+          <span className="text-foreground truncate font-medium">DevLoop</span>
+        )}
         <ChevronRight
           className="text-muted-foreground size-4 shrink-0"
           strokeWidth={1.5}

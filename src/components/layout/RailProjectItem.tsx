@@ -12,22 +12,25 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import * as ipc from "@/lib/ipc";
 import type { Project } from "@/store/useProjectStore";
+import { useProjectStore } from "@/store/useProjectStore";
 import { cn } from "@/lib/utils";
 
 /**
  * One project row: name, and the root path in mono truncated from the left so
  * the leaf directory — the part that identifies the project — stays visible.
  *
- * The `…` menu's three items are Phase 1's (settings, open folder, archive)
- * and are disabled until it lands, rather than absent, so the row's shape does
- * not change when they become live.
+ * The `…` menu's three items are Phase 1's: Settings opens the settings
+ * sheet, Open folder calls the Rust-side opener, Archive confirms then
+ * removes the project from the rail.
  */
 interface RailProjectItemProps {
   project: Project;
   active: boolean;
   collapsed: boolean;
   onSelect: (id: number) => void;
+  onOpenSettings: (project: Project) => void;
 }
 
 export function RailProjectItem({
@@ -35,8 +38,17 @@ export function RailProjectItem({
   active,
   collapsed,
   onSelect,
+  onOpenSettings,
 }: RailProjectItemProps) {
   const initial = project.name.trim().charAt(0).toUpperCase() || "?";
+
+  async function handleArchive() {
+    const confirmed = window.confirm(
+      `Archive "${project.name}"? It will be hidden from the rail.`,
+    );
+    if (!confirmed) return;
+    await useProjectStore.getState().archive(project.id);
+  }
 
   if (collapsed) {
     return (
@@ -99,16 +111,16 @@ export function RailProjectItem({
           <MoreHorizontal className="size-4" strokeWidth={1.5} />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
-          <DropdownMenuItem disabled>
+          <DropdownMenuItem onSelect={() => onOpenSettings(project)}>
             <Settings2 strokeWidth={1.5} />
             Settings
           </DropdownMenuItem>
-          <DropdownMenuItem disabled>
+          <DropdownMenuItem onSelect={() => void ipc.openProjectFolder(project.id)}>
             <FolderOpen strokeWidth={1.5} />
             Open folder
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled>
+          <DropdownMenuItem onSelect={() => void handleArchive()}>
             <Archive strokeWidth={1.5} />
             Archive
           </DropdownMenuItem>

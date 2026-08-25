@@ -45,3 +45,38 @@ export const LAYOUT_PERSIST_DEBOUNCE_MS = 300;
 
 /** Rows the Logs tab asks for. `get_logs` clamps to its own ceiling. */
 export const LOG_PAGE_SIZE = 200;
+
+/**
+ * W7 diff viewer guards (AGENTS.md section 20 "Diff" tab, decision 15).
+ *
+ * A file whose longer side exceeds `DIFF_LARGE_FILE_LINES` renders collapsed
+ * behind "Show diff". A file whose longer side exceeds
+ * `DIFF_HIGHLIGHT_MAX_LINES` never gets syntax highlighting, even once
+ * expanded — Shiki tokenising a huge file is the kind of cost the guard in
+ * section 14's spirit exists to avoid, even though this particular ceiling
+ * isn't one of the numbered ones.
+ */
+export const DIFF_LARGE_FILE_LINES = 2_000;
+export const DIFF_HIGHLIGHT_MAX_LINES = 5_000;
+
+/**
+ * Pinned Shiki grammar set (W7). Fixed and small on purpose: every language
+ * added here is another chunk fetched the first time the Diff tab highlights
+ * anything.
+ */
+export const DIFF_HIGHLIGHT_LANGS = [
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "json",
+  "java",
+  "xml",
+  "html",
+  "css",
+  "yaml",
+  "markdown",
+  "rust",
+  "csharp",
+  "toml",
+] as const;

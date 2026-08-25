@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 
+import { useChatStore } from "@/store/useChatStore";
+import { useProjectStore } from "@/store/useProjectStore";
 import { PANEL_TABS, useLayoutStore } from "@/store/useLayoutStore";
 
 /**
@@ -7,8 +9,8 @@ import { PANEL_TABS, useLayoutStore } from "@/store/useLayoutStore";
  * so the list in `prompts/app-shell.md` section 4 has a single counterpart in
  * the code.
  *
- * `Ctrl+Enter` is not here: it belongs to the composer, which arrives with
- * Phase 2, and a global handler would fire it with the composer unfocused.
+ * `Ctrl+Enter` is not here: it belongs to the composer, and a global handler
+ * would fire it with the composer unfocused.
  */
 interface Shortcut {
   /** `event.key`, lowercased. */
@@ -35,9 +37,10 @@ function shortcuts(): Shortcut[] {
     {
       key: "n",
       description: "New conversation",
-      // Phase 2 owns conversations. Registered now so the binding is reserved
-      // and appears in one table rather than being remembered later.
-      run: () => {},
+      run: () => {
+        const projectId = useProjectStore.getState().activeProjectId;
+        if (projectId !== null) void useChatStore.getState().newConversation(projectId);
+      },
     },
     {
       key: ",",

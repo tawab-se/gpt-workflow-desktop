@@ -4,8 +4,13 @@
 //! module. Section 22's minimum-capability rule is what makes that mandatory
 //! rather than stylistic.
 
+pub mod context;
+pub mod conversations;
 pub mod logs;
+pub mod messages;
+pub mod projects;
 pub mod settings;
+pub mod usage;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -13,7 +18,15 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 
 /// Ordered schema versions. Phase 0 ships one; later phases append.
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../../migrations/0001_initial.sql")),
+    (2, include_str!("../../migrations/0002_projects.sql")),
+    (3, include_str!("../../migrations/0003_conversations.sql")),
+    (
+        4,
+        include_str!("../../migrations/0004_context_selections.sql"),
+    ),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -48,6 +61,16 @@ impl Db {
     {
         let guard = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
         f(&guard)
+    }
+
+    /// Like `with`, but for callers that need `&mut Connection` — a
+    /// multi-statement transaction started with `Connection::transaction`.
+    pub fn with_mut<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError>,
+    {
+        let mut guard = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        f(&mut guard)
     }
 }
 

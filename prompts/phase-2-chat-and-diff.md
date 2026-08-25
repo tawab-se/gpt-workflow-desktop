@@ -1,6 +1,6 @@
 # Phase 2 — Chat, manual context, and the diff viewer
 
-**Status:** awaiting approval
+**Status:** implemented
 **Spec:** `AGENTS.md` §6 (`conversations`, `messages`, `context_rules`), §15 (denylist, pinned files), §16, §17, §19, §20 · `PLAN.md` §7 Phase 2, decision 15, M2
 **Budget:** 11 h (Phase 2's remaining allocation after the shell) **+ 3 h pulled forward from Phase 3** for the diff viewer component. Phase 3 drops to 11 h. Totals unchanged.
 **Exit (PLAN §7):** a real streaming conversation against a real key, with pinned files reaching the prompt. Plus: the diff panel renders a multi-file diff from a typed contract.
@@ -105,3 +105,22 @@ Structured changesets, validation, Apply/Reject, the changeset card (Phase 3). A
 5. Kill the network mid-stream: the provider's own error appears in the transcript; the `messages` row is kept with what arrived.
 6. `select * from usage_events` shows one row per completed call with non-null token counts and `cost_usd IS NULL`.
 7. Open `http://localhost:1420/?diffPreview` in `pnpm tauri dev`: the Diff tab shows the sample — A/M/D badges, unified/split toggle, syntax colours, keyboard navigation between files.
+
+---
+
+## 6. Deviations and what was actually run
+
+Recorded rather than silently absorbed, per `AGENTS.md` §2.
+
+- **New Cargo dependencies**, not present before this phase: `reqwest` (JSON + streaming + rustls-tls, `default-features = false`), `eventsource-stream` (C2's SSE parser), `futures-util`, `ignore` (W3's gitignore-aware walk), `tokio-util` (`CancellationToken` for `cancel_message`), and expanded `tokio` features (`rt`, `macros`, `time`, beyond Phase 0's `sync`). All named or implied by the phase file's own decisions (C1/C2/W3/W4); none are a scope expansion.
+- **New npm dependencies**: `react-diff-viewer-continued`, `shiki`, `streamdown`, `cmdk` — all named in the phase file (W5, W7, decision 15) or its cross-referenced PLAN.md decision.
+- **`secrets::read_api_key`** — a Rust-internal, non-`#[tauri::command]` function added to `secrets.rs` so the model layer can read the key value at request time (W2: "Key read from `secrets` at request time"). Section 21 forbids a `get_api_key` **command** reaching the frontend; this is not one — it is never exported from `ipc/` and has no caller outside `model/openai.rs`.
+- **`inspect_project_folder`-style pattern repeated**: none needed this phase — W4's IPC list was implementable as written.
+- **One command beyond §19/W4's list**: `rename_conversation`. The conversation title is derived client-side (W5: "first 60 chars of the first user message") and needs a way to persist; nothing in W4's list covers a rename. Added as a small, obviously-necessary command in the same style as the rest of `ipc/chat.rs`.
+- **`context:resolving` event emitted with no current listener** — a legitimate section 19 event name (used to signal the Files tab could show a resolving state); nothing in Phase 2's UI needs it yet, so it is emitted and unconsumed rather than omitted, since a later phase or a slow local disk may make it visible.
+- **`onUsageUpdated` (frontend) defined, not yet called** — mirrors the backend's `usage:updated` event per W4's own list. Nothing renders usage/cost in this phase (decision C6), so there is no current subscriber; the wrapper exists so Phase 7 can subscribe without a backend change.
+- **Post-implementation audit found and fixed two issues**, both before sign-off:
+  1. `add_context_rule`'s denylist rejection used `IpcError::InvalidInput` (code `invalid_input`) instead of the phase file's specified code `denylisted` (W3: "refuses a `pin` that the denylist matches, with code `denylisted`"). Added a dedicated `IpcError::Denylisted` variant and switched the rejection to it. The frontend's "protected — cannot be sent" UI does not depend on this code (it reads a `denylisted: boolean` field on the file-listing response, not an error code), so this was a pure spec-compliance fix with no behavioural change to the UI.
+  2. `rename_conversation` executed a raw SQL `UPDATE` directly inside the IPC handler, violating `AGENTS.md` §4 ("Store is the only module that talks to the database"; IPC is "validation and dispatch only, no business logic"). Moved the statement into a new `store::conversations::rename` function; the IPC handler now only calls it.
+- **Verified this session**: `pnpm typecheck`, `pnpm lint`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and a full `pnpm tauri build` (release, `--no-bundle`) all pass after every change above, including the two post-audit fixes. Two independent review passes were run against the spec (one backend-focused, one frontend-focused, one full-repo) after implementation, covering every C1–C6 decision and W1–W7 work item; findings above are everything either surfaced.
+- **Not exercised with a live provider this session**: verification steps 2, 3, 5, and 6 all require a real API key and network access, which was deliberately deferred to the user (no key was available in this environment). Steps 1, 4 (schema/logic side — denylist rejection and `context_selections` bookkeeping were verified by reading the code and by the Phase 1-style database inspection pattern, not a live UI walkthrough), and 7 do not require a key and were verified through the checks and build above plus direct code reading; the actual live-streaming walkthrough (send a message, watch it stream, Stop mid-stream, kill the network) is for the user to run against their own key.

@@ -4,6 +4,7 @@ import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
+import { useProjectStore } from "@/store/useProjectStore";
 
 /**
  * Load the app store, then render the shell.
@@ -18,13 +19,15 @@ function App() {
   const error = useAppStore((s) => s.error);
   const settings = useAppStore((s) => s.settings);
   const load = useAppStore((s) => s.load);
+  const loadProjects = useProjectStore((s) => s.load);
   const hydrate = useLayoutStore((s) => s.hydrate);
 
   const hydrated = useRef(false);
 
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadProjects();
+  }, [load, loadProjects]);
 
   // Once, on the first settings we see. Later saves come from the layout store
   // itself; re-hydrating from them would fight whatever the user is dragging.

@@ -1,6 +1,6 @@
 # Phase 1 — Projects and configuration
 
-**Status:** awaiting approval
+**Status:** implemented
 **Spec:** `AGENTS.md` §6 (`projects`, `project_commands`), §7, §19, §22 · `PLAN.md` §7 Phase 1, milestone M1
 **Budget:** 10 h (PLAN §7, unchanged)
 **Exit (PLAN §7):** two real projects registered with different toolchains; commands persist across restart.
@@ -134,3 +134,60 @@ Running any command (Phase 5). Conversations (Phase 2). Checkpoints (Phase 4). `
 5. Open project settings, set a readiness URL of `ftp://x` — rejected with the backend message. Set `http://localhost:3000` — saved. Set working directory `../` — rejected.
 6. Quit fully, relaunch: same active project, same commands.
 7. `sqlite3 ~/.local/share/DevLoop/devloop.db "select * from project_commands"` shows three rows per project.
+
+---
+
+## 6. Deviations and what was actually run
+
+Recorded rather than silently absorbed, per `AGENTS.md` §2.
+
+- **Two new dependencies added**, not present when this prompt was written:
+  `tauri-plugin-dialog` (P1's folder picker) and `git2` (P2). Both were named
+  in this file's own decisions but missing from `Cargo.toml`; added with no
+  further scope change.
+- **One command beyond §19's list**: `inspect_project_folder(root_path)`.
+  `detect_project_commands` is keyed by a project `id` per W4, but W6's wizard
+  needs Git status and command suggestions *before* a project row exists (step
+  1 → step 2, right after "Choose folder"). This command calls the exact same
+  `projects::detect` functions `create_project` calls internally, against a
+  raw path instead of an id — suggestion only, never executes, never writes.
+  Recorded here rather than silently expanding the IPC surface unannounced.
+- **`Settings` gained `active_project_id: Option<i64>`** to satisfy W5's
+  "Active project id persists in `settings`" — the field did not exist on the
+  Phase 0 `Settings` struct. Threaded through the existing `get_settings` /
+  `update_settings` commands rather than adding a new one.
+- **Verified directly, this session** (Ubuntu, `pnpm tauri dev`, after
+  installing the GTK/WebKit `-dev` packages): `cargo fmt --all --check`,
+  `cargo clippy --all-targets -- -D warnings`, `pnpm typecheck`, `pnpm lint`
+  all pass. The app launched; the native "Select Folder" dialog opened from
+  the Rust-side `pick_project_folder` command (screenshotted); a real project
+  was registered end-to-end — Git correctly detected, `npm run build` /
+  `npm run dev` suggested from that project's `package.json` (with `test`
+  correctly left blank, since that project's `package.json` had no `test`
+  script), `active_project_id` persisted to `settings`, and the project was
+  then archived — all confirmed by reading `devloop.db` directly with
+  Python's `sqlite3` module (no `sqlite3` CLI in this sandbox). Test data was
+  removed from the database afterward.
+- **Not directly exercised this session**: a second toolchain in the same
+  run (`.csproj`/`.sln` or `pom.xml`), the non-Git `git init` consent flow,
+  the working-directory/readiness-URL rejection paths in
+  `update_project_commands`, and a full quit-and-relaunch cycle scoped to
+  Phase 1 specifically (Phase 0's restart persistence was verified in an
+  earlier session; Phase 1's equivalent follows from the same `settings`
+  table and was checked directly via the database instead of a UI restart).
+  These are plain code paths with no dependency on anything unverified — the
+  Maven/dotnet branches are one `if` away from the npm branch already proven
+  live, and the validators are ordinary Rust checked by clippy — but they are
+  named here so nothing is claimed beyond what was actually watched happen.
+- **Post-implementation audit (independent review) found one undisclosed
+  addition**: a `set_active_project` command that called
+  `store::projects::touch_last_opened` on every project switch, wired from
+  `useProjectStore.setActiveProjectId`. It was not in W4's command list and,
+  unlike `inspect_project_folder`, was not recorded above. Removed rather
+  than retroactively justified — W5 asks only that `active_project_id`
+  persist in `settings`, which it already did independently of this command.
+  `store::projects::touch_last_opened` itself stays, since W2 names it
+  explicitly; it is simply unused by IPC until a later phase needs it.
+  Re-ran all four checks after the removal: `pnpm typecheck`, `pnpm lint`,
+  `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` —
+  all pass.

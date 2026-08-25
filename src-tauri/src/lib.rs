@@ -4,14 +4,18 @@
 //! needs them; `ARCHITECTURE.md` records which is which.
 
 pub mod constants;
+pub mod context;
 pub mod ipc;
 pub mod logging;
+pub mod model;
 pub mod platform;
+pub mod projects;
 pub mod secrets;
 pub mod store;
 
 use tauri::Manager;
 
+use ipc::inflight::InflightMessages;
 use store::logs::Level;
 use store::Db;
 
@@ -19,6 +23,7 @@ use store::Db;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -46,6 +51,7 @@ pub fn run() {
             logging::audit(&db, Level::Info, "app", "DevLoop started", Some(&details));
 
             app.manage(db);
+            app.manage(InflightMessages::default());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -65,6 +71,32 @@ pub fn run() {
             ipc::secrets::set_api_key,
             ipc::secrets::has_api_key,
             ipc::secrets::clear_api_key,
+            ipc::projects::pick_project_folder,
+            ipc::projects::list_projects,
+            ipc::projects::get_project,
+            ipc::projects::create_project,
+            ipc::projects::update_project,
+            ipc::projects::archive_project,
+            ipc::projects::detect_project_commands,
+            ipc::projects::inspect_project_folder,
+            ipc::projects::get_project_commands,
+            ipc::projects::update_project_commands,
+            ipc::projects::open_project_folder,
+            ipc::chat::list_conversations,
+            ipc::chat::get_conversation,
+            ipc::chat::create_conversation,
+            ipc::chat::archive_conversation,
+            ipc::chat::rename_conversation,
+            ipc::chat::send_message,
+            ipc::chat::cancel_message,
+            ipc::chat::preview_context,
+            ipc::chat::list_models,
+            ipc::chat::get_usage_summary,
+            ipc::context::list_project_files,
+            ipc::context::list_context_rules,
+            ipc::context::add_context_rule,
+            ipc::context::remove_context_rule,
+            ipc::context::get_context_selection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

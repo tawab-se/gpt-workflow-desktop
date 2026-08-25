@@ -2,8 +2,12 @@
 //! no business logic.
 
 pub mod app_info;
+pub mod chat;
+pub mod context;
 pub mod error;
+pub mod inflight;
 pub mod logs;
 pub mod open;
+pub mod projects;
 pub mod secrets;
 pub mod settings;

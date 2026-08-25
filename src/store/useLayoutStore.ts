@@ -32,6 +32,9 @@ interface LayoutState {
   panelWidth: number;
   /** Settings dialog visibility, here because three call sites open it. */
   settingsOpen: boolean;
+  /** The project settings sheet's target — null means closed. Opened from
+   *  both the rail's project menu and the top bar breadcrumb (W7). */
+  projectSettingsOpenId: number | null;
 
   hydrate: (ui: UiSettings) => void;
   toggleRail: () => void;
@@ -39,6 +42,8 @@ interface LayoutState {
   setPanelTab: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
   setSettingsOpen: (open: boolean) => void;
+  openProjectSettings: (id: number) => void;
+  closeProjectSettings: () => void;
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
@@ -81,6 +86,7 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
     railWidth: RAIL_WIDTH_DEFAULT,
     panelWidth: PANEL_WIDTH_DEFAULT,
     settingsOpen: false,
+    projectSettingsOpenId: null,
 
     // Seeded from the backend on load. Deliberately not a write: hydrating
     // through `update` would persist the values that were just read.
@@ -104,5 +110,8 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
 
     // Not persisted: a modal that reopened itself on launch would be a bug.
     setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+
+    openProjectSettings: (id) => set({ projectSettingsOpenId: id }),
+    closeProjectSettings: () => set({ projectSettingsOpenId: null }),
   };
 });
