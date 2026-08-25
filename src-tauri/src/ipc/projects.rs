@@ -34,6 +34,33 @@ pub async fn pick_project_folder(app: AppHandle) -> Result<Option<String>, IpcEr
         .map(|p| p.display().to_string()))
 }
 
+/// Section 7's `git init` with consent, given after a one-click import (UX
+/// change U3). Refused if the project is already a repository.
+#[tauri::command]
+pub fn init_project_git(db: State<'_, Db>, id: i64) -> Result<Project, IpcError> {
+    let project = db
+        .with(|conn| projects::get(conn, id))?
+        .ok_or_else(|| IpcError::NotFound(format!("project {id}")))?;
+    if project.is_git {
+        return Err(IpcError::InvalidState(
+            "this project is already a Git repository".into(),
+        ));
+    }
+    detect::git_init(std::path::Path::new(&project.root_path)).map_err(|e| {
+        IpcError::InvalidInput(format!("could not initialise a Git repository: {e}"))
+    })?;
+    db.with(|conn| projects::set_is_git(conn, id, true))?;
+    logging::audit(
+        &db,
+        Level::Info,
+        "projects",
+        "git repository initialised",
+        Some(&serde_json::json!({ "id": id, "rootPath": project.root_path }).to_string()),
+    );
+    db.with(|conn| projects::get(conn, id))?
+        .ok_or_else(|| IpcError::NotFound(format!("project {id}")))
+}
+
 #[tauri::command]
 pub fn list_projects(db: State<'_, Db>) -> Result<Vec<Project>, IpcError> {
     Ok(db.with(projects::list)?)

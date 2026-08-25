@@ -20,6 +20,15 @@ impl InflightMessages {
         token
     }
 
+    /// Registers an existing token under a second message id — the reformat
+    /// reply (decision C6) streams into a new row but shares the first
+    /// call's cancellation, so Stop works whichever id the UI holds.
+    pub fn register_alias(&self, message_id: i64, token: &CancellationToken) {
+        if let Ok(mut map) = self.tokens.lock() {
+            map.insert(message_id, token.clone());
+        }
+    }
+
     pub fn cancel(&self, message_id: i64) {
         if let Ok(mut map) = self.tokens.lock() {
             if let Some(token) = map.remove(&message_id) {

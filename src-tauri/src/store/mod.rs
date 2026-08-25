@@ -4,11 +4,13 @@
 //! module. Section 22's minimum-capability rule is what makes that mandatory
 //! rather than stylistic.
 
+pub mod changesets;
 pub mod context;
 pub mod conversations;
 pub mod logs;
 pub mod messages;
 pub mod projects;
+pub mod runs;
 pub mod settings;
 pub mod usage;
 
@@ -26,6 +28,11 @@ const MIGRATIONS: &[(u32, &str)] = &[
         4,
         include_str!("../../migrations/0004_context_selections.sql"),
     ),
+    (5, include_str!("../../migrations/0005_changesets.sql")),
+    (6, include_str!("../../migrations/0006_runs.sql")),
+    (7, include_str!("../../migrations/0007_runs_reverted.sql")),
+    (8, include_str!("../../migrations/0008_run_links.sql")),
+    (9, include_str!("../../migrations/0009_symbol_map.sql")),
 ];
 
 #[derive(Debug, thiserror::Error)]

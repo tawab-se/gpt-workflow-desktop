@@ -9,12 +9,22 @@
 //! the other.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
+use tauri::{AppHandle, Emitter};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::store::logs::{self, Level, NewLog};
 use crate::store::Db;
+
+/// Set once at startup so `audit` can emit `log:appended` (section 19;
+/// Phase 7 G8's live tail) without every caller threading an `AppHandle`.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+pub fn attach(app: AppHandle) {
+    let _ = APP.set(app);
+}
 
 /// Initialise the subscriber.
 ///
@@ -54,7 +64,16 @@ pub fn audit(db: &Db, level: Level, scope: &str, message: &str, data_json: Optio
         ..NewLog::new(level, scope, message)
     };
 
-    if let Err(e) = db.with(|conn| logs::append(conn, &entry)) {
-        tracing::error!(error = %e, "could not write the activity log row");
+    match db.with(|conn| logs::append(conn, &entry)) {
+        Ok(id) => {
+            if let Some(app) = APP.get() {
+                app.emit(
+                    "log:appended",
+                    &serde_json::json!({ "id": id, "level": level }),
+                )
+                .ok();
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "could not write the activity log row"),
     }
 }

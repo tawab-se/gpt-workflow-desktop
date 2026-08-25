@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
+    "fetch:sidecar": "node scripts/fetch-sidecar.mjs",
+    "verify:sidecar": "node scripts/verify-sidecar.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

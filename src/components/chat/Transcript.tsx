@@ -37,7 +37,7 @@ export function Transcript({ messages, streamingMessageId, loading }: Transcript
       <EmptyState
         icon={MessageSquare}
         title="Say what you want changed"
-        description="Ask for a change and DevLoop will respond here. Nothing is written to disk until a later phase adds Apply."
+        description="Ask for a change and DevLoop proposes it as a reviewable diff. Nothing is written to disk until you click Apply."
       />
     );
   }

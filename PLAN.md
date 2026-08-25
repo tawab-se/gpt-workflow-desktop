@@ -210,21 +210,31 @@ Structured-output changeset schema, `serde` re-validation, the four ops, path-es
 
 **Revised from 20 h** by decision 15 — `react-diff-viewer-continued` replaces a hand-written diff renderer. Net of integration. The changeset validation logic, which is the risky half of this phase, is unchanged.
 
+**Rebalanced, totals unchanged:** 3 h of this phase's diff-viewer work was delivered inside Phase 2 (`prompts/phase-2-chat-and-diff.md`), and 2.5 h of Phase 4's checkpoint creation was pulled forward into this phase (`prompts/phase-3-changesets.md` decision C3) because `AGENTS.md` section 8 forbids writing to disk without a checkpoint and this phase's exit requires Apply to write. Net 13.5 h delivered under this heading.
+
 ### Phase 4 — Git checkpoints and revert · 8 h
 `git2` checkpoint commit before first write, unborn-HEAD and clean-tree handling, file-snapshot fallback for non-Git projects, revert with process kill and confirmation.
 **Exit:** apply then revert restores the working tree exactly, in both a Git and a non-Git project.
+
+**Rebalanced to 5.5 h:** checkpoint creation (Git commit, `HEAD` on a clean tree, initial commit on an unborn `HEAD`, the non-Git snapshot) shipped with Phase 3 (decision C3 there). Delivered here (`prompts/phase-4-revert.md`): revert for both project kinds, the confirmation flow, `runs.reverted_at`, the Revert action on the card, and the Runs tab. Process kill before revert is a marked insertion point for Phase 5, which is where processes first exist.
 
 ### Phase 5 — The run loop · 20 h ⭐
 The state machine: checkpoint → apply → build → start → test → repair. Command execution via PowerShell with process-tree kill, interleaved stdout/stderr capture with source markers, timeouts, HTTP readiness probing, output truncation, repair feedback re-entering at the earliest failed stage, attempt ceiling, terminal states, live stage tracker UI, Open App button.
 **Exit:** a deliberately broken build is repaired automatically within the attempt limit, and a genuinely unfixable one terminates cleanly at the ceiling with the tree recoverable.
 
+**Delivered** (`prompts/phase-5-run-loop.md`): `exec/` and the full Runner machine, repair as `tool_result` rows, `stop_on_repeated_error` and `confirm_each_repair` (pause/resume surviving restart), cancel, the stage tracker and Open App. Budget checks stay a Phase 7 hook (`guards::before_dispatch`). Verified by the checks only — the live walkthrough needs a display and a key.
+
 ### Phase 6 — Automatic file discovery · 32 h ⭐
 Probe sidecar bundling with pinned version and SHA verification, the Rust sidecar client with timeout and process-tree kill, query construction, symbol map assembly with token trimming, error-trace parsers per toolchain, precedence and assembly with deterministic ordering, the secret denylist, path re-validation, `context_selections` persistence, `preview_context`, and the Files tab disclosure UI with pin/exclude and withheld-file reporting.
 **Exit:** on a real client repository, a request with no manually pinned files produces a correct multi-file change; a `.env` in the project never reaches a prompt and is visibly reported as withheld; discovery with the sidecar deleted degrades to pinned-only without failing.
 
+**Delivered** (`prompts/phase-6-discovery.md`): Probe `v0.6.0-rc331` pinned in `scripts/sidecar.json` with `fetch:sidecar` / `verify:sidecar`, the sidecar client, query construction, error-trace parsers, the symbol map with a per-conversation fingerprint, section 15 precedence assembly recording every candidate, the heuristic denylist gate, the pinned-only fallback, and the full Files-tab disclosure. Verified by the checks; the walkthrough against the client repository (section 11 steps 4, 5, 9, 14) is the user's.
+
 ### Phase 7 — Cost, budgets, and logs · 10 h
 Price table, per-request usage capture including cached and reasoning tokens, unpriced-model handling, run and daily budget enforcement checked *before* dispatch, context token accounting surfaced pre-send, the activity log with filters, `.jsonl` export, retention.
 **Exit:** cost shown in-app reconciles against the provider dashboard for a full session; a run stops at its budget ceiling before spending past it.
+
+**Delivered** (`prompts/phase-7-cost-and-logs.md`): the LiteLLM-derived price table as a bundled resource with a user-data override, cost at `usage_events` write time (unpriced = NULL), run and daily ceilings checked before dispatch with the once-a-day 80 % warning, the tiered Limits tab, cost in the Composer / tracker / Runs tab / log, and the Logs tab's filters, live tail, export, and retention. Reconciliation against the provider dashboard (section 11 step 15) is the user's walkthrough.
 
 ### Phase 8 — Polish and packaging · 10 h
 Empty/loading/error states everywhere, WiX MSI with sidecar bundling, WebView2 evergreen bootstrapper, icons and metadata, clean install/uninstall, first-run experience.

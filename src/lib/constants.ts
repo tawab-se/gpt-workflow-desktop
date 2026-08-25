@@ -46,6 +46,15 @@ export const LAYOUT_PERSIST_DEBOUNCE_MS = 300;
 /** Rows the Logs tab asks for. `get_logs` clamps to its own ceiling. */
 export const LOG_PAGE_SIZE = 200;
 
+/** Mirror of `MAX_RUN_ROWS`: the most runs the Runs tab will ever be handed. */
+export const MAX_RUN_ROWS = 200;
+
+/** Section 18 retention default (Phase 7 G8), mirrored for the Limits tab. */
+export const LOG_RETENTION_DAYS = 30;
+
+/** The completion size a pre-dispatch budget estimate assumes (Phase 7 G4). */
+export const EXPECTED_COMPLETION_TOKENS = 4_000;
+
 /**
  * W7 diff viewer guards (AGENTS.md section 20 "Diff" tab, decision 15).
  *

@@ -16,12 +16,12 @@ directory is a schedule, not a mystery.
 | `ipc/` | Thin command handlers: validate, dispatch, return | 0 ✅ |
 | `projects/` | Path validation, Git detection, command suggestion (business logic, not `store/` or `ipc/`) | 1 ✅ |
 | `model/` | Provider clients, prompt assembly, streaming, usage | 2 ✅ |
-| `context/` | The denylist and manual pinning (Phase 2); discovery, the Probe sidecar, and ranking arrive in Phase 6 as additions to the same module, not a replacement | 2 ✅ / 6 |
-| `changeset/` | Edit parsing, validation, diff generation, application | 3 |
-| `git/` | Checkpoint, revert, status, diff | 4 |
-| `exec/` | Command spawning, capture, process lifecycle, readiness | 5 |
-| `runner/` | The run state machine | 5 |
-| `cost/` | Price table, usage accounting, budget enforcement | 7 |
+| `context/` | `denylist` (globs + the entropy/connection-string heuristic), `pins` (file listing, token estimate), `sidecar` (the Probe client: search/extract/symbols, timeout + tree kill), `query` (deterministic term extraction), `error_trace` (one table of `path:line` shapes), `symbol_map` (outline + file-set fingerprint), `assemble` (section 15 precedence, limits, every candidate recorded), `discover` (store/settings glue shared by chat and the Runner) | 2 ✅ / 6 ✅ |
+| `changeset/` | `schema` (the section 9 shape and the provider JSON schema), `paths` (escape/symlink/`.git` rejection), `validate` (against disk, in order, with an overlay), `diff` (`similar` line counts, language), `apply` (all-or-nothing, temp-and-rename, pre-image rollback) | 3 ✅ |
+| `git/` | `checkpoint` — commit / `HEAD` / initial commit, the non-Git snapshot with its `manifest.json`, and the pre-image readers the Diff tab uses for an applied changeset (Phase 3); `revert` — hard reset to the checkpoint plus removal of the run's created files, or snapshot restore from the manifest (Phase 4). Status and diff are not needed yet | 3–4 ✅ |
+| `exec/` | `spawn` (section 12 shell wrappers behind the `cfg` boundary, API-key env strip), `capture` (interleaved `[out]`/`[err]` log file, batched `run:output`, timeout, cancel, readiness), `kill` (`taskkill /T` / process group), `excerpt` (section 13, one `ERROR_PATTERNS` list), `Processes` (per-project START tracking, kill-all on close) | 5 ✅ |
+| `runner/` | The section 8 machine: `pipeline` (CHECKPOINT → APPLY → BUILD → START → TEST → repair loop, pause/resume, cancel), `stages`, `repair` (the section 8 message as a `tool_result` row), `guards` (attempt ceiling, repeated-failure signature; Phase 7 adds budgets), `turn` (one model turn with section 9's reformat — shared with the chat command). `ActiveRuns` keeps live tasks sequential per project; `RunControl` holds cancel tokens | 3–5 ✅ |
+| `cost/` | `PriceTable` (bundled `resources/model-prices.json`, user override in the data dir; exact-id lookup with date-suffix and alias fallbacks; unpriced is `None`, never zero), `cost_usd` / `estimate_usd`, and `budget` (run and daily ceilings checked **before** dispatch, the once-a-day 80 % warning) | 7 ✅ |
 
 Modules are created by the phase that populates them. Ten empty directories
 would be over-building against section 1.
@@ -38,10 +38,17 @@ would be over-building against section 1.
 | `components/layout/` | The section 20 frame: `AppShell`, `TopBar`, `Rail`, `CentreColumn`, `SidePanel`, and their parts |
 | `components/projects/` | `AddProjectDialog`, `ProjectSettingsSheet` (Phase 1) |
 | `store/useProjectStore.ts` | The project registry: list, active project, its commands (Phase 1) |
-| `components/chat/` | `Transcript`, `MessageBubble`, `StreamingMessage`, `ToolResultMessage`, `Composer` (Phase 2) |
-| `store/useChatStore.ts` | Conversations, messages, streaming state; registers the `message:*`/`context:resolved` event listeners once, at module scope (Phase 2) |
-| `components/context/FilesTab.tsx` | The Files side-panel tab: pinned files, pin search, last-sent selection (Phase 2) |
-| `components/diff/` | `DiffPanel`, `FileDiffView`, the Shiki singleton, and the `?diffPreview` sample — Phase 3's viewer, pulled forward (decision C5) |
+| `components/chat/` | `Transcript`, `MessageBubble`, `StreamingMessage`, `ToolResultMessage`, `Composer` (Phase 2); `ChangesetCard` — summary, file list, Apply / Reject / View diff, run progress (Phase 3) |
+| `store/useChatStore.ts` | Conversations, messages, streaming state; registers the `message:*`/`context:resolved` event listeners once, at module scope (Phase 2). Phase 3 adds `message:created` and attaches `changesetId` from the `changeset:*` events |
+| `store/useChangesetStore.ts` | Changeset views per card, the active diff, run stage/outcome; the only caller of `applyChangeset` and `rejectChangeset` (Phase 3) |
+| `store/useRunStore.ts` | Runs, steps, the bounded output tail per step (`run:step` / `run:output`), `revert` and `cancel` — the only callers of `revertRun` / `cancelRun`; exports the `canRevert` rule the card and the tab share (Phases 4–5) |
+| `components/runs/` | `RunsTab` (status, stage strip, checkpoint, attempts, Revert/Reverted per run), `RevertDialog` (the section 11 confirmation), `StageTracker` (the section 20 live tracker: per-attempt stage rows, output tail, Cancel, Open App) (Phases 4–5) |
+| `components/context/FilesTab.tsx` | The Files side-panel tab: the resolved set for the draft (source, rank, tokens, pin/exclude), dropped candidates, withheld files, the pin search, exclusions and deny patterns, the last-sent selection (Phases 2, 6) |
+| `store/useContextStore.ts` | The draft's context preview (debounced `preview_context`), the discovery-unavailable notice (Phase 6) |
+| `lib/cost.ts` | Cost formatting: a total that includes an unpriced call is labelled, never summed silently (Phase 7) |
+| `components/logs/LogsTab.tsx` | The Logs tab: level/project/run filters, keyset "Load older", live tail on `log:appended`, `.jsonl` export (Phase 7) |
+| `components/SettingsDialog.tsx` | Provider (Phase 0/2) and the tiered Limits tab — Basic and Advanced, defaults and per-field reset, validation mirrored from the backend (Phase 7) |
+| `components/diff/` | `DiffPanel`, `FileDiffView`, the Shiki singleton, and the `?diffPreview` sample — built in Phase 2 (decision C5), fed by `useChangesetStore` from Phase 3 |
 | `hooks/useShortcuts.ts` | The one keyboard table. No component binds a shortcut of its own |
 | `index.css` | Theme tokens (PLAN decisions 14 and 17). Colours, fonts, and radii are defined here, never inline |
 
@@ -65,7 +72,38 @@ SQLite's `user_version`. Phase 0 creates `settings` (not in section 6's list)
 and `logs`; Phase 1 adds `projects` and `project_commands`; Phase 2 adds
 `conversations`, `messages`, `context_rules`, `usage_events` (one migration)
 and `context_selections` (its own migration, per
-`prompts/phase-2-chat-and-diff.md` W3); the remaining four tables in section 6
-(`changesets`, `edits`, `runs`, `run_steps`) arrive with Phases 3–5. When the
-schema changes, the migration, the Rust structs, and the TypeScript types
-change together.
+`prompts/phase-2-chat-and-diff.md` W3); Phase 3 adds `changesets` and `edits`
+(one migration) and `runs` and `run_steps` (another — created now so Phase 5
+extends rows rather than altering tables). That completes section 6's list.
+Phase 4 adds one column beyond it, `runs.reverted_at` (migration 0007,
+`prompts/phase-4-revert.md` D3); Phase 5 adds `changesets.run_id` (migration
+0008, `prompts/phase-5-run-loop.md` E6) so repair proposals link to their run.
+Phase 6 adds `conversations.symbol_map_hash` (migration 0009,
+`prompts/phase-6-discovery.md` F5) — the file-set fingerprint the symbol map
+was last sent against. The section 14 guards live as `guard_*` rows in
+`settings` from Phase 5 on (all thirteen from Phase 6); the constants are
+their defaults. When the schema changes, the migration, the Rust structs, and
+the TypeScript types change together.
+
+Phase 7 adds no columns: `usage_events.cost_usd` is now filled at write time
+(NULL for an unpriced model), `runs.cost_usd_total` is reconciled per call,
+and the budgets, the 80 %-warning day, and the log retention are `settings`
+rows. The price table is a bundled resource (`bundle.resources`), never
+compiled in. Events beyond section 19: `budget:warning` (once per local day);
+`log:appended` now fires from every audit row. `get_logs` takes a filter
+object; `export_logs` writes the current filter to a `.jsonl` through the
+save dialog with the redaction pass applied.
+
+The Probe sidecar is declared in `tauri.conf.json` (`bundle.externalBin`),
+pinned in `scripts/sidecar.json`, fetched by `pnpm fetch:sidecar`, and checked
+by `pnpm verify:sidecar` before every build. It is never linked and never
+fetched at runtime (section 15). `preview_context` takes the draft message
+and the conversation (Phase 6 F11); `context:unavailable` reports a failed
+discovery (section 15 failure behaviour).
+
+Beyond section 19's lists, each recorded in its phase file's section 6:
+`message:created` (a row the backend made on its own — reformat feedback and
+its reply, and Phase 5's repair feedback) and `get_message` (Phase 3);
+`list_runs` (Phase 4, the Runs tab). `run:state` carries stage names plus
+`paused` and `reverted`; `run:step` carries the updated `run_steps` row and
+`run:output` a batch of `{ source, text }` lines (Phase 5).

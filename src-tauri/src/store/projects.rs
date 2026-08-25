@@ -199,6 +199,17 @@ pub fn update(
     Ok(())
 }
 
+/// Section 7's Git consent given after registration (UX change U3).
+pub fn set_is_git(conn: &Connection, id: i64, is_git: bool) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE projects
+         SET is_git = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?1",
+        params![id, is_git as i64],
+    )?;
+    Ok(())
+}
+
 pub fn archive(conn: &Connection, id: i64) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE projects

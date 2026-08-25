@@ -3,19 +3,26 @@
 //! Layer boundaries are AGENTS.md section 4. Modules arrive with the phase that
 //! needs them; `ARCHITECTURE.md` records which is which.
 
+pub mod changeset;
 pub mod constants;
 pub mod context;
+pub mod cost;
+pub mod exec;
+pub mod git;
 pub mod ipc;
 pub mod logging;
 pub mod model;
 pub mod platform;
 pub mod projects;
+pub mod runner;
 pub mod secrets;
 pub mod store;
 
 use tauri::Manager;
 
+use exec::Processes;
 use ipc::inflight::InflightMessages;
+use runner::{ActiveRuns, RunControl};
 use store::logs::Level;
 use store::Db;
 
@@ -50,12 +57,76 @@ pub fn run() {
             .to_string();
             logging::audit(&db, Level::Info, "app", "DevLoop started", Some(&details));
 
+            // Phase 5 E10: a `running` run from a previous session is either
+            // paused on a repair proposal (left alone) or was interrupted
+            // (marked failed, so it holds nothing).
+            runner::recover_interrupted(&db);
+
+            // Section 18: retention, pruned at startup and logged.
+            if let Ok(settings) = db.with(store::settings::get) {
+                let days = settings.guards.log_retention_days;
+                if let Ok(pruned) = db.with(|conn| store::logs::prune_older_than(conn, days)) {
+                    if pruned > 0 {
+                        logging::audit(
+                            &db,
+                            Level::Info,
+                            "app",
+                            "activity log pruned",
+                            Some(
+                                &serde_json::json!({ "removed": pruned, "retentionDays": days })
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // Section 17: the price table, data not code.
+            let prices = cost::PriceTable::load(&handle);
+            logging::audit(
+                &db,
+                if prices.is_empty() {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
+                "cost",
+                "price table loaded",
+                Some(
+                    &serde_json::json!({ "models": prices.len(), "source": prices.source })
+                        .to_string(),
+                ),
+            );
+
+            // `log:appended` needs a handle; from here on every audit row
+            // reaches the Logs tab live.
+            logging::attach(handle.clone());
+
             app.manage(db);
+            app.manage(prices);
             app.manage(InflightMessages::default());
+            app.manage(ActiveRuns::default());
+            app.manage(RunControl::default());
+            app.manage(Processes::default());
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
+                // Section 12: closing the app kills all tracked processes.
+                if let Some(processes) = window.try_state::<Processes>() {
+                    let killed = processes.kill_all();
+                    if let Some(db) = window.try_state::<Db>() {
+                        if !killed.is_empty() {
+                            logging::audit(
+                                &db,
+                                Level::Info,
+                                "exec",
+                                "processes killed at shutdown",
+                                Some(&serde_json::json!({ "pids": killed }).to_string()),
+                            );
+                        }
+                    }
+                }
                 if let Some(db) = window.try_state::<Db>() {
                     logging::audit(&db, Level::Info, "app", "DevLoop shutting down", None);
                 }
@@ -67,6 +138,7 @@ pub fn run() {
             ipc::settings::update_settings,
             ipc::settings::get_launch_count,
             ipc::logs::get_logs,
+            ipc::logs::export_logs,
             ipc::open::open_app_url,
             ipc::secrets::set_api_key,
             ipc::secrets::has_api_key,
@@ -77,6 +149,7 @@ pub fn run() {
             ipc::projects::create_project,
             ipc::projects::update_project,
             ipc::projects::archive_project,
+            ipc::projects::init_project_git,
             ipc::projects::detect_project_commands,
             ipc::projects::inspect_project_folder,
             ipc::projects::get_project_commands,
@@ -92,6 +165,17 @@ pub fn run() {
             ipc::chat::preview_context,
             ipc::chat::list_models,
             ipc::chat::get_usage_summary,
+            ipc::chat::get_message,
+            ipc::changesets::get_changeset,
+            ipc::changesets::get_changeset_diff,
+            ipc::changesets::reject_changeset,
+            ipc::changesets::apply_changeset,
+            ipc::changesets::get_run,
+            ipc::changesets::revert_run,
+            ipc::changesets::list_runs,
+            ipc::changesets::cancel_run,
+            ipc::open::open_path,
+            ipc::open::open_log_file,
             ipc::context::list_project_files,
             ipc::context::list_context_rules,
             ipc::context::add_context_rule,

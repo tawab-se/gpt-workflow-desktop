@@ -3,8 +3,16 @@ import { create } from "zustand";
 import * as ipc from "@/lib/ipc";
 import type { Project, ProjectCommand } from "@/lib/ipc";
 import { useAppStore } from "@/store/useAppStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
 
 export type { Project };
+
+/** The folder's own name, for the project's default name (U2). */
+function basename(path: string): string {
+  const normalised = path.replace(/[/\\]+$/, "");
+  const segments = normalised.split(/[/\\]/);
+  return segments[segments.length - 1] || path;
+}
 
 interface ProjectState {
   projects: Project[];
@@ -30,6 +38,15 @@ interface ProjectState {
   archive: (id: number) => Promise<boolean>;
   setActiveProjectId: (id: number | null) => void;
   saveCommands: (id: number, commands: ProjectCommand[]) => Promise<boolean>;
+  /**
+   * One-click import (UX change U2): OS folder picker → inspect → create →
+   * select → Project Settings opens on Commands with the detected commands
+   * pre-filled. Nothing is saved to `project_commands` until the user clicks
+   * Save (AGENTS.md §7). A cancelled picker is a no-op.
+   */
+  importProject: () => Promise<Project | null>;
+  /** §7's `git init` with consent, after import (U3). */
+  initGit: (id: number) => Promise<boolean>;
 }
 
 /**
@@ -82,6 +99,47 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     } catch (e) {
       set({ error: ipc.describeError(e) });
       return null;
+    }
+  },
+
+  importProject: async () => {
+    set({ error: null });
+    try {
+      const picked = await ipc.pickProjectFolder();
+      if (!picked) return null;
+      const inspection = await ipc.inspectProjectFolder(picked);
+      const project = await ipc.createProject({
+        rootPath: picked,
+        name: basename(picked),
+        initGit: false,
+      });
+      set((s) => ({ projects: [project, ...s.projects] }));
+      get().setActiveProjectId(project.id);
+      useLayoutStore
+        .getState()
+        .openProjectSettings(
+          project.id,
+          inspection.isGit ? "commands" : "general",
+          inspection.commands,
+        );
+      return project;
+    } catch (e) {
+      set({ error: ipc.describeError(e) });
+      return null;
+    }
+  },
+
+  initGit: async (id) => {
+    set({ error: null });
+    try {
+      const updated = await ipc.initProjectGit(id);
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === updated.id ? updated : p)),
+      }));
+      return true;
+    } catch (e) {
+      set({ error: ipc.describeError(e) });
+      return false;
     }
   },
 

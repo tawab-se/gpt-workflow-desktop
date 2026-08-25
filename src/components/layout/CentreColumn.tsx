@@ -1,13 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { FolderPlus, MessagesSquare } from "lucide-react";
 
-import { AddProjectDialog } from "@/components/projects/AddProjectDialog";
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Composer } from "@/components/chat/Composer";
 import { Transcript } from "@/components/chat/Transcript";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/useAppStore";
-import { useActiveProject } from "@/store/useProjectStore";
+import { useActiveProject, useProjectStore } from "@/store/useProjectStore";
 import { useChatStore } from "@/store/useChatStore";
 
 /**
@@ -21,7 +20,8 @@ export function CentreColumn() {
   const project = useActiveProject();
   const settings = useAppStore((s) => s.settings);
   const keyStored = useAppStore((s) => s.keyStored);
-  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const importProject = useProjectStore((s) => s.importProject);
+  const projectError = useProjectStore((s) => s.error);
 
   const activeConversationId = useChatStore((s) => s.activeConversationId);
   const messages = useChatStore((s) => s.messages);
@@ -43,15 +43,21 @@ export function CentreColumn() {
         <EmptyState
           icon={FolderPlus}
           title="Add a project to begin"
-          description="DevLoop works against a local project directory. Point it at one and the chat, the diff, and the run loop all follow."
+          description="Choose a local project folder. DevLoop detects Git and your build, start, and test commands, and you confirm them before anything runs."
           action={
-            <Button size="sm" onClick={() => setAddProjectOpen(true)}>
-              <FolderPlus className="size-4" strokeWidth={1.5} />
-              Add project
-            </Button>
+            <div className="flex flex-col items-center gap-2">
+              <Button size="sm" onClick={() => void importProject()}>
+                <FolderPlus className="size-4" strokeWidth={1.5} />
+                Choose a folder…
+              </Button>
+              {projectError && (
+                <p role="alert" className="text-destructive text-[11px]">
+                  {projectError}
+                </p>
+              )}
+            </div>
           }
         />
-        <AddProjectDialog open={addProjectOpen} onOpenChange={setAddProjectOpen} />
       </section>
     );
   }
@@ -92,9 +98,13 @@ export function CentreColumn() {
 
       <Composer
         model={settings?.model ?? ""}
+        projectId={project.id}
+        conversationId={activeConversationId}
+        discoveryEnabled={project.discoveryEnabled}
         isStreaming={streamingMessageId !== null}
         disabledReason={disabledReason}
-        onSend={(content) => void send(project.id, content)}
+        maxRepairAttempts={settings?.guards.maxRepairAttempts}
+        onSend={(content, attachedPaths) => void send(project.id, content, attachedPaths)}
         onStop={() => void cancel()}
       />
     </section>

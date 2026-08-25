@@ -82,5 +82,75 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
             "The side panel width must be between {PANEL_WIDTH_MIN} and {PANEL_WIDTH_MAX} pixels."
         )));
     }
+
+    // Phase 5 W1: the guards the Runner enforces. Ranges are generous; the
+    // point is to refuse nonsense (a negative timeout) at the boundary.
+    let g = &settings.guards;
+    if !(0..=20).contains(&g.max_repair_attempts) {
+        return Err(IpcError::InvalidInput(
+            "Maximum repair attempts must be between 0 and 20.".into(),
+        ));
+    }
+    for (name, value) in [
+        ("build", g.build_timeout_seconds),
+        ("start", g.start_timeout_seconds),
+        ("test", g.test_timeout_seconds),
+        ("readiness", g.readiness_timeout_seconds),
+    ] {
+        if !(5..=7200).contains(&value) {
+            return Err(IpcError::InvalidInput(format!(
+                "The {name} timeout must be between 5 and 7200 seconds."
+            )));
+        }
+    }
+    if !(1_000..=100_000).contains(&g.max_excerpt_chars) {
+        return Err(IpcError::InvalidInput(
+            "The output excerpt ceiling must be between 1,000 and 100,000 characters.".into(),
+        ));
+    }
+
+    // Phase 6 W9: the discovery guards.
+    if !(1..=200).contains(&g.max_context_files) {
+        return Err(IpcError::InvalidInput(
+            "Maximum context files must be between 1 and 200.".into(),
+        ));
+    }
+    if !(1_000..=200_000).contains(&g.max_context_tokens) {
+        return Err(IpcError::InvalidInput(
+            "Maximum context tokens must be between 1,000 and 200,000.".into(),
+        ));
+    }
+    if !(0..=20_000).contains(&g.max_map_tokens) {
+        return Err(IpcError::InvalidInput(
+            "Maximum symbol-map tokens must be between 0 and 20,000.".into(),
+        ));
+    }
+    if !(1..=200).contains(&g.max_search_results) {
+        return Err(IpcError::InvalidInput(
+            "Maximum search results must be between 1 and 200.".into(),
+        ));
+    }
+    if !(1..=120).contains(&g.discovery_timeout_seconds) {
+        return Err(IpcError::InvalidInput(
+            "The discovery timeout must be between 1 and 120 seconds.".into(),
+        ));
+    }
+
+    // Phase 7: budgets and retention.
+    if !g.run_budget_usd.is_finite() || !(0.0..=1000.0).contains(&g.run_budget_usd) {
+        return Err(IpcError::InvalidInput(
+            "The run budget must be between $0 and $1000.".into(),
+        ));
+    }
+    if !g.daily_budget_usd.is_finite() || !(0.0..=10_000.0).contains(&g.daily_budget_usd) {
+        return Err(IpcError::InvalidInput(
+            "The daily budget must be between $0 and $10,000.".into(),
+        ));
+    }
+    if !(0..=3650).contains(&g.log_retention_days) {
+        return Err(IpcError::InvalidInput(
+            "Log retention must be between 0 and 3650 days.".into(),
+        ));
+    }
     Ok(())
 }

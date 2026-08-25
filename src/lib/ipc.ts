@@ -12,12 +12,9 @@ export interface AppInfo {
   name: string;
   version: string;
   tauriVersion: string;
-}
-
-interface RawAppInfo {
-  name: string;
-  version: string;
-  tauri_version: string;
+  dataDir: string;
+  priceTableSource: string;
+  priceTableModels: number;
 }
 
 /** Mirrors src-tauri/src/store/settings.rs::UiSettings. */
@@ -30,11 +27,32 @@ export interface UiSettings {
 }
 
 /** Mirrors src-tauri/src/store/settings.rs::Settings, which serialises camelCase. */
+/** Mirrors `store/settings.rs::GuardSettings` — section 14, read by the Runner. */
+export interface GuardSettings {
+  maxRepairAttempts: number;
+  confirmEachRepair: boolean;
+  stopOnRepeatedError: boolean;
+  buildTimeoutSeconds: number;
+  startTimeoutSeconds: number;
+  testTimeoutSeconds: number;
+  readinessTimeoutSeconds: number;
+  maxExcerptChars: number;
+  maxContextFiles: number;
+  maxContextTokens: number;
+  maxMapTokens: number;
+  maxSearchResults: number;
+  discoveryTimeoutSeconds: number;
+  runBudgetUsd: number;
+  dailyBudgetUsd: number;
+  logRetentionDays: number;
+}
+
 export interface Settings {
   providerBaseUrl: string;
   model: string;
   activeProjectId: number | null;
   ui: UiSettings;
+  guards: GuardSettings;
 }
 
 /** Mirrors src-tauri/src/store/logs.rs::LogRow. */
@@ -83,12 +101,7 @@ export function describeError(value: unknown): string {
 }
 
 export async function getAppInfo(): Promise<AppInfo> {
-  const raw = await invoke<RawAppInfo>("get_app_info");
-  return {
-    name: raw.name,
-    version: raw.version,
-    tauriVersion: raw.tauri_version,
-  };
+  return invoke<AppInfo>("get_app_info");
 }
 
 export async function getSettings(): Promise<Settings> {
@@ -107,14 +120,8 @@ export async function getLaunchCount(): Promise<number> {
  * Newest first. "all" is expressed as an absent level rather than a magic
  * string, because the backend treats an unrecognised level as an error.
  */
-export async function getLogs(
-  level: LogLevelFilter,
-  limit: number,
-): Promise<LogRow[]> {
-  return invoke<LogRow[]>("get_logs", {
-    level: level === "all" ? null : level,
-    limit,
-  });
+export async function getLogs(level: LogLevelFilter, limit: number): Promise<LogRow[]> {
+  return queryLogs({ level }, limit);
 }
 
 /**
@@ -122,6 +129,39 @@ export async function getLogs(
  * (section 22) — the frontend never reaches the shell itself, which is why the
  * window's capability set stays `core:default` + `opener:default`.
  */
+/** §18 filters (Phase 7 G8). `level` "all" or absent means every level. */
+export interface LogFilter {
+  level?: LogLevelFilter;
+  projectId?: number | null;
+  runId?: number | null;
+  /** Rows strictly older than this id — keyset pagination, newest first. */
+  beforeId?: number | null;
+}
+
+export async function queryLogs(filter: LogFilter, limit: number): Promise<LogRow[]> {
+  return invoke<LogRow[]>("get_logs", {
+    filter: {
+      level: filter.level && filter.level !== "all" ? filter.level : null,
+      projectId: filter.projectId ?? null,
+      runId: filter.runId ?? null,
+      beforeId: filter.beforeId ?? null,
+    },
+    limit,
+  });
+}
+
+/** Writes the current filter to a `.jsonl` the user chooses; null if cancelled. */
+export async function exportLogs(filter: LogFilter): Promise<string | null> {
+  return invoke<string | null>("export_logs", {
+    filter: {
+      level: filter.level && filter.level !== "all" ? filter.level : null,
+      projectId: filter.projectId ?? null,
+      runId: filter.runId ?? null,
+      beforeId: null,
+    },
+  });
+}
+
 export async function openAppUrl(url: string): Promise<void> {
   await invoke("open_app_url", { url });
 }
@@ -239,6 +279,11 @@ export async function archiveProject(id: number): Promise<void> {
   await invoke("archive_project", { id });
 }
 
+/** §7's `git init` with consent, after a one-click import (UX change U3). */
+export async function initProjectGit(id: number): Promise<Project> {
+  return invoke<Project>("init_project_git", { id });
+}
+
 /** Suggestion only — never executes anything (section 19). */
 export async function detectProjectCommands(id: number): Promise<SuggestedCommand[]> {
   return invoke<SuggestedCommand[]>("detect_project_commands", { id });
@@ -346,6 +391,13 @@ export interface MessageUsage {
   reasoningTokens: number;
 }
 
+/** A cost figure plus the calls it could not price (§17: label, never sum silently). */
+export interface CostTotal {
+  usd: number;
+  unpricedCalls: number;
+  calls: number;
+}
+
 /** Mirrors `src-tauri/src/store/usage.rs::UsageSummary`. */
 export interface UsageSummary {
   promptTokens: number;
@@ -353,15 +405,64 @@ export interface UsageSummary {
   cachedTokens: number;
   reasoningTokens: number;
   callCount: number;
+  conversation: CostTotal;
+  today: CostTotal;
+  project: CostTotal;
 }
 
-/** Mirrors `src-tauri/src/ipc/chat.rs::ContextPreviewEntry`. */
-export interface ContextPreviewEntry {
-  path: string;
-  included: boolean;
-  tokenCount: number;
-  excludedReason: ExcludedReason | null;
+/** Phase 7 G4: 80 % of the daily budget spent — once per local day. */
+export interface BudgetWarningEvent {
+  spentUsd: number;
+  limitUsd: number;
 }
+
+export function onBudgetWarning(
+  handler: (event: BudgetWarningEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<BudgetWarningEvent>("budget:warning", (e) => handler(e.payload));
+}
+
+/** §19 `log:appended`: a row was written; the Logs tab can live-tail. */
+export interface LogAppendedEvent {
+  id: number;
+  level: LogLevel;
+}
+
+export function onLogAppended(handler: (event: LogAppendedEvent) => void): Promise<UnlistenFn> {
+  return listen<LogAppendedEvent>("log:appended", (e) => handler(e.payload));
+}
+
+/** Mirrors `src-tauri/src/context/assemble.rs::ContextRow` (Phase 6). */
+export interface ContextRow {
+  path: string;
+  source: SelectionSource;
+  rankScore: number | null;
+  tokenCount: number;
+  included: boolean;
+  excludedReason: ExcludedReason | null;
+  denylistPattern: string | null;
+  lines: [number, number] | null;
+}
+
+export interface WithheldFile {
+  path: string;
+  pattern: string;
+}
+
+/** Mirrors the serialised half of `assemble.rs::ResolvedContext`. */
+export interface ContextPreview {
+  rows: ContextRow[];
+  symbolMapTokens: number;
+  symbolMapIncluded: boolean;
+  totalTokens: number;
+  withheld: WithheldFile[];
+  /** Set when discovery could not run; pins only were resolved (§15). */
+  unavailable: string | null;
+  droppedTracePaths: number;
+}
+
+/** The symbol map's row path in `ContextRow.path`. */
+export const SYMBOL_MAP_PATH = "(symbol map)";
 
 export async function listConversations(projectId: number): Promise<Conversation[]> {
   return invoke<Conversation[]>("list_conversations", { projectId });
@@ -385,8 +486,22 @@ export async function renameConversation(id: number, title: string): Promise<voi
   await invoke("rename_conversation", { id, title });
 }
 
-export async function previewContext(projectId: number): Promise<ContextPreviewEntry[]> {
-  return invoke<ContextPreviewEntry[]>("preview_context", { projectId });
+/**
+ * Full discovery on a draft message, returned but not recorded (Phase 6
+ * F11). `conversationId` null previews as a first message (symbol map due).
+ */
+export async function previewContext(
+  projectId: number,
+  conversationId: number | null,
+  draft: string,
+  attachedPaths: string[] = [],
+): Promise<ContextPreview> {
+  return invoke<ContextPreview>("preview_context", {
+    projectId,
+    conversationId,
+    draft,
+    attachedPaths,
+  });
 }
 
 export interface SendMessageResult {
@@ -403,6 +518,8 @@ export async function sendMessage(input: {
   conversationId: number;
   projectId: number;
   content: string;
+  /** Files attached to this message only (UX change U5/U6). */
+  attachedPaths: string[];
 }): Promise<SendMessageResult> {
   return invoke<SendMessageResult>("send_message", { input });
 }
@@ -487,12 +604,26 @@ export function onMessageError(
 export interface ContextResolvedEvent {
   messageId: number;
   fileCount: number;
+  tokens?: number;
+  withheld?: WithheldFile[];
 }
 
 export function onContextResolved(
   handler: (event: ContextResolvedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<ContextResolvedEvent>("context:resolved", (e) => handler(e.payload));
+}
+
+/** §15 failure behaviour: discovery could not run; the message went out with pins only. */
+export interface ContextUnavailableEvent {
+  conversationId: number;
+  reason: string;
+}
+
+export function onContextUnavailable(
+  handler: (event: ContextUnavailableEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ContextUnavailableEvent>("context:unavailable", (e) => handler(e.payload));
 }
 
 export function onUsageUpdated(
@@ -520,4 +651,268 @@ export interface ChangesetDiff {
   changesetId: number;
   summary: string;
   files: FileDiff[];
+}
+
+// --- Phase 3: changesets, the Apply gate, and runs (AGENTS.md §6, §9, §10, §19)
+
+export const CHANGESET_STATUSES = [
+  "proposed",
+  "applied",
+  "rejected",
+  "superseded",
+  "invalid",
+] as const;
+export type ChangesetStatus = (typeof CHANGESET_STATUSES)[number];
+
+/** Section 6's list plus `file_exists` (phase-3 decision C8). */
+export const VALIDATION_STATUSES = [
+  "valid",
+  "ambiguous_match",
+  "no_match",
+  "path_escape",
+  "file_missing",
+  "file_exists",
+] as const;
+export type ValidationStatus = (typeof VALIDATION_STATUSES)[number];
+
+/** Mirrors `src-tauri/src/store/changesets.rs::Changeset`. */
+export interface Changeset {
+  id: number;
+  conversationId: number;
+  projectId: number;
+  status: ChangesetStatus;
+  summary: string;
+  origin: "user_request" | "repair";
+  repairAttempt: number;
+  createdAt: string;
+  appliedAt: string | null;
+  /** The run a repair proposal belongs to (Phase 5 E6); null for an initial proposal. */
+  runId: number | null;
+}
+
+/** Mirrors `src-tauri/src/changeset/diff.rs::FileSummary`. */
+export interface ChangesetFile {
+  path: string;
+  op: EditOp;
+  additions: number;
+  deletions: number;
+  validationStatus: ValidationStatus;
+  reason: string | null;
+}
+
+export const RUN_STATUSES = [
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "budget_exceeded",
+  "attempts_exhausted",
+] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+
+export const RUN_STAGES = ["checkpoint", "apply", "build", "start", "test", "repair"] as const;
+export type RunStage = (typeof RUN_STAGES)[number];
+
+export const STEP_STATUSES = ["pending", "running", "passed", "failed", "skipped"] as const;
+export type StepStatus = (typeof STEP_STATUSES)[number];
+
+/** Mirrors `src-tauri/src/store/runs.rs::Run`. */
+export interface Run {
+  id: number;
+  projectId: number;
+  changesetId: number;
+  status: RunStatus;
+  checkpointSha: string | null;
+  attemptsUsed: number;
+  attemptsLimit: number;
+  costUsdTotal: number;
+  startedAt: string;
+  endedAt: string | null;
+  /** Set when Revert was used (Phase 4 D3); a run is reverted at most once. */
+  revertedAt: string | null;
+}
+
+/** `Run` plus whether its checkpoint step passed — the Revert precondition. */
+export type RunSummary = Run & { checkpointPassed: boolean };
+
+/** One Runs-tab row. Mirrors `src-tauri/src/store/runs.rs::RunListItem`. */
+export interface RunListItem {
+  run: Run;
+  changesetSummary: string;
+  checkpointPassed: boolean;
+  steps: RunStep[];
+}
+
+/** Mirrors `src-tauri/src/store/runs.rs::RunStep`. */
+export interface RunStep {
+  id: number;
+  runId: number;
+  attempt: number;
+  stage: RunStage;
+  status: StepStatus;
+  command: string | null;
+  exitCode: number | null;
+  durationMs: number | null;
+  outputPath: string | null;
+  outputExcerpt: string | null;
+}
+
+/** Mirrors `src-tauri/src/ipc/changesets.rs::ChangesetView`. */
+export interface ChangesetView {
+  changeset: Changeset;
+  files: ChangesetFile[];
+  run: RunSummary | null;
+  reasons: string[];
+  parseFailed: boolean;
+}
+
+/** Mirrors `src-tauri/src/ipc/changesets.rs::RunView`. */
+export interface RunView {
+  run: Run;
+  steps: RunStep[];
+}
+
+export async function getMessage(id: number): Promise<ChatMessage> {
+  return invoke<ChatMessage>("get_message", { id });
+}
+
+export async function getChangeset(id: number): Promise<ChangesetView> {
+  return invoke<ChangesetView>("get_changeset", { id });
+}
+
+export async function getChangesetDiff(id: number): Promise<ChangesetDiff> {
+  return invoke<ChangesetDiff>("get_changeset_diff", { id });
+}
+
+export async function rejectChangeset(id: number): Promise<void> {
+  await invoke("reject_changeset", { id });
+}
+
+/**
+ * The Apply gate (section 10). The only call that leads to a write, and it
+ * is made only from the Apply button. Returns the run as soon as its row
+ * exists; progress arrives as `run:state` / `run:complete` events.
+ */
+export async function applyChangeset(id: number): Promise<Run> {
+  return invoke<Run>("apply_changeset", { id });
+}
+
+export async function getRun(id: number): Promise<RunView> {
+  return invoke<RunView>("get_run", { id });
+}
+
+/**
+ * Section 11's revert. Called only from `RevertDialog`'s confirm button —
+ * never automatically (section 8).
+ */
+export async function revertRun(id: number): Promise<Run> {
+  return invoke<Run>("revert_run", { id });
+}
+
+export async function listRuns(projectId: number): Promise<RunListItem[]> {
+  return invoke<RunListItem[]>("list_runs", { projectId });
+}
+
+/** Section 8: Cancel — kills the current process; the run ends `cancelled`. */
+export async function cancelRun(id: number): Promise<void> {
+  await invoke("cancel_run", { id });
+}
+
+/** Reveal a stage log (or a project file) in the OS file manager. */
+export async function openPath(path: string): Promise<void> {
+  await invoke("open_path", { path });
+}
+
+export async function openLogFile(): Promise<void> {
+  await invoke("open_log_file");
+}
+
+// --- Phase 5: run events (AGENTS.md §19 `run:step`, `run:output`) ----------
+
+export type OutputSource = "out" | "err";
+
+export interface OutputLine {
+  source: OutputSource;
+  text: string;
+}
+
+export interface RunStepEvent {
+  runId: number;
+  step: RunStep;
+}
+
+export function onRunStep(handler: (event: RunStepEvent) => void): Promise<UnlistenFn> {
+  return listen<RunStepEvent>("run:step", (e) => handler(e.payload));
+}
+
+export interface RunOutputEvent {
+  runId: number;
+  stepId: number;
+  stage: RunStage;
+  lines: OutputLine[];
+}
+
+export function onRunOutput(handler: (event: RunOutputEvent) => void): Promise<UnlistenFn> {
+  return listen<RunOutputEvent>("run:output", (e) => handler(e.payload));
+}
+
+/** A row the backend created on its own (decision C6; Phase 5 repairs). */
+export interface MessageCreatedEvent {
+  message: ChatMessage;
+}
+
+export function onMessageCreated(
+  handler: (event: MessageCreatedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<MessageCreatedEvent>("message:created", (e) => handler(e.payload));
+}
+
+export interface ChangesetProposedEvent {
+  changesetId: number;
+  messageId: number;
+  summary: string;
+  fileCount: number;
+}
+
+export function onChangesetProposed(
+  handler: (event: ChangesetProposedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ChangesetProposedEvent>("changeset:proposed", (e) => handler(e.payload));
+}
+
+export interface ChangesetInvalidEvent {
+  changesetId: number;
+  messageId: number;
+  reasons: string[];
+  /** True when a reformat attempt follows this rejection (section 9). */
+  reformatting: boolean;
+}
+
+export function onChangesetInvalid(
+  handler: (event: ChangesetInvalidEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ChangesetInvalidEvent>("changeset:invalid", (e) => handler(e.payload));
+}
+
+export interface RunStateEvent {
+  runId: number;
+  changesetId: number;
+  state: string;
+}
+
+export function onRunState(handler: (event: RunStateEvent) => void): Promise<UnlistenFn> {
+  return listen<RunStateEvent>("run:state", (e) => handler(e.payload));
+}
+
+export interface RunCompleteEvent {
+  runId: number;
+  changesetId: number;
+  status: RunStatus;
+  message: string;
+}
+
+export function onRunComplete(
+  handler: (event: RunCompleteEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<RunCompleteEvent>("run:complete", (e) => handler(e.payload));
 }

@@ -16,6 +16,10 @@ dist-ssr
 src-tauri/target
 src-tauri/gen
 
+# Probe sidecar binaries (~60 MB each) — pinned in scripts/sidecar.json,
+# fetched by `pnpm fetch:sidecar`, verified by `pnpm verify:sidecar`.
+src-tauri/binaries/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

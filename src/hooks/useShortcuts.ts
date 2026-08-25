@@ -45,7 +45,7 @@ function shortcuts(): Shortcut[] {
     {
       key: ",",
       description: "Open settings",
-      run: () => layout.setSettingsOpen(true),
+      run: () => layout.openAppSettings(),
     },
   ];
 }

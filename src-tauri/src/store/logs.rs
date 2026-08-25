@@ -136,6 +136,59 @@ pub fn recent(
     Ok(rows)
 }
 
+/// Section 18's filters (Phase 7 G8): level, project, run, and keyset
+/// pagination on `id`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFilter {
+    pub level: Option<Level>,
+    pub project_id: Option<i64>,
+    pub run_id: Option<i64>,
+    /// Rows strictly older than this id (newest first).
+    pub before_id: Option<i64>,
+}
+
+/// Newest first, narrowed by every filter that is set.
+pub fn query(conn: &Connection, filter: &LogFilter, limit: u32) -> Result<Vec<LogRow>, StoreError> {
+    let mut sql = String::from(
+        "SELECT id, level, scope, message, project_id, run_id, data_json, created_at
+         FROM logs WHERE 1 = 1",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(level) = filter.level {
+        sql.push_str(" AND level = ?");
+        args.push(level.as_str().to_owned().into());
+    }
+    if let Some(project_id) = filter.project_id {
+        sql.push_str(" AND project_id = ?");
+        args.push(project_id.into());
+    }
+    if let Some(run_id) = filter.run_id {
+        sql.push_str(" AND run_id = ?");
+        args.push(run_id.into());
+    }
+    if let Some(before_id) = filter.before_id {
+        sql.push_str(" AND id < ?");
+        args.push(before_id.into());
+    }
+    sql.push_str(" ORDER BY id DESC LIMIT ?");
+    args.push(i64::from(limit).into());
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Section 18 retention: rows older than `days` are removed. Returns how
+/// many went. `days <= 0` prunes everything older than today.
+pub fn prune_older_than(conn: &Connection, days: i64) -> Result<usize, StoreError> {
+    let n = conn.execute(
+        "DELETE FROM logs WHERE created_at < datetime('now', ?1)",
+        params![format!("-{} days", days.max(0))],
+    )?;
+    Ok(n)
+}
+
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
     Ok(LogRow {
         id: row.get(0)?,

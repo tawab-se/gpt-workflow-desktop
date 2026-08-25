@@ -14,9 +14,12 @@ preceded by a recoverable checkpoint.
 
 ## Status
 
-**Phase 0 — Foundation.** The shell, database, credential storage, logging, IPC
-bridge, and CI. Projects, chat, changesets, and the run loop follow in Phases
-1–8.
+**Phases 0–6 implemented.** Shell, projects, streaming chat, structured
+changesets with the Apply gate, Git checkpoints and revert, the run loop
+(build → start → test → bounded repair), and automatic file discovery via the
+bundled Probe sidecar. Cost/budgets (Phase 7) and packaging (Phase 8) follow.
+Each phase's prompt in `prompts/` records what was built, what deviated from
+the spec, and what was verified.
 
 ## Stack
 
@@ -55,7 +58,13 @@ running.
 
 ```sh
 pnpm install
+pnpm fetch:sidecar   # downloads the pinned Probe binary into src-tauri/binaries/
 ```
+
+`fetch:sidecar` is required before the first Rust build: `tauri.conf.json`
+declares Probe as an external binary, and the Rust build script resolves it for
+the host target. The binaries (~60 MB each) are not committed; the pin and
+their SHA-256 are in `scripts/sidecar.json`.
 
 ## Run
 
@@ -81,11 +90,46 @@ cd src-tauri && cargo clippy --all-targets -- -D warnings
 ```
 
 `pnpm tauri build` is added when a change could affect packaging, capabilities,
-or the Rust build. `pnpm verify:sidecar` arrives with Phase 6.
+or the Rust build. `pnpm verify:sidecar` confirms the pinned Probe binary is
+present, executable, matches its SHA-256, and reports the pinned version; it
+runs automatically before every `pnpm tauri build`.
 
 **This project has no tests, by decision.** See `AGENTS.md` section 24. Do not
 add them. Verification is the checks above plus manual execution against the
 acceptance script in `PLAN.md` section 11.
+
+## Discovery engine (Probe)
+
+Automatic file discovery (`AGENTS.md` section 15) runs
+[Probe](https://github.com/probelabs/probe) as a sidecar process — never
+linked, never fetched at runtime. The pin lives in `scripts/sidecar.json`:
+
+- **Bump the pin:** change `tag` and `version`, update each asset's
+  `archiveSha256` from the release's `.sha256` files, run
+  `pnpm fetch:sidecar --force`, then copy the printed binary SHA-256s into
+  `binarySha256`. Re-check the CLI surface documented in
+  `src-tauri/src/context/sidecar.rs` against the new tag's `--help` before
+  shipping.
+- **Missing or wrong binary:** the app still runs; discovery reports itself
+  unavailable and messages go out with pinned files only. `pnpm tauri build`
+  refuses to build until `verify:sidecar` passes.
+
+Probe is Apache-2.0; see `NOTICE`.
+
+## Prices and budgets
+
+Costs (`AGENTS.md` section 17) come from `src-tauri/resources/model-prices.json`,
+generated from LiteLLM's price list (MIT; see `NOTICE`) and bundled as a
+resource. A model missing from the table is shown as **unpriced** — never
+zero — and the budget ceilings cannot apply to it (a warning is logged).
+
+- **Refresh without a rebuild:** drop a newer copy at `<data dir>/model-prices.json`
+  (same shape) and restart; the override wins over the bundled file.
+- **Regenerate the bundled table:** `node scripts/update-prices.mjs` (or pass a
+  local path to a downloaded `model_prices_and_context_window.json`).
+
+Budgets, timeouts, and context limits are edited in Settings → Limits (Basic
+and Advanced tiers); every value is enforced by the run loop regardless of tier.
 
 ## Where things live
 

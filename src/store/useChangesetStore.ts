@@ -1,0 +1,165 @@
+import { create } from "zustand";
+
+import * as ipc from "@/lib/ipc";
+import type { ChangesetDiff, ChangesetView, RunStatus } from "@/lib/ipc";
+import { useLayoutStore } from "@/store/useLayoutStore";
+
+/**
+ * Changeset cards and the Diff tab (AGENTS.md §10, §20; phase-3 W6).
+ *
+ * Event listeners are registered once at module load, as in
+ * `useChatStore` — a card remounting must never double-subscribe.
+ *
+ * `apply` and `reject` are the only two paths out of `proposed`, and
+ * `apply` is called from exactly one button. Nothing here writes a file; the
+ * backend's Runner does, after its checkpoint.
+ */
+
+/** What the card shows after a run ends, keyed by changeset id. */
+export interface RunOutcome {
+  status: RunStatus;
+  message: string;
+}
+
+interface ChangesetState {
+  views: Record<number, ChangesetView>;
+  loading: Record<number, boolean>;
+  errors: Record<number, string>;
+  /** Current stage name while a run is in flight, keyed by changeset id. */
+  runStage: Record<number, string>;
+  /** The last `run:complete` for a changeset, until the view reloads. */
+  runOutcome: Record<number, RunOutcome>;
+
+  activeDiffId: number | null;
+  diff: ChangesetDiff | null;
+  diffLoading: boolean;
+  diffError: string | null;
+
+  load: (id: number) => Promise<void>;
+  /** Loads the diff and shows the Diff tab. */
+  viewDiff: (id: number) => Promise<void>;
+  /** Loads the diff without changing the panel (auto-select on proposal). */
+  selectDiff: (id: number) => Promise<void>;
+  apply: (id: number) => Promise<void>;
+  reject: (id: number) => Promise<void>;
+  clear: () => void;
+}
+
+function without<T>(record: Record<number, T>, key: number): Record<number, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+export const useChangesetStore = create<ChangesetState>()((set, get) => {
+  const loadDiff = async (id: number) => {
+    set({ activeDiffId: id, diffLoading: true, diffError: null });
+    try {
+      const diff = await ipc.getChangesetDiff(id);
+      if (get().activeDiffId !== id) return;
+      set({ diff, diffLoading: false });
+    } catch (e) {
+      if (get().activeDiffId !== id) return;
+      set({ diff: null, diffLoading: false, diffError: ipc.describeError(e) });
+    }
+  };
+
+  void ipc.onChangesetProposed(({ changesetId }) => {
+    void get().load(changesetId);
+    void get().selectDiff(changesetId);
+  });
+
+  void ipc.onChangesetInvalid(({ changesetId }) => {
+    void get().load(changesetId);
+  });
+
+  void ipc.onRunState(({ changesetId, state }) => {
+    // "reverted" is an outcome, not a stage (Phase 4): refresh the view
+    // and the diff, and leave the stage indicator alone.
+    if (state === "reverted") {
+      void get().load(changesetId);
+      if (get().activeDiffId === changesetId) void loadDiff(changesetId);
+      return;
+    }
+    set((s) => ({ runStage: { ...s.runStage, [changesetId]: state } }));
+  });
+
+  void ipc.onRunComplete(({ changesetId, status, message }) => {
+    set((s) => ({
+      runStage: without(s.runStage, changesetId),
+      runOutcome: { ...s.runOutcome, [changesetId]: { status, message } },
+    }));
+    void get().load(changesetId);
+    if (get().activeDiffId === changesetId) void loadDiff(changesetId);
+  });
+
+  return {
+    views: {},
+    loading: {},
+    errors: {},
+    runStage: {},
+    runOutcome: {},
+    activeDiffId: null,
+    diff: null,
+    diffLoading: false,
+    diffError: null,
+
+    load: async (id) => {
+      set((s) => ({ loading: { ...s.loading, [id]: true }, errors: without(s.errors, id) }));
+      try {
+        const view = await ipc.getChangeset(id);
+        set((s) => ({
+          views: { ...s.views, [id]: view },
+          loading: without(s.loading, id),
+        }));
+      } catch (e) {
+        set((s) => ({
+          loading: without(s.loading, id),
+          errors: { ...s.errors, [id]: ipc.describeError(e) },
+        }));
+      }
+    },
+
+    viewDiff: async (id) => {
+      const layout = useLayoutStore.getState();
+      layout.setPanelTab("diff");
+      if (!layout.panelOpen) layout.togglePanel();
+      await loadDiff(id);
+    },
+
+    selectDiff: loadDiff,
+
+    apply: async (id) => {
+      set((s) => ({ errors: without(s.errors, id), runOutcome: without(s.runOutcome, id) }));
+      try {
+        await ipc.applyChangeset(id);
+      } catch (e) {
+        set((s) => ({ errors: { ...s.errors, [id]: ipc.describeError(e) } }));
+      }
+    },
+
+    reject: async (id) => {
+      set((s) => ({ errors: without(s.errors, id) }));
+      try {
+        await ipc.rejectChangeset(id);
+        await get().load(id);
+      } catch (e) {
+        set((s) => ({ errors: { ...s.errors, [id]: ipc.describeError(e) } }));
+      }
+    },
+
+    clear: () =>
+      set({
+        views: {},
+        loading: {},
+        errors: {},
+        runStage: {},
+        runOutcome: {},
+        activeDiffId: null,
+        diff: null,
+        diffLoading: false,
+        diffError: null,
+      }),
+  };
+});

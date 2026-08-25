@@ -64,6 +64,27 @@ pub fn rename(conn: &Connection, id: i64, title: &str) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Phase 6 F5: the file-set fingerprint the symbol map was last sent
+/// against. `None` means it has never been sent in this conversation.
+pub fn symbol_map_hash(conn: &Connection, id: i64) -> Result<Option<String>, StoreError> {
+    conn.query_row(
+        "SELECT symbol_map_hash FROM conversations WHERE id = ?1",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(Into::into)
+}
+
+pub fn set_symbol_map_hash(conn: &Connection, id: i64, hash: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE conversations SET symbol_map_hash = ?2 WHERE id = ?1",
+        params![id, hash],
+    )?;
+    Ok(())
+}
+
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation {
         id: row.get(0)?,

@@ -4,7 +4,8 @@ import { CentreColumn } from "@/components/layout/CentreColumn";
 import { Rail } from "@/components/layout/Rail";
 import { SidePanel } from "@/components/layout/SidePanel";
 import { TopBar } from "@/components/layout/TopBar";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { AppSettingsWindow } from "@/components/settings/AppSettingsWindow";
+import { ProjectSettingsWindow } from "@/components/settings/ProjectSettingsWindow";
 import {
   ResizableGroup,
   ResizableHandle,
@@ -105,15 +106,11 @@ export function AppShell() {
           </ResizableGroup>
         </div>
 
-        <SettingsDialogHost />
+        {/* The two settings windows (UX change U1) read their open state
+            from the layout store, so nothing here re-renders when they open. */}
+        <AppSettingsWindow />
+        <ProjectSettingsWindow />
       </div>
     </TooltipProvider>
   );
-}
-
-/** Kept separate so opening Settings does not re-render the whole shell. */
-function SettingsDialogHost() {
-  const open = useLayoutStore((s) => s.settingsOpen);
-  const setOpen = useLayoutStore((s) => s.setSettingsOpen);
-  return <SettingsDialog open={open} onOpenChange={setOpen} />;
 }

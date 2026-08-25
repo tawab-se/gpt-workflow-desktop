@@ -1,0 +1,894 @@
+//! The run state machine. AGENTS.md section 4's Runner layer; section 8 is
+//! the spec.
+//!
+//! Phase 3 shipped CHECKPOINT → APPLY; Phase 4 added revert; Phase 5 adds
+//! BUILD → START → TEST, repair, cancel, and pause/resume on top of the same
+//! rows. The Apply gate (section 10): `start_apply_run` and `resume_run`
+//! are the only paths that write to the tree, and both are reached only
+//! from the `apply_changeset` command, which is reached only from the Apply
+//! button.
+
+pub mod guards;
+pub mod pipeline;
+pub mod repair;
+pub mod stages;
+pub mod turn;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use tauri::{AppHandle, Emitter, Manager};
+use tokio_util::sync::CancellationToken;
+
+use crate::changeset::{self, apply::Applied, ChangesetError};
+use crate::exec::Processes;
+use crate::git::{self, checkpoint, CheckpointError, CheckpointRequest, RevertError};
+use crate::logging;
+use crate::platform::{self, PlatformError};
+use crate::store::changesets::{self as cs_store, Changeset, ChangesetStatus, Origin};
+use crate::store::logs::Level;
+use crate::store::projects::{self, Project, ProjectCommand};
+use crate::store::runs::{self, Run, RunStatus, Stage, StepStatus};
+use crate::store::settings::{self, GuardSettings};
+use crate::store::{messages, Db, StoreError};
+
+/// Projects with a run task in flight. Runs are sequential per project. A
+/// run paused on a repair proposal (E10) holds no slot — the database's
+/// `running` status covers it, see `has_running_for_project`.
+#[derive(Default)]
+pub struct ActiveRuns {
+    projects: Mutex<HashSet<i64>>,
+}
+
+impl ActiveRuns {
+    fn try_claim(&self, project_id: i64) -> bool {
+        match self.projects.lock() {
+            Ok(mut set) => set.insert(project_id),
+            Err(_) => false,
+        }
+    }
+
+    fn release(&self, project_id: i64) {
+        if let Ok(mut set) = self.projects.lock() {
+            set.remove(&project_id);
+        }
+    }
+}
+
+/// Per-run cancellation (section 8 "the user clicks Cancel").
+#[derive(Default)]
+pub struct RunControl {
+    cancels: Mutex<HashMap<i64, CancellationToken>>,
+}
+
+impl RunControl {
+    fn register(&self, run_id: i64) -> CancellationToken {
+        let token = CancellationToken::new();
+        if let Ok(mut map) = self.cancels.lock() {
+            map.insert(run_id, token.clone());
+        }
+        token
+    }
+
+    fn cancel(&self, run_id: i64) -> bool {
+        match self.cancels.lock() {
+            Ok(map) => match map.get(&run_id) {
+                Some(token) => {
+                    token.cancel();
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn finish(&self, run_id: i64) {
+        if let Ok(mut map) = self.cancels.lock() {
+            map.remove(&run_id);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    #[error("{0}")]
+    Store(#[from] StoreError),
+
+    #[error("changeset {0} was not found")]
+    NotFound(i64),
+
+    #[error("project {0} was not found")]
+    ProjectNotFound(i64),
+
+    #[error("changeset {id} is {status}; only a proposed changeset can be applied")]
+    InvalidState { id: i64, status: &'static str },
+
+    #[error("a run is already in progress for this project")]
+    RunInProgress,
+
+    #[error("run {0} was not found")]
+    RunNotFound(i64),
+
+    #[error("run {0} is still running; wait for it to finish before reverting")]
+    RunActive(i64),
+
+    #[error("run {0} is not running")]
+    RunNotActive(i64),
+
+    #[error("run {0} has no checkpoint to revert to — nothing was written by it")]
+    NoCheckpoint(i64),
+
+    #[error("run {0} has already been reverted")]
+    AlreadyReverted(i64),
+
+    #[error("run {0} is not paused on this proposal")]
+    NotPaused(i64),
+
+    #[error("{0}")]
+    Platform(#[from] PlatformError),
+
+    #[error("revert failed: {0}")]
+    Revert(#[from] RevertError),
+}
+
+impl RunnerError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RunnerError::Store(_) => "store_error",
+            RunnerError::NotFound(_)
+            | RunnerError::ProjectNotFound(_)
+            | RunnerError::RunNotFound(_) => "not_found",
+            RunnerError::InvalidState { .. }
+            | RunnerError::RunActive(_)
+            | RunnerError::RunNotActive(_)
+            | RunnerError::NoCheckpoint(_)
+            | RunnerError::AlreadyReverted(_)
+            | RunnerError::NotPaused(_) => "invalid_state",
+            RunnerError::RunInProgress => "run_in_progress",
+            RunnerError::Platform(_) => "platform_error",
+            RunnerError::Revert(_) => "revert_failed",
+        }
+    }
+}
+
+/// Why CHECKPOINT or APPLY failed. Each maps to a stable code.
+#[derive(Debug, thiserror::Error)]
+pub enum StageFailure {
+    #[error("checkpoint could not be created — nothing was written: {0}")]
+    Checkpoint(#[from] CheckpointError),
+
+    #[error("the changeset no longer matches the working tree — nothing was written: {}", .0.join("; "))]
+    Invalid(Vec<String>),
+
+    #[error("{0}")]
+    Apply(ChangesetError),
+
+    #[error("{0}")]
+    Malformed(ChangesetError),
+
+    #[error("{0}")]
+    Store(#[from] StoreError),
+
+    #[error("{0}")]
+    Platform(#[from] PlatformError),
+}
+
+impl StageFailure {
+    pub fn code(&self) -> &'static str {
+        match self {
+            StageFailure::Checkpoint(_) => "checkpoint_failed",
+            StageFailure::Invalid(_) => "changeset_invalid",
+            StageFailure::Apply(_) => "apply_failed",
+            StageFailure::Malformed(_) => "changeset_invalid",
+            StageFailure::Store(_) => "store_error",
+            StageFailure::Platform(_) => "platform_error",
+        }
+    }
+}
+
+/// Everything one run's task needs. Built once by `start_apply_run` or
+/// `resume_run`; guards are read from settings at that moment (section 14).
+pub struct RunContext {
+    pub app: AppHandle,
+    pub run_id: i64,
+    /// The initial proposal — what `run:state` events are keyed on in the UI.
+    pub changeset_id: i64,
+    pub project: Project,
+    pub conversation_id: i64,
+    pub guards: GuardSettings,
+    pub commands: Vec<ProjectCommand>,
+    pub cancel: CancellationToken,
+    pub runs_dir: PathBuf,
+    /// The user's request that led to the initial proposal (section 8's
+    /// repair message names it).
+    pub original_request: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl RunContext {
+    pub fn db(&self) -> tauri::State<'_, Db> {
+        self.app.state::<Db>()
+    }
+
+    pub fn processes(&self) -> tauri::State<'_, Processes> {
+        self.app.state::<Processes>()
+    }
+
+    pub fn root(&self) -> &Path {
+        Path::new(&self.project.root_path)
+    }
+}
+
+/// Section 10: the Apply button on an initial proposal. Creates the run,
+/// claims the project, and hands the pipeline to a tokio task. Returns as
+/// soon as the `runs` row exists; progress arrives as events.
+pub fn start_apply_run(app: &AppHandle, changeset_id: i64) -> Result<Run, RunnerError> {
+    let db = app.state::<Db>();
+    let active = app.state::<ActiveRuns>();
+
+    let changeset = db
+        .with(|conn| cs_store::get(conn, changeset_id))?
+        .ok_or(RunnerError::NotFound(changeset_id))?;
+    if changeset.status != ChangesetStatus::Proposed {
+        return Err(RunnerError::InvalidState {
+            id: changeset.id,
+            status: changeset.status.as_str(),
+        });
+    }
+    let project = db
+        .with(|conn| projects::get(conn, changeset.project_id))?
+        .ok_or(RunnerError::ProjectNotFound(changeset.project_id))?;
+
+    if db.with(|conn| runs::has_running_for_project(conn, project.id))?
+        || !active.try_claim(project.id)
+    {
+        return Err(RunnerError::RunInProgress);
+    }
+
+    let guards = db.with(settings::get).map(|s| s.guards);
+    let run = db.with(|conn| {
+        let guards = settings::get(conn)?.guards;
+        runs::create(conn, project.id, changeset.id, guards.max_repair_attempts)
+    });
+    let run = match (run, guards) {
+        (Ok(run), Ok(_)) => run,
+        (Err(err), _) | (_, Err(err)) => {
+            active.release(project.id);
+            return Err(err.into());
+        }
+    };
+
+    let ctx = match build_context(app, &run, &project, &changeset) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            active.release(project.id);
+            let _ = db.with(|conn| runs::set_status(conn, run.id, RunStatus::Failed));
+            return Err(err);
+        }
+    };
+
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "run started",
+        Some(
+            &serde_json::json!({
+                "runId": run.id,
+                "projectId": project.id,
+                "changesetId": changeset.id,
+                "attemptsLimit": run.attempts_limit,
+            })
+            .to_string(),
+        ),
+    );
+    emit_state(app, run.id, changeset.id, "running");
+
+    tauri::async_runtime::spawn(async move {
+        pipeline::run_new(ctx, changeset).await;
+    });
+
+    Ok(run)
+}
+
+/// Section 10 with `confirm_each_repair` on (E10): Apply on a repair
+/// proposal continues the run that paused on it.
+pub fn resume_run(app: &AppHandle, repair: Changeset) -> Result<Run, RunnerError> {
+    let db = app.state::<Db>();
+    let active = app.state::<ActiveRuns>();
+
+    let run_id = repair.run_id.ok_or(RunnerError::NotFound(repair.id))?;
+    let run = db
+        .with(|conn| runs::get(conn, run_id))?
+        .ok_or(RunnerError::RunNotFound(run_id))?;
+    if run.status != RunStatus::Running {
+        return Err(RunnerError::NotPaused(run_id));
+    }
+    if repair.status != ChangesetStatus::Proposed {
+        return Err(RunnerError::InvalidState {
+            id: repair.id,
+            status: repair.status.as_str(),
+        });
+    }
+    let project = db
+        .with(|conn| projects::get(conn, run.project_id))?
+        .ok_or(RunnerError::ProjectNotFound(run.project_id))?;
+    if !active.try_claim(project.id) {
+        return Err(RunnerError::RunInProgress);
+    }
+
+    let initial = db
+        .with(|conn| cs_store::get(conn, run.changeset_id))?
+        .ok_or(RunnerError::NotFound(run.changeset_id))?;
+    let ctx = match build_context(app, &run, &project, &initial) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            active.release(project.id);
+            return Err(err);
+        }
+    };
+
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "run resumed",
+        Some(
+            &serde_json::json!({
+                "runId": run.id,
+                "projectId": project.id,
+                "changesetId": repair.id,
+                "repairAttempt": repair.repair_attempt,
+            })
+            .to_string(),
+        ),
+    );
+    emit_state(app, run.id, run.changeset_id, "running");
+
+    tauri::async_runtime::spawn(async move {
+        pipeline::run_resume(ctx, repair).await;
+    });
+
+    Ok(run)
+}
+
+/// Reject on a repair proposal the run is paused on: the run ends
+/// `cancelled` (E10) and the proposal is `rejected`.
+pub fn reject_paused(app: &AppHandle, repair: &Changeset) -> Result<(), RunnerError> {
+    let db = app.state::<Db>();
+    let run_id = repair.run_id.ok_or(RunnerError::NotFound(repair.id))?;
+    let run = db
+        .with(|conn| runs::get(conn, run_id))?
+        .ok_or(RunnerError::RunNotFound(run_id))?;
+    if run.status != RunStatus::Running {
+        return Err(RunnerError::NotPaused(run_id));
+    }
+    db.with(|conn| cs_store::set_status(conn, repair.id, ChangesetStatus::Rejected))?;
+    db.with(|conn| runs::set_status(conn, run_id, RunStatus::Cancelled))?;
+    app.state::<Processes>()
+        .kill_run_processes(run_id, run.project_id);
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "run cancelled — repair proposal rejected",
+        Some(&serde_json::json!({ "runId": run_id, "changesetId": repair.id }).to_string()),
+    );
+    app.emit(
+        "run:complete",
+        &serde_json::json!({
+            "runId": run_id,
+            "changesetId": run.changeset_id,
+            "status": RunStatus::Cancelled,
+            "message": "Cancelled — the repair proposal was rejected.",
+        }),
+    )
+    .ok();
+    Ok(())
+}
+
+/// Section 8: "the user clicks Cancel → `cancelled`, with any running child
+/// process killed." The task observes the token and finishes the run.
+pub fn cancel_run(app: &AppHandle, run_id: i64) -> Result<(), RunnerError> {
+    let db = app.state::<Db>();
+    let run = db
+        .with(|conn| runs::get(conn, run_id))?
+        .ok_or(RunnerError::RunNotFound(run_id))?;
+    if run.status != RunStatus::Running {
+        return Err(RunnerError::RunNotActive(run_id));
+    }
+    let signalled = app.state::<RunControl>().cancel(run_id);
+    app.state::<Processes>()
+        .kill_run_processes(run_id, run.project_id);
+    if !signalled {
+        // Paused (no task) — finish it here.
+        db.with(|conn| runs::set_status(conn, run_id, RunStatus::Cancelled))?;
+        if let Some(pending) = db.with(|conn| cs_store::pending_repair_for_run(conn, run_id))? {
+            db.with(|conn| cs_store::set_status(conn, pending.id, ChangesetStatus::Rejected))?;
+        }
+        app.emit(
+            "run:complete",
+            &serde_json::json!({
+                "runId": run_id,
+                "changesetId": run.changeset_id,
+                "status": RunStatus::Cancelled,
+                "message": "Cancelled.",
+            }),
+        )
+        .ok();
+    }
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "run cancel requested",
+        Some(&serde_json::json!({ "runId": run_id, "projectId": run.project_id }).to_string()),
+    );
+    Ok(())
+}
+
+/// Startup (E10): a `running` run with a pending repair proposal is paused
+/// and stays that way; one without is marked `failed` as interrupted.
+pub fn recover_interrupted(db: &Db) {
+    let running = match db.with(runs::list_running) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for run in running {
+        let pending = db
+            .with(|conn| cs_store::pending_repair_for_run(conn, run.id))
+            .ok()
+            .flatten();
+        if pending.is_some() {
+            continue;
+        }
+        let _ = db.with(|conn| runs::set_status(conn, run.id, RunStatus::Failed));
+        logging::audit(
+            db,
+            Level::Warn,
+            "runner",
+            "run interrupted by a previous shutdown",
+            Some(&serde_json::json!({ "runId": run.id, "projectId": run.project_id }).to_string()),
+        );
+    }
+}
+
+/// Revert to the run's checkpoint. AGENTS.md section 11; Phase 4 D1/D2/D8,
+/// Phase 5 E12 (kill first).
+pub fn revert_run(app: &AppHandle, run_id: i64) -> Result<Run, RunnerError> {
+    let db = app.state::<Db>();
+    let active = app.state::<ActiveRuns>();
+
+    let run = db
+        .with(|conn| runs::get(conn, run_id))?
+        .ok_or(RunnerError::RunNotFound(run_id))?;
+    if !run.status.is_terminal() {
+        return Err(RunnerError::RunActive(run_id));
+    }
+    if run.reverted_at.is_some() {
+        return Err(RunnerError::AlreadyReverted(run_id));
+    }
+    if !db.with(|conn| runs::checkpoint_passed(conn, run_id))? {
+        return Err(RunnerError::NoCheckpoint(run_id));
+    }
+    let project = db
+        .with(|conn| projects::get(conn, run.project_id))?
+        .ok_or(RunnerError::ProjectNotFound(run.project_id))?;
+
+    if !active.try_claim(project.id) {
+        return Err(RunnerError::RunInProgress);
+    }
+    let result = do_revert(app, &db, &run, &project);
+    active.release(project.id);
+
+    let (label, level, message) = match &result {
+        Ok(()) => (
+            run.checkpoint_sha
+                .clone()
+                .unwrap_or_else(|| "snapshot".to_owned()),
+            Level::Info,
+            "run reverted",
+        ),
+        Err(err) => (err.to_string(), Level::Error, "revert failed"),
+    };
+    logging::audit(
+        &db,
+        level,
+        "runner",
+        message,
+        Some(
+            &serde_json::json!({
+                "runId": run_id,
+                "projectId": project.id,
+                "changesetId": run.changeset_id,
+                "sha": run.checkpoint_sha,
+                "detail": label,
+            })
+            .to_string(),
+        ),
+    );
+    result?;
+
+    db.with(|conn| runs::mark_reverted(conn, run_id))?;
+    emit_state(app, run_id, run.changeset_id, "reverted");
+    db.with(|conn| runs::get(conn, run_id))?
+        .ok_or(RunnerError::RunNotFound(run_id))
+}
+
+fn do_revert(app: &AppHandle, db: &Db, run: &Run, project: &Project) -> Result<(), RunnerError> {
+    let root = Path::new(&project.root_path);
+
+    // Section 11: kill every process this run started before touching the
+    // tree (Phase 5 E12 — Phase 4's insertion point, now real).
+    let killed = app
+        .state::<Processes>()
+        .kill_run_processes(run.id, project.id);
+    if !killed.is_empty() {
+        logging::audit(
+            db,
+            Level::Info,
+            "exec",
+            "processes killed before revert",
+            Some(&serde_json::json!({ "runId": run.id, "pids": killed }).to_string()),
+        );
+    }
+
+    match &run.checkpoint_sha {
+        Some(sha) => {
+            // Every changeset the run applied: the initial one and its
+            // repairs (E6) — their created files are what a reset leaves
+            // behind (Phase 4 D1).
+            let mut ids = vec![run.changeset_id];
+            ids.extend(
+                db.with(|conn| cs_store::list_for_run(conn, run.id))?
+                    .into_iter()
+                    .filter(|c| c.status == ChangesetStatus::Applied)
+                    .map(|c| c.id),
+            );
+            let mut created: Vec<String> = Vec::new();
+            for id in ids {
+                created.extend(
+                    db.with(|conn| cs_store::list_edits(conn, id))?
+                        .into_iter()
+                        .filter(|e| e.op == crate::store::changesets::EditOp::Create)
+                        .map(|e| e.path),
+                );
+            }
+            git::revert_to_commit(root, sha, &created)?;
+        }
+        None => {
+            let dir = checkpoint::snapshot_dir(&platform::runs_dir(app)?, run.id);
+            git::restore_snapshot(root, &dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_context(
+    app: &AppHandle,
+    run: &Run,
+    project: &Project,
+    initial: &Changeset,
+) -> Result<RunContext, RunnerError> {
+    let db = app.state::<Db>();
+    let settings = db.with(settings::get)?;
+    let commands = db.with(|conn| projects::commands_for(conn, project.id))?;
+    let runs_dir = platform::runs_dir(app)?;
+    let original_request = db.with(|conn| {
+        let rows = messages::list(conn, initial.conversation_id)?;
+        Ok(repair::original_request(&rows, initial.id))
+    })?;
+    let cancel = app.state::<RunControl>().register(run.id);
+
+    Ok(RunContext {
+        app: app.clone(),
+        run_id: run.id,
+        changeset_id: run.changeset_id,
+        project: project.clone(),
+        conversation_id: initial.conversation_id,
+        guards: settings.guards,
+        commands,
+        cancel,
+        runs_dir,
+        original_request,
+        model: settings.model,
+        base_url: settings.provider_base_url,
+    })
+}
+
+/// Every run ends here exactly once: status, audit, `run:complete`, and the
+/// slot and token released.
+pub(crate) fn finish_run(ctx: &RunContext, status: RunStatus, message: String, code: &str) {
+    let db = ctx.db();
+    let run = db.with(|conn| runs::get(conn, ctx.run_id)).ok().flatten();
+    let changeset_id = run.map(|r| r.changeset_id).unwrap_or(0);
+    let _ = db.with(|conn| runs::set_status(conn, ctx.run_id, status));
+
+    let (level, title) = match status {
+        RunStatus::Succeeded => (Level::Info, "run succeeded"),
+        RunStatus::Cancelled => (Level::Info, "run cancelled"),
+        RunStatus::AttemptsExhausted => (Level::Warn, "run ended: attempts exhausted"),
+        RunStatus::BudgetExceeded => (Level::Warn, "run ended: budget exceeded"),
+        RunStatus::Failed => (Level::Error, "run failed"),
+        RunStatus::Running => (Level::Error, "run left running"),
+    };
+    logging::audit(
+        &db,
+        level,
+        "runner",
+        title,
+        Some(
+            &serde_json::json!({
+                "runId": ctx.run_id,
+                "projectId": ctx.project.id,
+                "changesetId": changeset_id,
+                "code": code,
+                "message": message,
+            })
+            .to_string(),
+        ),
+    );
+    ctx.app
+        .emit(
+            "run:complete",
+            &serde_json::json!({
+                "runId": ctx.run_id,
+                "changesetId": changeset_id,
+                "status": status,
+                "message": message,
+            }),
+        )
+        .ok();
+
+    release(ctx);
+}
+
+/// Pause (E10): the task ends, the run stays `running`, the slot is freed.
+pub(crate) fn pause_run(ctx: &RunContext, repair_changeset_id: i64) {
+    let db = ctx.db();
+    let run = db.with(|conn| runs::get(conn, ctx.run_id)).ok().flatten();
+    let changeset_id = run.map(|r| r.changeset_id).unwrap_or(0);
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "run paused for repair confirmation",
+        Some(
+            &serde_json::json!({
+                "runId": ctx.run_id,
+                "projectId": ctx.project.id,
+                "repairChangesetId": repair_changeset_id,
+            })
+            .to_string(),
+        ),
+    );
+    emit_state(&ctx.app, ctx.run_id, changeset_id, "paused");
+    release(ctx);
+}
+
+fn release(ctx: &RunContext) {
+    ctx.app.state::<RunControl>().finish(ctx.run_id);
+    ctx.app.state::<ActiveRuns>().release(ctx.project.id);
+}
+
+pub(crate) fn emit_state(app: &AppHandle, run_id: i64, changeset_id: i64, state: &str) {
+    app.emit(
+        "run:state",
+        &serde_json::json!({ "runId": run_id, "changesetId": changeset_id, "state": state }),
+    )
+    .ok();
+}
+
+pub(crate) fn emit_step(app: &AppHandle, db: &Db, run_id: i64, step_id: i64) {
+    if let Ok(Some(step)) = db.with(|conn| runs::get_step(conn, step_id)) {
+        app.emit(
+            "run:step",
+            &serde_json::json!({ "runId": run_id, "step": step }),
+        )
+        .ok();
+    }
+}
+
+pub(crate) fn elapsed(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+/// CHECKPOINT → APPLY for the initial proposal (Phase 3, unchanged in
+/// substance). Synchronous; the pipeline calls it under `spawn_blocking`.
+pub(crate) fn initial_apply(
+    app: &AppHandle,
+    db: &Db,
+    run_id: i64,
+    changeset: &Changeset,
+    project: &Project,
+) -> Result<Applied, StageFailure> {
+    let root = Path::new(&project.root_path);
+    let edits = db.with(|conn| cs_store::list_edits(conn, changeset.id))?;
+    let parsed =
+        changeset::from_rows(&changeset.summary, &edits).map_err(StageFailure::Malformed)?;
+
+    // --- CHECKPOINT (section 8 stage 1, section 11) ----------------------
+    emit_state(app, run_id, changeset.id, "checkpoint");
+    let step =
+        db.with(|conn| runs::add_step(conn, run_id, 0, Stage::Checkpoint, StepStatus::Running))?;
+    emit_step(app, db, run_id, step);
+    let started = Instant::now();
+
+    let touched: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
+    let runs_dir = platform::runs_dir(app)?;
+    let checkpoint = git::create_checkpoint(CheckpointRequest {
+        root,
+        is_git: project.is_git,
+        run_id,
+        touched: &touched,
+        runs_dir: &runs_dir,
+    });
+
+    let checkpoint = match checkpoint {
+        Ok(cp) => cp,
+        Err(err) => {
+            let excerpt = err.to_string();
+            db.with(|conn| {
+                runs::finish_step(
+                    conn,
+                    step,
+                    StepStatus::Failed,
+                    elapsed(started),
+                    Some(&excerpt),
+                )
+            })?;
+            emit_step(app, db, run_id, step);
+            return Err(StageFailure::Checkpoint(err));
+        }
+    };
+    db.with(|conn| runs::set_checkpoint(conn, run_id, checkpoint.sha()))?;
+    db.with(|conn| runs::finish_step(conn, step, StepStatus::Passed, elapsed(started), None))?;
+    emit_step(app, db, run_id, step);
+    logging::audit(
+        db,
+        Level::Info,
+        "runner",
+        "checkpoint created",
+        Some(
+            &serde_json::json!({
+                "runId": run_id,
+                "projectId": project.id,
+                "sha": checkpoint.sha(),
+                "kind": if project.is_git { "git" } else { "snapshot" },
+            })
+            .to_string(),
+        ),
+    );
+
+    // --- APPLY (section 8 stage 2, section 9 "again immediately before writing")
+    emit_state(app, run_id, changeset.id, "apply");
+    let step =
+        db.with(|conn| runs::add_step(conn, run_id, 0, Stage::Apply, StepStatus::Running))?;
+    emit_step(app, db, run_id, step);
+    let started = Instant::now();
+
+    let result = apply_validated(db, changeset, &edits, &parsed, root);
+    match &result {
+        Ok(applied) => {
+            db.with(|conn| {
+                runs::finish_step(conn, step, StepStatus::Passed, elapsed(started), None)
+            })?;
+            log_edits(db, run_id, project.id, applied);
+        }
+        Err(err) => {
+            let excerpt = err.to_string();
+            db.with(|conn| {
+                runs::finish_step(
+                    conn,
+                    step,
+                    StepStatus::Failed,
+                    elapsed(started),
+                    Some(&excerpt),
+                )
+            })?;
+        }
+    }
+    emit_step(app, db, run_id, step);
+    result
+}
+
+/// APPLY for a repair proposal (E8): no new checkpoint, same validation,
+/// same all-or-nothing write. Records its own `apply` step under `attempt`.
+pub(crate) fn repair_apply(
+    app: &AppHandle,
+    db: &Db,
+    run_id: i64,
+    project: &Project,
+    changeset: &Changeset,
+    attempt: i64,
+) -> Result<Applied, StageFailure> {
+    let root = Path::new(&project.root_path);
+    let edits = db.with(|conn| cs_store::list_edits(conn, changeset.id))?;
+    let parsed =
+        changeset::from_rows(&changeset.summary, &edits).map_err(StageFailure::Malformed)?;
+
+    emit_state(app, run_id, changeset.id, "apply");
+    let step =
+        db.with(|conn| runs::add_step(conn, run_id, attempt, Stage::Apply, StepStatus::Running))?;
+    emit_step(app, db, run_id, step);
+    let started = Instant::now();
+
+    let result = apply_validated(db, changeset, &edits, &parsed, root);
+    match &result {
+        Ok(applied) => {
+            db.with(|conn| {
+                runs::finish_step(conn, step, StepStatus::Passed, elapsed(started), None)
+            })?;
+            log_edits(db, run_id, project.id, applied);
+        }
+        Err(err) => {
+            let excerpt = err.to_string();
+            db.with(|conn| {
+                runs::finish_step(
+                    conn,
+                    step,
+                    StepStatus::Failed,
+                    elapsed(started),
+                    Some(&excerpt),
+                )
+            })?;
+        }
+    }
+    emit_step(app, db, run_id, step);
+    result
+}
+
+fn apply_validated(
+    db: &Db,
+    changeset: &Changeset,
+    edits: &[cs_store::EditRow],
+    parsed: &changeset::Changeset,
+    root: &Path,
+) -> Result<Applied, StageFailure> {
+    let validation = changeset::validate::validate(root, parsed);
+    if !validation.all_valid {
+        for (row, outcome) in edits.iter().zip(validation.edits.iter()) {
+            db.with(|conn| cs_store::set_edit_validation(conn, row.id, outcome.status))?;
+        }
+        db.with(|conn| cs_store::set_status(conn, changeset.id, ChangesetStatus::Invalid))?;
+        return Err(StageFailure::Invalid(validation.reasons));
+    }
+    match changeset::apply::apply(&validation) {
+        Ok(applied) => {
+            db.with(|conn| cs_store::mark_applied(conn, changeset.id))?;
+            Ok(applied)
+        }
+        Err(err) => {
+            db.with(|conn| cs_store::set_status(conn, changeset.id, ChangesetStatus::Invalid))?;
+            Err(StageFailure::Apply(err))
+        }
+    }
+}
+
+/// Section 18: "each edit written" — paths only, never contents.
+fn log_edits(db: &Db, run_id: i64, project_id: i64, applied: &Applied) {
+    logging::audit(
+        db,
+        Level::Info,
+        "runner",
+        "edits written",
+        Some(
+            &serde_json::json!({
+                "runId": run_id,
+                "projectId": project_id,
+                "written": applied.written,
+                "deleted": applied.deleted,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Is this proposal the one a paused run is waiting on?
+pub fn is_paused_repair(changeset: &Changeset) -> bool {
+    changeset.origin == Origin::Repair && changeset.run_id.is_some()
+}

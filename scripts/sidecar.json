@@ -1,0 +1,21 @@
+{
+  "$comment": "Probe (probelabs/probe) sidecar pin — AGENTS.md section 15/23, prompts/phase-6-discovery.md F1. Never fetched at runtime; `pnpm fetch:sidecar` downloads by this exact tag and `pnpm verify:sidecar` checks the extracted binary's SHA-256 before every build. `--version` prints `probe-code <version>`, not the tag.",
+  "tag": "v0.6.0-rc331",
+  "version": "0.6.0",
+  "repository": "https://github.com/probelabs/probe",
+  "licence": "Apache-2.0",
+  "assets": {
+    "x86_64-pc-windows-msvc": {
+      "archive": "probe-v0.6.0-rc331-x86_64-pc-windows-msvc.zip",
+      "archiveSha256": "24bed9da0a8c0cb133d117fc83cb30c3cf45eff79cfbf0265f18538ee7575300",
+      "binary": "probe-x86_64-pc-windows-msvc.exe",
+      "binarySha256": "10fd3470e339c2e0ccde2b6f15e327b1f88258ca961d7b220071dfba2a5a13c5"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "archive": "probe-v0.6.0-rc331-x86_64-unknown-linux-musl.tar.gz",
+      "archiveSha256": "404a10ca8f1e28cdae13855883d632b79be1d85a692eb35db33627268629fee4",
+      "binary": "probe-x86_64-unknown-linux-gnu",
+      "binarySha256": "0f5e76b3a12abcdfe578b62ab87f04f454bbda2c84cde21bf65f9db38f635048"
+    }
+  }
+}

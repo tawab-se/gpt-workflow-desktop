@@ -5,8 +5,9 @@ import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import type { ChangesetDiff, EditOp, FileDiff } from "@/lib/ipc";
+import type { ChangesetDiff, ChangesetStatus, EditOp, FileDiff } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useChangesetStore } from "@/store/useChangesetStore";
 
 import { FileDiffView } from "./FileDiffView";
 import { SAMPLE_CHANGESET_DIFF } from "./sampleDiff";
@@ -17,6 +18,15 @@ const OP_META: Record<EditOp, { letter: string; label: string; badge: "success" 
   replace: { letter: "M", label: "Modified", badge: "accent" },
   patch: { letter: "M", label: "Modified", badge: "accent" },
   delete: { letter: "D", label: "Deleted", badge: "destructive" },
+};
+
+/** The tab can show a superseded or applied diff; the word says which. */
+const STATUS_BADGE: Record<ChangesetStatus, "accent" | "success" | "default" | "destructive"> = {
+  proposed: "accent",
+  applied: "success",
+  rejected: "default",
+  superseded: "default",
+  invalid: "destructive",
 };
 
 interface DirGroup {
@@ -54,17 +64,21 @@ function useDiffPreviewSample(): ChangesetDiff | null {
 }
 
 /**
- * AGENTS.md section 20's Diff tab. `changeset` is `null` until Phase 3 wires
- * a real one in (decision C5) — the dev-only `?diffPreview` sample stands in
- * so the component is verifiable before that lands.
+ * AGENTS.md section 20's Diff tab. Shows the changeset `useChangesetStore`
+ * holds as active — auto-selected when a proposal arrives, or chosen via a
+ * card's "View diff" — and falls back to the dev-only `?diffPreview` sample
+ * so the component stays verifiable with no backend.
  */
-export function DiffPanel({
-  changeset = null,
-}: {
-  changeset?: ChangesetDiff | null;
-}) {
+export function DiffPanel() {
   const sample = useDiffPreviewSample();
-  const data = changeset ?? sample;
+  const diff = useChangesetStore((s) => s.diff);
+  const diffLoading = useChangesetStore((s) => s.diffLoading);
+  const diffError = useChangesetStore((s) => s.diffError);
+  const activeDiffId = useChangesetStore((s) => s.activeDiffId);
+  const activeView = useChangesetStore((s) =>
+    activeDiffId === null ? undefined : s.views[activeDiffId],
+  );
+  const data = diff ?? sample;
 
   const [splitView, setSplitView] = useState(false);
   const [wrap, setWrap] = useState(false);
@@ -90,11 +104,34 @@ export function DiffPanel({
   }, [flatFiles]);
 
   if (!data) {
+    if (diffLoading) {
+      return <EmptyState icon={GitCompare} title="Loading diff…" />;
+    }
+    if (diffError) {
+      return (
+        <EmptyState
+          icon={GitCompare}
+          title="The diff could not be generated"
+          description={diffError}
+          action={
+            activeDiffId !== null ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void useChangesetStore.getState().selectDiff(activeDiffId)}
+              >
+                Try again
+              </Button>
+            ) : undefined
+          }
+        />
+      );
+    }
     return (
       <EmptyState
         icon={GitCompare}
         title="Nothing to review"
-        description="No proposed change to review"
+        description="No proposed change to review — ask for a change in the chat."
       />
     );
   }
@@ -114,6 +151,11 @@ export function DiffPanel({
           <p className="text-muted-foreground min-w-0 flex-1 truncate text-ui">
             {data.summary}
           </p>
+          {activeView && diff && (
+            <Badge variant={STATUS_BADGE[activeView.changeset.status]} className="shrink-0">
+              {activeView.changeset.status}
+            </Badge>
+          )}
           <Button
             variant={splitView ? "secondary" : "ghost"}
             size="sm"

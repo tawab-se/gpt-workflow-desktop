@@ -36,10 +36,28 @@ pub struct HistoryMessage {
     pub content: String,
 }
 
+/// A tool the model may call (decision C1). `parameters` is a JSON schema;
+/// `strict` asks the provider to enforce it where supported (decision C2).
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub strict: bool,
+}
+
+/// Whether the model chooses (`Auto`) or must call the named tool
+/// (`Required`) — the latter drives section 9's reformat attempt.
+#[derive(Debug, Clone)]
+pub enum ToolChoice {
+    Auto,
+    Required(String),
+}
+
 /// A fully assembled request, per section 16's prompt order: base system
-/// prompt, project instructions, (schema: Phase 3), resolved context,
-/// history, current user message. `prompt::assemble` builds this from the
-/// pieces named in `AGENTS.md` section 16's prompt-assembly paragraph.
+/// prompt, project instructions, changeset guidance, resolved context,
+/// history, current user message. `prompt::system_prompt` builds the first
+/// four into one string; the rest are their own fields.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub base_url: String,
@@ -47,6 +65,24 @@ pub struct ChatRequest {
     pub system_prompt: String,
     pub history: Vec<HistoryMessage>,
     pub user_message: String,
+    /// Empty means "no tools" and the wire request omits the field.
+    pub tools: Vec<ToolSpec>,
+    pub tool_choice: ToolChoice,
+}
+
+/// One completed tool call, assembled from streamed argument deltas
+/// (section 16: parsed from the completed output, never from the stream).
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// What a finished stream yields: the provider's usage and any tool calls.
+#[derive(Debug, Clone, Default)]
+pub struct Completion {
+    pub usage: Usage,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Usage reported by the provider's own `usage` object — never estimated
@@ -78,5 +114,5 @@ pub trait Provider {
         &self,
         req: &ChatRequest,
         sink: &mut dyn Sink,
-    ) -> Result<Usage, ModelError>;
+    ) -> Result<Completion, ModelError>;
 }

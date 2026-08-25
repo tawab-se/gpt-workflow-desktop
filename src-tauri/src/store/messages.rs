@@ -98,6 +98,28 @@ pub fn set_content(conn: &Connection, id: i64, content: &str) -> Result<(), Stor
     Ok(())
 }
 
+/// Links an assistant row to the changeset parsed from its completed
+/// structured output (section 6 `messages.changeset_id`).
+pub fn set_changeset_id(conn: &Connection, id: i64, changeset_id: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET changeset_id = ?2 WHERE id = ?1",
+        params![id, changeset_id],
+    )?;
+    Ok(())
+}
+
+/// Changeset ids referenced by a conversation's assistant rows, for the
+/// history flattening of decision C5. The model layer receives summaries,
+/// never a connection.
+pub fn changeset_ids(conn: &Connection, conversation_id: i64) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT changeset_id FROM messages
+         WHERE conversation_id = ?1 AND changeset_id IS NOT NULL ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id], |row| row.get::<_, i64>(0))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let role_raw: String = row.get(2)?;
     Ok(Message {

@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import * as ipc from "@/lib/ipc";
-import type { ChatMessage, Conversation } from "@/lib/ipc";
+import type { BudgetWarningEvent, ChatMessage, Conversation, UsageSummary } from "@/lib/ipc";
 
 /**
  * Chat state (AGENTS.md §6/§19, phase-2-chat-and-diff.md W5).
@@ -10,6 +10,11 @@ import type { ChatMessage, Conversation } from "@/lib/ipc";
  * component mount — so a `Transcript` remounting never double-subscribes and
  * a stream in flight survives a component swap (spec: "Event listeners
  * registered once in the store, not per component").
+ *
+ * Phase 3 adds `message:created` (rows the backend creates on its own —
+ * the reformat feedback and its reply, decision C6) and the two
+ * `changeset:*` events, which are how an assistant row learns its
+ * `changesetId` without refetching the transcript.
  */
 
 interface ChatState {
@@ -21,11 +26,18 @@ interface ChatState {
   loadingConversations: boolean;
   loadingMessages: boolean;
   error: string | null;
+  /** §17 figures for the active conversation (Phase 7 G7). */
+  usage: UsageSummary | null;
+  /** The 80 % daily-budget notice, until dismissed (Phase 7 G4). */
+  budgetWarning: BudgetWarningEvent | null;
 
   loadConversations: (projectId: number) => Promise<void>;
+  loadUsage: () => Promise<void>;
+  dismissBudgetWarning: () => void;
+  dismissError: () => void;
   selectConversation: (id: number) => Promise<void>;
   newConversation: (projectId: number) => Promise<Conversation | null>;
-  send: (projectId: number, content: string) => Promise<void>;
+  send: (projectId: number, content: string, attachedPaths?: string[]) => Promise<void>;
   cancel: () => Promise<void>;
   clear: () => void;
 }
@@ -84,9 +96,39 @@ export const useChatStore = create<ChatState>()((set, get) => {
     });
   });
 
-  // context:resolved carries only a file count in this phase; the Files tab
-  // (W6) is the place that reads the full selection back via
-  // `getContextSelection`. Nothing here needs to react to it yet.
+  // A row the backend created without a `send` — only for the active
+  // conversation; any other is picked up by `selectConversation` later.
+  void ipc.onMessageCreated(({ message }) => {
+    const state = get();
+    if (state.activeConversationId !== message.conversationId) return;
+    set({
+      messages: upsertMessage(state.messages, message),
+      streamingMessageId:
+        message.role === "assistant" ? message.id : state.streamingMessageId,
+    });
+  });
+
+  const attachChangeset = (messageId: number, changesetId: number) => {
+    const state = get();
+    const existing = state.messages.find((m) => m.id === messageId);
+    if (!existing || existing.changesetId === changesetId) return;
+    set({ messages: upsertMessage(state.messages, { ...existing, changesetId }) });
+  };
+
+  void ipc.onChangesetProposed(({ messageId, changesetId }) => {
+    attachChangeset(messageId, changesetId);
+  });
+
+  void ipc.onChangesetInvalid(({ messageId, changesetId }) => {
+    attachChangeset(messageId, changesetId);
+  });
+
+  // Phase 7: every completed call bumps `usage:updated`; the Composer's
+  // live total reads `usage` (decision D13).
+  void ipc.onUsageUpdated((conversationId) => {
+    if (get().activeConversationId === conversationId) void get().loadUsage();
+  });
+  void ipc.onBudgetWarning((event) => set({ budgetWarning: event }));
 
   return {
     conversations: [],
@@ -96,6 +138,25 @@ export const useChatStore = create<ChatState>()((set, get) => {
     loadingConversations: false,
     loadingMessages: false,
     error: null,
+    usage: null,
+    budgetWarning: null,
+
+    loadUsage: async () => {
+      const conversationId = get().activeConversationId;
+      if (conversationId === null) return;
+      try {
+        const usage = await ipc.getUsageSummary(conversationId);
+        if (get().activeConversationId !== conversationId) return;
+        set({ usage });
+      } catch {
+        // A cost readout that cannot load shows nothing rather than a
+        // stale figure (§17).
+        set({ usage: null });
+      }
+    },
+
+    dismissBudgetWarning: () => set({ budgetWarning: null }),
+    dismissError: () => set({ error: null }),
 
     loadConversations: async (projectId) => {
       set({ loadingConversations: true, error: null });
@@ -120,6 +181,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
         // The selection could have moved on while this was in flight.
         if (get().activeConversationId !== id) return;
         set({ messages, loadingMessages: false });
+        void get().loadUsage();
       } catch (e) {
         set({ loadingMessages: false, error: ipc.describeError(e) });
       }
@@ -134,6 +196,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
           activeConversationId: conversation.id,
           messages: [],
           streamingMessageId: null,
+          usage: null,
         }));
         return conversation;
       } catch (e) {
@@ -142,12 +205,17 @@ export const useChatStore = create<ChatState>()((set, get) => {
       }
     },
 
-    send: async (projectId, content) => {
+    send: async (projectId, content, attachedPaths = []) => {
       const conversationId = get().activeConversationId;
       if (conversationId === null) return;
       set({ error: null });
       try {
-        const result = await ipc.sendMessage({ conversationId, projectId, content });
+        const result = await ipc.sendMessage({
+          conversationId,
+          projectId,
+          content,
+          attachedPaths,
+        });
         const isFirstMessage = get().messages.length === 0;
         set((s) => ({
           messages: [

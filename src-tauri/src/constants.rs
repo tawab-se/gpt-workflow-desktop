@@ -54,6 +54,16 @@ pub const PANEL_TABS: [&str; 4] = ["files", "diff", "runs", "logs"];
 /// Section 13's spirit: never hand the UI an unbounded result set.
 pub const MAX_LOG_ROWS: u32 = 500;
 
+/// Ceiling on how many runs one `list_runs` call may return (Phase 4 D7).
+pub const MAX_RUN_ROWS: u32 = 200;
+
+/// Section 17 / Phase 7 G4: the completion size a pre-dispatch budget
+/// estimate assumes. Actual usage reconciles it after the call.
+pub const EXPECTED_COMPLETION_TOKENS: i64 = 4_000;
+
+/// Section 18: activity-log retention, pruned at startup.
+pub const LOG_RETENTION_DAYS: i64 = 30;
+
 /// Section 12 default shell, `cfg`-gated per PLAN decision 10 so Phase 5 has a
 /// boundary to build against rather than a hardcode to unpick.
 #[cfg(windows)]

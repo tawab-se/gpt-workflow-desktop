@@ -9,7 +9,9 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ChatRequest, ModelError, Provider, Sink, Usage};
+use crate::model::{
+    ChatRequest, Completion, ModelError, Provider, Sink, ToolCall, ToolChoice, Usage,
+};
 use crate::secrets;
 use crate::store::messages::Role;
 
@@ -65,7 +67,7 @@ impl Provider for OpenAiProvider {
         &self,
         req: &ChatRequest,
         sink: &mut dyn Sink,
-    ) -> Result<Usage, ModelError> {
+    ) -> Result<Completion, ModelError> {
         let key = self.api_key()?;
         let url = join_url(&req.base_url, "chat/completions")?;
         let body = build_request_body(req);
@@ -98,10 +100,16 @@ impl Provider for OpenAiProvider {
     }
 }
 
-/// Reads the SSE stream, forwarding each delta to `sink` and returning the
-/// usage object from the final chunk (`stream_options.include_usage`, C1).
-async fn consume_stream(resp: reqwest::Response, sink: &mut dyn Sink) -> Result<Usage, ModelError> {
+/// Reads the SSE stream, forwarding each content delta to `sink`,
+/// accumulating tool-call argument deltas by index (they never reach the
+/// sink — decision C1), and returning the usage object from the final chunk
+/// (`stream_options.include_usage`).
+async fn consume_stream(
+    resp: reqwest::Response,
+    sink: &mut dyn Sink,
+) -> Result<Completion, ModelError> {
     let mut usage = Usage::default();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut stream = resp.bytes_stream().eventsource();
 
     while let Some(event) = stream.next().await {
@@ -123,6 +131,24 @@ async fn consume_stream(resp: reqwest::Response, sink: &mut dyn Sink) -> Result<
                     sink.on_delta(text);
                 }
             }
+            for delta in &choice.delta.tool_calls {
+                let index = delta.index.unwrap_or(0);
+                while tool_calls.len() <= index {
+                    tool_calls.push(ToolCall {
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                }
+                let call = &mut tool_calls[index];
+                if let Some(function) = &delta.function {
+                    if let Some(name) = &function.name {
+                        call.name.push_str(name);
+                    }
+                    if let Some(arguments) = &function.arguments {
+                        call.arguments.push_str(arguments);
+                    }
+                }
+            }
         }
 
         if let Some(u) = chunk.usage {
@@ -141,7 +167,7 @@ async fn consume_stream(resp: reqwest::Response, sink: &mut dyn Sink) -> Result<
         }
     }
 
-    Ok(usage)
+    Ok(Completion { usage, tool_calls })
 }
 
 fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
@@ -161,6 +187,31 @@ fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
         content: req.user_message.clone(),
     });
 
+    let tools: Vec<WireTool> = req
+        .tools
+        .iter()
+        .map(|t| WireTool {
+            kind: "function",
+            function: WireFunction {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+                strict: t.strict,
+            },
+        })
+        .collect();
+    let tool_choice = if tools.is_empty() {
+        None
+    } else {
+        Some(match &req.tool_choice {
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::Required(name) => serde_json::json!({
+                "type": "function",
+                "function": { "name": name }
+            }),
+        })
+    };
+
     ChatCompletionRequest {
         model: req.model.clone(),
         messages,
@@ -168,6 +219,8 @@ fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
         stream_options: StreamOptions {
             include_usage: true,
         },
+        tools,
+        tool_choice,
     }
 }
 
@@ -223,6 +276,10 @@ struct ChatCompletionRequest {
     messages: Vec<WireMessage>,
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +291,21 @@ struct WireMessage {
 #[derive(Debug, Serialize)]
 struct StreamOptions {
     include_usage: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct WireTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireFunction,
+}
+
+#[derive(Debug, Serialize)]
+struct WireFunction {
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+    strict: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,6 +324,24 @@ struct ChunkChoice {
 struct ChunkDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

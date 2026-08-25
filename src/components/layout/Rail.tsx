@@ -1,8 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { FolderPlus, MessageSquarePlus, Settings, SquareStack } from "lucide-react";
 
-import { AddProjectDialog } from "@/components/projects/AddProjectDialog";
-import { ProjectSettingsSheet } from "@/components/projects/ProjectSettingsSheet";
 import { RailProjectItem } from "@/components/layout/RailProjectItem";
 import { RailConversationItem } from "@/components/layout/RailConversationItem";
 import { Button } from "@/components/ui/button";
@@ -17,16 +15,20 @@ import { useLayoutStore } from "@/store/useLayoutStore";
 import { useProjectStore } from "@/store/useProjectStore";
 import { useChatStore } from "@/store/useChatStore";
 
+/**
+ * The left rail (AGENTS.md section 20): projects, conversations, settings.
+ * Add project is one click to the OS folder picker (UX change U2); the
+ * settings windows are mounted by `AppShell`, not here.
+ */
 export function Rail() {
   const collapsed = useLayoutStore((s) => s.railCollapsed);
-  const setSettingsOpen = useLayoutStore((s) => s.setSettingsOpen);
-  const projectSettingsOpenId = useLayoutStore((s) => s.projectSettingsOpenId);
+  const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
-  const closeProjectSettings = useLayoutStore((s) => s.closeProjectSettings);
   const projects = useProjectStore((s) => s.projects);
   const activeProjectId = useProjectStore((s) => s.activeProjectId);
   const setActiveProjectId = useProjectStore((s) => s.setActiveProjectId);
-  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const importProject = useProjectStore((s) => s.importProject);
+  const projectError = useProjectStore((s) => s.error);
 
   const conversations = useChatStore((s) => s.conversations);
   const activeConversationId = useChatStore((s) => s.activeConversationId);
@@ -38,8 +40,6 @@ export function Rail() {
     if (activeProjectId !== null) void loadConversations(activeProjectId);
   }, [activeProjectId, loadConversations]);
 
-  const settingsProject = projects.find((p) => p.id === projectSettingsOpenId) ?? null;
-
   return (
     <nav className="bg-background flex h-full flex-col">
       <ScrollArea className="min-h-0 flex-1">
@@ -47,10 +47,7 @@ export function Rail() {
           <SectionLabel collapsed={collapsed} icon={SquareStack} label="Projects" />
 
           {projects.length === 0 ? (
-            <EmptySection
-              collapsed={collapsed}
-              text="Add a project to begin"
-            />
+            <EmptySection collapsed={collapsed} text="Add a project to begin" />
           ) : (
             projects.map((project) => (
               <RailProjectItem
@@ -64,10 +61,13 @@ export function Rail() {
             ))
           )}
 
-          <AddProjectButton
-            collapsed={collapsed}
-            onClick={() => setAddProjectOpen(true)}
-          />
+          <AddProjectButton collapsed={collapsed} onClick={() => void importProject()} />
+
+          {projectError && !collapsed && (
+            <p role="alert" className="text-destructive px-2 py-1 text-[11px] break-words">
+              {projectError}
+            </p>
+          )}
 
           <Separator className="my-2" />
 
@@ -108,7 +108,7 @@ export function Rail() {
                 size="icon"
                 className="size-8"
                 aria-label="Settings"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => openAppSettings()}
               >
                 <Settings className="size-4" strokeWidth={1.5} />
               </Button>
@@ -119,33 +119,18 @@ export function Rail() {
           <Button
             variant="ghost"
             className="text-muted-foreground h-8 w-full justify-start px-2 text-ui font-normal"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => openAppSettings()}
           >
             <Settings className="size-4" strokeWidth={1.5} />
             Settings
           </Button>
         )}
       </div>
-
-      <AddProjectDialog open={addProjectOpen} onOpenChange={setAddProjectOpen} />
-      <ProjectSettingsSheet
-        project={settingsProject}
-        open={settingsProject !== null}
-        onOpenChange={(open) => {
-          if (!open) closeProjectSettings();
-        }}
-      />
     </nav>
   );
 }
 
-function AddProjectButton({
-  collapsed,
-  onClick,
-}: {
-  collapsed: boolean;
-  onClick: () => void;
-}) {
+function AddProjectButton({ collapsed, onClick }: { collapsed: boolean; onClick: () => void }) {
   if (collapsed) {
     return (
       <Tooltip>
@@ -160,7 +145,7 @@ function AddProjectButton({
             <FolderPlus className="size-4" strokeWidth={1.5} />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="right">Add project</TooltipContent>
+        <TooltipContent side="right">Add project — choose a folder</TooltipContent>
       </Tooltip>
     );
   }
@@ -170,6 +155,7 @@ function AddProjectButton({
       size="sm"
       onClick={onClick}
       className="text-muted-foreground h-8 w-full justify-start px-2 text-ui font-normal"
+      title="Choose a folder"
     >
       <FolderPlus className="size-4" strokeWidth={1.5} />
       Add project
@@ -210,7 +196,6 @@ function EmptySection({ collapsed, text }: { collapsed: boolean; text: string })
   return <p className="text-muted-foreground px-2 py-1.5 text-ui">{text}</p>;
 }
 
-/** Live as of W5: creates a conversation for the active project. */
 function NewConversationButton({
   collapsed,
   disabled,

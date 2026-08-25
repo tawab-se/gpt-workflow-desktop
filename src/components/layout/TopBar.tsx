@@ -22,7 +22,7 @@ export function TopBar() {
   const toggleRail = useLayoutStore((s) => s.toggleRail);
   const panelOpen = useLayoutStore((s) => s.panelOpen);
   const togglePanel = useLayoutStore((s) => s.togglePanel);
-  const setSettingsOpen = useLayoutStore((s) => s.setSettingsOpen);
+  const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
   const project = useActiveProject();
 
@@ -83,7 +83,7 @@ export function TopBar() {
           icon={Settings}
           label="Settings"
           hint="Ctrl+,"
-          onClick={() => setSettingsOpen(true)}
+          onClick={() => openAppSettings()}
         />
       </div>
     </header>

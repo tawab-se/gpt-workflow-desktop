@@ -5,15 +5,17 @@ import {
   PANEL_WIDTH_DEFAULT,
   RAIL_WIDTH_DEFAULT,
 } from "@/lib/constants";
-import type { UiSettings } from "@/lib/ipc";
+import type { SuggestedCommand, UiSettings } from "@/lib/ipc";
 import { useAppStore } from "@/store/useAppStore";
 
 /**
- * Chrome state: which columns are showing, how wide, which panel tab.
+ * Chrome state: which columns are showing, how wide, which panel tab, and
+ * which settings window (if any) is open.
  *
  * SQLite is the source of truth for anything that survives a restart
  * (AGENTS.md section 6), so this is not `localStorage`. Writes are debounced
- * because a drag produces one change per pointer move.
+ * because a drag produces one change per pointer move. The settings windows
+ * are not persisted: a window that reopened itself on launch would be a bug.
  */
 
 /** Section 20 fixes these four, in this order. Ctrl+1–4 indexes into it. */
@@ -24,25 +26,44 @@ export function isPanelTab(value: string): value is PanelTab {
   return (PANEL_TABS as readonly string[]).includes(value);
 }
 
+/** App Settings window sections (UX change U1). */
+export const APP_SETTINGS_SECTIONS = ["provider", "limits", "about"] as const;
+export type AppSettingsSection = (typeof APP_SETTINGS_SECTIONS)[number];
+
+/** Project Settings window sections (UX change U1). */
+export const PROJECT_SETTINGS_SECTIONS = ["general", "commands", "context", "danger"] as const;
+export type ProjectSettingsSection = (typeof PROJECT_SETTINGS_SECTIONS)[number];
+
+export interface ProjectSettingsTarget {
+  id: number;
+  section: ProjectSettingsSection;
+  /** Detected commands to pre-fill after a one-click import (U2); null otherwise. */
+  prefill: SuggestedCommand[] | null;
+}
+
 interface LayoutState {
   railCollapsed: boolean;
   panelOpen: boolean;
   panelTab: PanelTab;
   railWidth: number;
   panelWidth: number;
-  /** Settings dialog visibility, here because three call sites open it. */
-  settingsOpen: boolean;
-  /** The project settings sheet's target — null means closed. Opened from
-   *  both the rail's project menu and the top bar breadcrumb (W7). */
-  projectSettingsOpenId: number | null;
+  /** App Settings window: null means closed. */
+  appSettings: AppSettingsSection | null;
+  /** Project Settings window: null means closed. */
+  projectSettings: ProjectSettingsTarget | null;
 
   hydrate: (ui: UiSettings) => void;
   toggleRail: () => void;
   togglePanel: () => void;
   setPanelTab: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
-  setSettingsOpen: (open: boolean) => void;
-  openProjectSettings: (id: number) => void;
+  openAppSettings: (section?: AppSettingsSection) => void;
+  closeAppSettings: () => void;
+  openProjectSettings: (
+    id: number,
+    section?: ProjectSettingsSection,
+    prefill?: SuggestedCommand[] | null,
+  ) => void;
   closeProjectSettings: () => void;
 }
 
@@ -85,8 +106,8 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
     panelTab: PANEL_TABS[0],
     railWidth: RAIL_WIDTH_DEFAULT,
     panelWidth: PANEL_WIDTH_DEFAULT,
-    settingsOpen: false,
-    projectSettingsOpenId: null,
+    appSettings: null,
+    projectSettings: null,
 
     // Seeded from the backend on load. Deliberately not a write: hydrating
     // through `update` would persist the values that were just read.
@@ -108,10 +129,11 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
       update({ railWidth, panelWidth });
     },
 
-    // Not persisted: a modal that reopened itself on launch would be a bug.
-    setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+    openAppSettings: (section = "provider") => set({ appSettings: section, projectSettings: null }),
+    closeAppSettings: () => set({ appSettings: null }),
 
-    openProjectSettings: (id) => set({ projectSettingsOpenId: id }),
-    closeProjectSettings: () => set({ projectSettingsOpenId: null }),
+    openProjectSettings: (id, section = "general", prefill = null) =>
+      set({ projectSettings: { id, section, prefill }, appSettings: null }),
+    closeProjectSettings: () => set({ projectSettings: null }),
   };
 });

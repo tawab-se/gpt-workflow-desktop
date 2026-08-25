@@ -1,7 +1,18 @@
-//! Manual context: pinning, the denylist, and Phase 2's context resolution.
-//! AGENTS.md section 15. Automatic discovery (Probe, search, symbol map,
-//! error-trace extraction) is Phase 6 — this module only ever resolves
-//! pinned files.
+//! Context: which files reach a prompt. AGENTS.md section 4's Context
+//! layer; section 15 is the spec.
+//!
+//! Phase 2 shipped the denylist and manual pinning (`pins`). Phase 6 adds
+//! discovery: the Probe sidecar client (`sidecar`), query construction
+//! (`query`), error-trace extraction (`error_trace`), the symbol map
+//! (`symbol_map`), and the precedence assembly that merges them
+//! (`assemble`). The Runner and the chat command call `assemble::resolve`
+//! before a request is dispatched — never the Model layer.
 
+pub mod assemble;
 pub mod denylist;
+pub mod discover;
+pub mod error_trace;
 pub mod pins;
+pub mod query;
+pub mod sidecar;
+pub mod symbol_map;

@@ -1,8 +1,10 @@
 //! Token and cost accounting. AGENTS.md section 6, `usage_events`; section 17.
 //!
-//! Phase 2 writes `cost_usd = NULL` unconditionally — there is no price table
-//! until Phase 7 (decision C6). `get_usage_summary` therefore returns token
-//! totals only; a dollar figure appears nowhere in this phase.
+//! Every provider call writes a row. `cost_usd` is computed at write time
+//! from the price table (Phase 7 G3) and is `NULL` for an unpriced model —
+//! never zero. Totals that include a `NULL` row are reported with an
+//! `unpriced` count so the UI can label them rather than sum them silently
+//! (G7).
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -18,34 +20,46 @@ pub struct Usage {
     pub reasoning_tokens: i64,
 }
 
-/// Every provider call writes a row, with no exceptions (section 17) —
-/// `cost_usd` is always NULL in this phase.
+/// Every provider call writes a row, with no exceptions (section 17).
 pub fn record(
     conn: &Connection,
     conversation_id: i64,
+    run_id: Option<i64>,
     provider: &str,
     model: &str,
     usage: &Usage,
+    cost_usd: Option<f64>,
 ) -> Result<i64, StoreError> {
     conn.execute(
         "INSERT INTO usage_events
-            (conversation_id, provider, model, prompt_tokens, completion_tokens,
+            (conversation_id, run_id, provider, model, prompt_tokens, completion_tokens,
              cached_tokens, reasoning_tokens, cost_usd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             conversation_id,
+            run_id,
             provider,
             model,
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.cached_tokens,
             usage.reasoning_tokens,
+            cost_usd,
         ],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// A cost figure with the number of calls it could not price.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTotal {
+    pub usd: f64,
+    pub unpriced_calls: i64,
+    pub calls: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
     pub prompt_tokens: i64,
@@ -53,16 +67,20 @@ pub struct UsageSummary {
     pub cached_tokens: i64,
     pub reasoning_tokens: i64,
     pub call_count: i64,
+    /// This conversation.
+    pub conversation: CostTotal,
+    /// Today, local time, every project (section 17 "today's total").
+    pub today: CostTotal,
+    /// All time, this project (section 17 "all-time total per project").
+    pub project: CostTotal,
 }
 
-/// Token totals for a conversation. Dollars are Phase 7 — nothing here is
-/// derived from a price, per section 17's "never show a figure not derived
-/// from actual reported token counts."
+/// Token totals and the three section 17 cost figures for a conversation.
 pub fn summary_for_conversation(
     conn: &Connection,
     conversation_id: i64,
 ) -> Result<UsageSummary, StoreError> {
-    conn.query_row(
+    let (prompt, completion, cached, reasoning, calls) = conn.query_row(
         "SELECT
             COALESCE(SUM(prompt_tokens), 0),
             COALESCE(SUM(completion_tokens), 0),
@@ -72,14 +90,105 @@ pub fn summary_for_conversation(
          FROM usage_events WHERE conversation_id = ?1",
         params![conversation_id],
         |row| {
-            Ok(UsageSummary {
-                prompt_tokens: row.get(0)?,
-                completion_tokens: row.get(1)?,
-                cached_tokens: row.get(2)?,
-                reasoning_tokens: row.get(3)?,
-                call_count: row.get(4)?,
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
         },
+    )?;
+    let project_id: Option<i64> = conn
+        .query_row(
+            "SELECT project_id FROM conversations WHERE id = ?1",
+            params![conversation_id],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(UsageSummary {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cached_tokens: cached,
+        reasoning_tokens: reasoning,
+        call_count: calls,
+        conversation: cost_total(
+            conn,
+            "SELECT COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL), COUNT(*)
+             FROM usage_events WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?,
+        today: cost_total_today(conn)?,
+        project: match project_id {
+            Some(id) => cost_total(
+                conn,
+                "SELECT COALESCE(SUM(u.cost_usd), 0), SUM(u.cost_usd IS NULL), COUNT(*)
+                 FROM usage_events u JOIN conversations c ON c.id = u.conversation_id
+                 WHERE c.project_id = ?1",
+                params![id],
+            )?,
+            None => CostTotal::default(),
+        },
+    })
+}
+
+/// Section 14 `run_budget_usd`: what this run has spent so far.
+pub fn cost_for_run(conn: &Connection, run_id: i64) -> Result<f64, StoreError> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(cost_usd), 0) FROM usage_events WHERE run_id = ?1",
+        params![run_id],
+        |row| row.get(0),
     )
+    .map_err(Into::into)
+}
+
+pub fn cost_total_for_run(conn: &Connection, run_id: i64) -> Result<CostTotal, StoreError> {
+    cost_total(
+        conn,
+        "SELECT COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL), COUNT(*)
+         FROM usage_events WHERE run_id = ?1",
+        params![run_id],
+    )
+}
+
+/// Section 14 `daily_budget_usd`: today's spend, local day, every project.
+/// SQLite's `localtime` modifier does the day boundary — no date crate.
+pub fn cost_today(conn: &Connection) -> Result<f64, StoreError> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(cost_usd), 0) FROM usage_events
+         WHERE date(created_at, 'localtime') = date('now', 'localtime')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+pub fn cost_total_today(conn: &Connection) -> Result<CostTotal, StoreError> {
+    cost_total(
+        conn,
+        "SELECT COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL), COUNT(*)
+         FROM usage_events WHERE date(created_at, 'localtime') = date('now', 'localtime')",
+        [],
+    )
+}
+
+/// Today's local date as SQLite renders it (`YYYY-MM-DD`).
+pub fn local_today(conn: &Connection) -> Result<String, StoreError> {
+    conn.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+        .map_err(Into::into)
+}
+
+fn cost_total<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<CostTotal, StoreError> {
+    conn.query_row(sql, params, |row| {
+        Ok(CostTotal {
+            usd: row.get::<_, f64>(0)?,
+            unpriced_calls: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            calls: row.get::<_, i64>(2)?,
+        })
+    })
     .map_err(Into::into)
 }

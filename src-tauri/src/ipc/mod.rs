@@ -2,6 +2,7 @@
 //! no business logic.
 
 pub mod app_info;
+pub mod changesets;
 pub mod chat;
 pub mod context;
 pub mod error;

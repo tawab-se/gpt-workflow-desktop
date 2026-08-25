@@ -1,0 +1,40 @@
+DevLoop — third-party notices
+
+This product bundles or builds on the following third-party software. Each
+is used under its own licence; copies of the licences are available from the
+linked repositories. Attribution is required by AGENTS.md section 23.
+
+Probe (probelabs/probe)
+  Bundled as a Tauri sidecar binary, pinned to tag v0.6.0-rc331 and verified
+  by SHA-256 at build time (scripts/sidecar.json). Not linked as a library.
+  Licence: Apache-2.0 (the stricter reading of the repository's LICENSE file
+  and crate metadata — PLAN.md risk R7).
+  https://github.com/probelabs/probe
+
+LiteLLM — MIT
+  `src-tauri/resources/model-prices.json` is generated from LiteLLM's
+  `model_prices_and_context_window.json` by `scripts/update-prices.mjs`
+  (PLAN.md section 5).
+  https://github.com/BerriAI/litellm
+
+react-diff-viewer-continued — MIT
+  https://github.com/Aeolun/react-diff-viewer-continued
+
+streamdown — Apache-2.0
+  https://github.com/vercel/streamdown
+
+shiki — MIT
+  https://github.com/shikijs/shiki
+
+shadcn/ui and Radix UI primitives — MIT
+  https://github.com/shadcn-ui/ui
+  https://github.com/radix-ui/primitives
+
+Geist Sans and Geist Mono (via @fontsource-variable) — SIL Open Font
+Licence 1.1
+  https://github.com/vercel/geist-font
+
+Aider — Apache-2.0
+  The search/replace-block edit format and its validation approach were
+  ported in design, not code (PLAN.md section 5).
+  https://github.com/Aider-AI/aider

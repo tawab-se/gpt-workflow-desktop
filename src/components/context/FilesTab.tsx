@@ -1,33 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { PinIcon, PinOffIcon, Search } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { EyeOff, Paperclip, RefreshCw, Search, Settings2, ShieldAlert, X } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Command,
-  CommandEmpty,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { MAX_CONTEXT_TOKENS } from "@/lib/constants";
 import * as ipc from "@/lib/ipc";
+import type { ContextRow, ExcludedReason, SelectionSource } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useAppStore } from "@/store/useAppStore";
+import { useChatStore } from "@/store/useChatStore";
+import { useContextStore } from "@/store/useContextStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
 import { useActiveProject } from "@/store/useProjectStore";
 
-/** Debounce for the "Pin a file" search, matching keystroke pacing elsewhere. */
-const FILE_SEARCH_DEBOUNCE_MS = 200;
-
 /**
- * §20 Files tab, Phase 2 form (AGENTS.md §15/§20, prompts/phase-2-chat-and-diff.md W6).
+ * §20 Files tab — disclosure only (AGENTS.md §15 "User control"; UX change
+ * U8): the resolved set for the message being composed, every candidate
+ * with its source, rank, and token count; exclude on discovered rows;
+ * dropped candidates; withheld files; then the recorded set of the last
+ * message sent. Attachments are chosen in the composer; exclusions and deny
+ * patterns are managed in Project Settings → Context.
  *
- * `latestMessageId` is an integration seam: this component owns no chat state
- * (a parallel W5 effort owns `useChatStore`), so the "Last sent" section is
- * driven entirely by an optional prop rather than a store read. When absent,
- * that section simply does not render. Wire it up by passing the active
- * conversation's most recent message id once `useChatStore` exists.
+ * Section 20: status is a word first; the colour only reinforces it.
  */
 interface FilesTabProps {
   latestMessageId?: number;
@@ -41,7 +37,7 @@ export function FilesTab({ latestMessageId }: FilesTabProps) {
       <EmptyState
         icon={Search}
         title="No project selected"
-        description="Choose a project to see and pin files sent as context."
+        description="Choose a project to see the files sent as context."
       />
     );
   }
@@ -56,320 +52,335 @@ export function FilesTab({ latestMessageId }: FilesTabProps) {
   );
 }
 
+/** `pinned` is the stored value for an attachment (U6); the UI says "attached". */
+const SOURCE_LABEL: Record<SelectionSource, string> = {
+  pinned: "attached",
+  error_trace: "error trace",
+  changeset: "changeset",
+  search: "search",
+  symbol_map: "symbol map",
+};
+
+const SOURCE_BADGE: Record<SelectionSource, "accent" | "success" | "warning" | "info" | "default"> =
+  {
+    pinned: "accent",
+    error_trace: "warning",
+    changeset: "info",
+    search: "default",
+    symbol_map: "default",
+  };
+
+const REASON_WORDS: Record<ExcludedReason, string> = {
+  user_excluded: "excluded by you",
+  denylisted: "withheld — secret denylist",
+  over_file_limit: "over the file limit",
+  over_token_limit: "over the token limit",
+  unreadable: "could not be read",
+};
+
 interface FilesTabContentProps {
   projectId: number;
   discoveryEnabled: boolean;
   latestMessageId?: number;
 }
 
-function FilesTabContent({
-  projectId,
-  discoveryEnabled,
-  latestMessageId,
-}: FilesTabContentProps) {
-  const [rules, setRules] = useState<ipc.ContextRule[] | null>(null);
-  const [preview, setPreview] = useState<ipc.ContextPreviewEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [pinBusyId, setPinBusyId] = useState<number | null>(null);
+function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: FilesTabContentProps) {
+  const maxTokens = useAppStore((s) => s.settings?.guards.maxContextTokens ?? MAX_CONTEXT_TOKENS);
+  const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
+  const preview = useContextStore((s) => s.preview);
+  const previewing = useContextStore((s) => s.previewing);
+  const previewError = useContextStore((s) => s.previewError);
+  const unavailable = useContextStore((s) => s.unavailable);
+  const draft = useContextStore((s) => s.draft);
+  const attachments = useContextStore((s) => s.attachments);
+  const storeProjectId = useContextStore((s) => s.projectId);
+  const setDraft = useContextStore((s) => s.setDraft);
+  const refresh = useContextStore((s) => s.refresh);
+  const removeAttachment = useContextStore((s) => s.removeAttachment);
+  const bumpRules = useContextStore((s) => s.bumpRules);
 
-  const loadPins = useCallback(async () => {
-    try {
-      const [nextRules, nextPreview] = await Promise.all([
-        ipc.listContextRules(projectId),
-        ipc.previewContext(projectId),
-      ]);
-      setRules(nextRules);
-      setPreview(nextPreview);
-      setError(null);
-    } catch (e) {
-      setError(ipc.describeError(e));
-    }
+  // Opening the tab for a project the store has not previewed yet runs the
+  // preview on whatever draft is current.
+  useEffect(() => {
+    if (storeProjectId !== projectId) setDraft(projectId, activeConversationId, draft);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  useEffect(() => {
-    void loadPins();
-  }, [loadPins]);
+  async function exclude(path: string) {
+    try {
+      await ipc.addContextRule(projectId, "exclude", path);
+      bumpRules();
+    } catch {
+      // The Project Settings window shows the rule list and its errors.
+    }
+  }
 
-  const pins = useMemo(
-    () => (rules ?? []).filter((rule) => rule.kind === "pin"),
-    [rules],
-  );
-
-  const previewByPath = useMemo(() => {
-    const map = new Map<string, ipc.ContextPreviewEntry>();
-    for (const entry of preview ?? []) map.set(entry.path, entry);
-    return map;
-  }, [preview]);
-
-  const totalTokens = useMemo(
+  const included = useMemo(() => (preview?.rows ?? []).filter((r) => r.included), [preview]);
+  const dropped = useMemo(
     () =>
-      (preview ?? []).reduce(
-        (sum, entry) => sum + (entry.included ? entry.tokenCount : 0),
-        0,
+      (preview?.rows ?? []).filter(
+        (r) => !r.included && r.excludedReason !== "denylisted" && r.excludedReason !== "user_excluded",
       ),
     [preview],
   );
-
-  const handlePin = useCallback(
-    async (path: string) => {
-      try {
-        await ipc.addContextRule(projectId, "pin", path);
-        await loadPins();
-      } catch (e) {
-        setError(ipc.describeError(e));
-      }
-    },
-    [projectId, loadPins],
+  const userExcluded = useMemo(
+    () => (preview?.rows ?? []).filter((r) => r.excludedReason === "user_excluded"),
+    [preview],
   );
-
-  const handleUnpin = useCallback(
-    async (rule: ipc.ContextRule) => {
-      setPinBusyId(rule.id);
-      try {
-        await ipc.removeContextRule(rule.id);
-        await loadPins();
-      } catch (e) {
-        setError(ipc.describeError(e));
-      } finally {
-        setPinBusyId(null);
-      }
-    },
-    [loadPins],
-  );
+  const attachedSet = useMemo(() => new Set(attachments), [attachments]);
+  const over = (preview?.totalTokens ?? 0) > maxTokens;
 
   return (
     <ScrollArea className="h-full">
       <div className="flex flex-col gap-4 p-3">
-        <DiscoveryStatus enabled={discoveryEnabled} />
+        <DiscoveryStatus
+          enabled={discoveryEnabled}
+          unavailable={unavailable}
+          onRetry={() => void refresh()}
+          onOpenContextSettings={() => openProjectSettings(projectId, "context")}
+        />
 
-        {error && (
-          <p className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-2 py-1.5 text-ui">
-            {error}
+        <section className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-foreground text-ui font-medium">
+              {draft.trim() || attachments.length > 0 ? "Will be sent with this message" : "Will be sent"}
+            </h3>
+            <span
+              className={cn("font-mono text-[11px]", over ? "text-destructive" : "text-muted-foreground")}
+              title="Estimated context tokens against the limit"
+            >
+              {previewing && <span className="mr-1">…</span>}
+              {(preview?.totalTokens ?? 0).toLocaleString()} / {maxTokens.toLocaleString()} tokens
+            </span>
+          </div>
+
+          {previewError ? (
+            <p className="text-destructive text-ui">{previewError}</p>
+          ) : preview === null && previewing ? (
+            <p className="text-muted-foreground text-ui">Resolving…</p>
+          ) : included.length === 0 ? (
+            <p className="text-muted-foreground text-ui">
+              {discoveryEnabled
+                ? "Nothing yet. Type a request and the files it needs appear here; attach a file from the composer to always include it."
+                : "Nothing yet. Attach the files to send from the composer's paperclip or with @."}
+            </p>
+          ) : (
+            <ul className="divide-border divide-y">
+              {included.map((row, index) => (
+                <ResolvedRow
+                  key={`${row.path}:${row.lines?.join("-") ?? "all"}`}
+                  row={row}
+                  rank={row.source === "search" ? index + 1 : null}
+                  attached={attachedSet.has(row.path)}
+                  onRemoveAttachment={() => removeAttachment(row.path)}
+                  onExclude={() => void exclude(row.path)}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {preview && preview.withheld.length > 0 && <WithheldNotice withheld={preview.withheld} />}
+
+        {dropped.length > 0 && <DroppedSection rows={dropped} />}
+
+        {userExcluded.length > 0 && (
+          <p className="text-muted-foreground text-ui">
+            {userExcluded.length} discovered file{userExcluded.length === 1 ? "" : "s"} left out by
+            your exclusions —{" "}
+            <button
+              type="button"
+              className="hover:text-foreground underline underline-offset-2"
+              onClick={() => openProjectSettings(projectId, "context")}
+            >
+              manage
+            </button>
+            .
           </p>
         )}
 
-        <PinnedSection
-          pins={pins}
-          previewByPath={previewByPath}
-          totalTokens={totalTokens}
-          loading={rules === null || preview === null}
-          onUnpin={handleUnpin}
-          unpinningId={pinBusyId}
-        />
-
-        <PinFileSearch projectId={projectId} pinnedPaths={pins.map((p) => p.pattern)} onPin={handlePin} />
-
-        {latestMessageId !== undefined && (
-          <LastSentSection messageId={latestMessageId} />
-        )}
+        {latestMessageId !== undefined && <LastSentSection messageId={latestMessageId} />}
       </div>
     </ScrollArea>
   );
 }
 
-function DiscoveryStatus({ enabled }: { enabled: boolean }) {
-  return (
-    <p className="text-muted-foreground text-ui">
-      Automatic file discovery is {enabled ? "on" : "off"} for this project.
-    </p>
+function DiscoveryStatus({
+  enabled,
+  unavailable,
+  onRetry,
+  onOpenContextSettings,
+}: {
+  enabled: boolean;
+  unavailable: string | null;
+  onRetry: () => void;
+  onOpenContextSettings: () => void;
+}) {
+  const settingsButton = (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="text-muted-foreground hover:text-foreground h-6 shrink-0 px-1.5"
+      onClick={onOpenContextSettings}
+      title="Project settings → Context"
+    >
+      <Settings2 className="size-3.5" strokeWidth={1.5} />
+    </Button>
   );
-}
-
-interface PinnedSectionProps {
-  pins: ipc.ContextRule[];
-  previewByPath: Map<string, ipc.ContextPreviewEntry>;
-  totalTokens: number;
-  loading: boolean;
-  unpinningId: number | null;
-  onUnpin: (rule: ipc.ContextRule) => void;
-}
-
-function PinnedSection({
-  pins,
-  previewByPath,
-  totalTokens,
-  loading,
-  unpinningId,
-  onUnpin,
-}: PinnedSectionProps) {
-  return (
-    <section className="flex flex-col gap-2">
-      <div className="flex items-center justify-between">
-        <h3 className="text-foreground text-ui font-medium">Pinned</h3>
-        <span className="text-muted-foreground font-mono text-[11px]">
-          {totalTokens.toLocaleString()} / {MAX_CONTEXT_TOKENS.toLocaleString()} tokens
+  if (!enabled) {
+    return (
+      <div className="text-muted-foreground flex items-center gap-2 text-ui">
+        <Paperclip className="size-3.5 shrink-0" strokeWidth={1.5} />
+        <span className="min-w-0 flex-1">
+          Discovery is off for this project — attach the files you want sent.
         </span>
+        {settingsButton}
       </div>
-
-      {loading ? (
-        <p className="text-muted-foreground text-ui">Loading…</p>
-      ) : pins.length === 0 ? (
-        <p className="text-muted-foreground text-ui">
-          No files pinned yet. Pin a file below to always send it as context.
-        </p>
-      ) : (
-        <ul className="divide-border divide-y">
-          {pins.map((rule) => {
-            const entry = previewByPath.get(rule.pattern);
-            return (
-              <li
-                key={rule.id}
-                className="flex items-center gap-2 py-1.5 text-ui"
-              >
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
-                  {rule.pattern}
-                </span>
-                {entry && !entry.included && (
-                  <Badge variant="warning">excluded</Badge>
-                )}
-                <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
-                  {entry ? entry.tokenCount.toLocaleString() : "…"}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-6 shrink-0"
-                  aria-label={`Unpin ${rule.pattern}`}
-                  disabled={unpinningId === rule.id}
-                  onClick={() => onUnpin(rule)}
-                >
-                  <PinOffIcon className="size-3.5" strokeWidth={1.5} />
-                </Button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
+    );
+  }
+  if (unavailable) {
+    return (
+      <div className="border-warning/40 bg-warning/10 text-warning flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui">
+        <ShieldAlert className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.5} />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">Discovery unavailable — attached files only.</p>
+          <p className="text-[11px] break-words">{unavailable}</p>
+        </div>
+        <Button size="sm" variant="ghost" className="h-6 shrink-0 px-1.5" onClick={onRetry}>
+          <RefreshCw className="size-3.5" strokeWidth={1.5} />
+          Retry
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div className="text-muted-foreground flex items-center gap-2 text-ui">
+      <span className="min-w-0 flex-1">Automatic file discovery is on for this project.</span>
+      {settingsButton}
+    </div>
   );
 }
 
-interface PinFileSearchProps {
-  projectId: number;
-  pinnedPaths: string[];
-  onPin: (path: string) => void;
+function ResolvedRow({
+  row,
+  rank,
+  attached,
+  onRemoveAttachment,
+  onExclude,
+}: {
+  row: ContextRow;
+  rank: number | null;
+  attached: boolean;
+  onRemoveAttachment: () => void;
+  onExclude: () => void;
+}) {
+  const isMap = row.source === "symbol_map";
+  return (
+    <li className="flex items-center gap-2 py-1.5 text-ui">
+      <Badge variant={SOURCE_BADGE[row.source]} className="shrink-0">
+        {SOURCE_LABEL[row.source]}
+      </Badge>
+      <span className="min-w-0 flex-1 truncate font-mono text-[12px]" title={row.path}>
+        {row.path}
+        {row.lines && (
+          <span className="text-muted-foreground">
+            {" "}
+            :{row.lines[0]}–{row.lines[1]}
+          </span>
+        )}
+      </span>
+      {rank !== null && (
+        <span className="text-muted-foreground shrink-0 font-mono text-[11px]">#{rank}</span>
+      )}
+      <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+        {row.tokenCount.toLocaleString()}
+      </span>
+      {attached ? (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-6 shrink-0"
+          aria-label={`Remove attachment ${row.path}`}
+          title="Remove from this message"
+          onClick={onRemoveAttachment}
+        >
+          <X className="size-3.5" strokeWidth={1.5} />
+        </Button>
+      ) : !isMap && row.source !== "pinned" ? (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-6 shrink-0"
+          aria-label={`Exclude ${row.path}`}
+          title="Exclude — never send this file"
+          onClick={onExclude}
+        >
+          <EyeOff className="size-3.5" strokeWidth={1.5} />
+        </Button>
+      ) : null}
+    </li>
+  );
 }
 
-function PinFileSearch({ projectId, pinnedPaths, onPin }: PinFileSearchProps) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<ipc.ProjectFileEntry[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void ipc
-        .listProjectFiles(projectId, query)
-        .then((entries) => {
-          if (!cancelled) {
-            setResults(entries);
-            setError(null);
-          }
-        })
-        .catch((e) => {
-          if (!cancelled) setError(ipc.describeError(e));
-        });
-    }, FILE_SEARCH_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [projectId, query]);
-
-  const pinnedSet = useMemo(() => new Set(pinnedPaths), [pinnedPaths]);
-
+function WithheldNotice({ withheld }: { withheld: ipc.WithheldFile[] }) {
   return (
-    <section className="flex flex-col gap-2">
-      <h3 className="text-foreground text-ui font-medium">Pin a file</h3>
-      <Command shouldFilter={false} className="border-border rounded-md border">
-        <CommandInput
-          placeholder="Search project files…"
-          value={query}
-          onValueChange={setQuery}
-        />
-        <CommandList>
-          {error ? (
-            <CommandEmpty>{error}</CommandEmpty>
-          ) : results.length === 0 ? (
-            <CommandEmpty>No matching files</CommandEmpty>
-          ) : (
-            results.map((entry) => {
-              const alreadyPinned = pinnedSet.has(entry.path);
-              const disabled = entry.denylisted || alreadyPinned;
-              return (
-                <CommandItem
-                  key={entry.path}
-                  value={entry.path}
-                  disabled={disabled}
-                  onSelect={() => {
-                    if (!disabled) onPin(entry.path);
-                  }}
-                  className={cn(entry.denylisted && "opacity-50")}
-                >
-                  <PinIcon className="size-3.5 shrink-0" strokeWidth={1.5} />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
-                    {entry.path}
-                  </span>
-                  {entry.denylisted ? (
-                    <span className="text-muted-foreground shrink-0 text-[11px]">
-                      protected — cannot be sent
-                    </span>
-                  ) : alreadyPinned ? (
-                    <span className="text-muted-foreground shrink-0 text-[11px]">
-                      pinned
-                    </span>
-                  ) : null}
-                </CommandItem>
-              );
-            })
-          )}
-        </CommandList>
-      </Command>
-    </section>
+    <div className="border-warning/40 bg-warning/10 text-warning rounded-md border px-2 py-1.5 text-ui">
+      <p className="font-medium">
+        {withheld.length} file{withheld.length === 1 ? "" : "s"} withheld by the secret denylist
+      </p>
+      <ul className="mt-1 space-y-0.5 font-mono text-[11px]">
+        {withheld.map((w) => (
+          <li key={w.path} className="truncate" title={`${w.path} — ${w.pattern}`}>
+            {w.path} <span className="opacity-70">— {w.pattern}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function DroppedSection({ rows }: { rows: ContextRow[] }) {
+  return (
+    <details className="group">
+      <summary className="text-muted-foreground hover:text-foreground cursor-pointer text-ui">
+        {rows.length} candidate{rows.length === 1 ? "" : "s"} dropped for the limits
+      </summary>
+      <ul className="divide-border mt-1 divide-y">
+        {rows.map((row) => (
+          <li key={`${row.path}:${row.lines?.join("-") ?? "all"}`} className="flex items-center gap-2 py-1 text-ui">
+            <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-[12px]">{row.path}</span>
+            <span className="text-muted-foreground shrink-0 text-[11px]">
+              {row.excludedReason ? REASON_WORDS[row.excludedReason] : ""}
+            </span>
+            <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+              {row.tokenCount.toLocaleString()}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
 function LastSentSection({ messageId }: { messageId: number }) {
-  const [selection, setSelection] = useState<ipc.ContextSelection[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    setSelection(null);
-    ipc
-      .getContextSelection(messageId)
-      .then((rows) => {
-        if (!cancelled) {
-          setSelection(rows);
-          setError(null);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) setError(ipc.describeError(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [messageId]);
-
-  const withheldCount = useMemo(
-    () =>
-      (selection ?? []).filter(
-        (row) => !row.included && row.excludedReason === "denylisted",
-      ).length,
+  const [selection, error] = useSelection(messageId);
+  const includedRows = useMemo(() => (selection ?? []).filter((row) => row.included), [selection]);
+  const withheldRows = useMemo(
+    () => (selection ?? []).filter((row) => !row.included && row.excludedReason === "denylisted"),
     [selection],
   );
-
-  const includedRows = useMemo(
-    () => (selection ?? []).filter((row) => row.included),
+  const droppedCount = useMemo(
+    () =>
+      (selection ?? []).filter(
+        (row) => !row.included && row.excludedReason !== "denylisted" && row.excludedReason !== "user_excluded",
+      ).length,
     [selection],
   );
 
   return (
     <section className="flex flex-col gap-2">
       <h3 className="text-foreground text-ui font-medium">Last sent</h3>
-
       {error ? (
         <p className="text-destructive text-ui">{error}</p>
       ) : selection === null ? (
@@ -381,23 +392,51 @@ function LastSentSection({ messageId }: { messageId: number }) {
           <ul className="divide-border divide-y">
             {includedRows.map((row) => (
               <li key={row.id} className="flex items-center gap-2 py-1.5 text-ui">
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px]">
-                  {row.path}
-                </span>
-                <Badge variant="accent">{row.source}</Badge>
+                <Badge variant={SOURCE_BADGE[row.source]} className="shrink-0">
+                  {SOURCE_LABEL[row.source]}
+                </Badge>
+                <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{row.path}</span>
                 <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
                   {row.tokenCount.toLocaleString()}
                 </span>
               </li>
             ))}
           </ul>
-          {withheldCount > 0 && (
-            <p className="border-warning/40 bg-warning/10 text-warning rounded-md border px-2 py-1.5 text-ui">
-              {withheldCount} file{withheldCount === 1 ? "" : "s"} withheld
+          {droppedCount > 0 && (
+            <p className="text-muted-foreground text-ui">
+              {droppedCount} candidate{droppedCount === 1 ? "" : "s"} dropped for the limits.
             </p>
+          )}
+          {withheldRows.length > 0 && (
+            <WithheldNotice
+              withheld={withheldRows.map((r) => ({ path: r.path, pattern: r.denylistPattern ?? "denylist" }))}
+            />
           )}
         </>
       )}
     </section>
   );
+}
+
+function useSelection(messageId: number): [ipc.ContextSelection[] | null, string | null] {
+  const [state, setState] = useState<[ipc.ContextSelection[] | null, string | null]>([
+    null,
+    null,
+  ]);
+  useEffect(() => {
+    let cancelled = false;
+    setState([null, null]);
+    ipc
+      .getContextSelection(messageId)
+      .then((rows) => {
+        if (!cancelled) setState([rows, null]);
+      })
+      .catch((e) => {
+        if (!cancelled) setState([null, ipc.describeError(e)]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [messageId]);
+  return state;
 }
