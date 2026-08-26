@@ -1,4 +1,4 @@
-import { Loader2, Trash2 } from "lucide-react";
+import { Archive, Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -51,9 +51,9 @@ export function ConfirmDeleteDialog({
             {busy ? (
               <Loader2 className="size-4 animate-spin" strokeWidth={1.5} />
             ) : (
-              <Trash2 className="size-4" strokeWidth={1.5} />
+              <Archive className="size-4" strokeWidth={1.5} />
             )}
-            Delete
+            Archive
           </Button>
         </DialogFooter>
       </DialogContent>

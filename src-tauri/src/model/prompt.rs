@@ -1,8 +1,8 @@
 //! Prompt assembly. AGENTS.md section 16: "base system prompt, project
 //! `instructions`, the changeset JSON schema and format guidance (section 9),
 //! the resolved context set from section 15, conversation history, and the
-//! current user message." Phase 3 fills the third slot; automatic discovery
-//! (Phase 6) is still absent, so only pinned files reach "resolved context."
+//! current user message." Context supplies deterministic seed files and the
+//! bounded Agent may request additional read-only files on supported providers.
 //!
 //! Prompt text lives in `prompts/base.md` and `prompts/changeset.md`
 //! (decision C7) — nothing here hardcodes prompt text.
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::changeset::schema::{self, TOOL_NAME};
 use crate::model::{HistoryMessage, ToolSpec};
-use crate::store::messages::{Message, Role};
+use crate::store::messages::{DeliveryStatus, Message, Role};
 
 const BASE_PROMPT: &str = include_str!("prompts/base.md");
 const CHANGESET_GUIDANCE: &str = include_str!("prompts/changeset.md");
@@ -45,7 +45,7 @@ pub fn system_prompt(
 
     if !project_instructions.trim().is_empty() {
         out.push_str("\n\n---\n\nProject-specific instructions:\n\n");
-        out.push_str(project_instructions.trim());
+        out.push_str(&serde_json::to_string(project_instructions.trim()).unwrap_or_default());
     }
 
     out.push_str("\n\n---\n\n");
@@ -58,7 +58,7 @@ pub fn system_prompt(
             "\n\n---\n\nProject outline (file: line: symbol). These files are NOT included \
              below unless listed there; if you need one, say so rather than guessing its contents:\n\n",
         );
-        out.push_str(map.trim_end());
+        out.push_str(&serde_json::to_string(map.trim_end()).unwrap_or_default());
     }
 
     if !context.is_empty() {
@@ -66,11 +66,14 @@ pub fn system_prompt(
             "\n\n---\n\nThe following project files and code blocks are provided as context:\n",
         );
         for file in context {
-            out.push_str("\n### ");
-            out.push_str(file.path);
-            out.push_str("\n\n```\n");
-            out.push_str(file.content);
-            out.push_str("\n```\n");
+            let block = serde_json::json!({
+                "type": "project_context",
+                "source": "resolved_context",
+                "path": file.path,
+                "content": file.content,
+            });
+            out.push('\n');
+            out.push_str(&block.to_string());
         }
     }
 
@@ -102,6 +105,9 @@ pub fn history_from_messages(
 ) -> Vec<HistoryMessage> {
     messages
         .iter()
+        .filter(|message| {
+            message.role != Role::Assistant || message.delivery_status == DeliveryStatus::Completed
+        })
         .map(|m| {
             let mut content = m.content.clone();
             if m.role == Role::Assistant {

@@ -1,27 +1,27 @@
 import { useState } from "react";
 import type { KeyboardEvent } from "react";
-import { Mic, Paperclip, Plus, Send, ShieldAlert, Square, Wallet, X } from "lucide-react";
+import { FileCode2, Globe2, Mic, Plus, Search, Send, ShieldAlert, Square, Wallet, X } from "lucide-react";
 
-import { AttachFilesDialog } from "@/components/chat/AttachFilesDialog";
+import { ContextFilesDialog } from "@/components/chat/ContextFilesDialog";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
-import { formatUsd } from "@/lib/cost";
+import { formatCostTotal, formatUsd } from "@/lib/cost";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/useChatStore";
 import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
+import { useAppStore } from "@/store/useAppStore";
 
 /**
  * §20: multi-line input. Plain Enter sends, Shift+Enter (or Ctrl/Cmd+Enter)
  * inserts a newline — the common chat-app convention.
  *
- * Attachments (UX change U5): the plus icon inside the input and `@` open a
- * picker; chosen files show as chips and go with this message only. The
- * draft and the attachments feed `useContextStore`, so the Files tab shows
- * what will be sent before it is sent (§17). Model, repair-attempt limit,
- * and the live file/cost readout that used to sit below the input now live
- * only in Settings and the Files tab — this composer stays just the input.
+ * The plus icon inside the input and `@` open a project context picker;
+ * chosen files show as chips and go with this message only. The draft and
+ * context files feed `useContextStore`, which previews context and
+ * token usage before sending. Model and repair limits stay in Settings so
+ * this composer remains focused on the request.
  */
 interface ComposerProps {
   projectId: number;
@@ -29,8 +29,9 @@ interface ComposerProps {
   discoveryEnabled: boolean;
   isStreaming: boolean;
   disabledReason: string | null;
-  onSend: (content: string, attachedPaths: string[]) => void;
-  onStop: () => void;
+  onSend: (content: string, contextPaths: string[]) => Promise<boolean>;
+  onStop: () => Promise<boolean>;
+  variant?: "hero" | "docked";
 }
 
 export function Composer({
@@ -41,23 +42,33 @@ export function Composer({
   disabledReason,
   onSend,
   onStop,
+  variant = "docked",
 }: ComposerProps) {
   const [value, setValue] = useState("");
-  const [attachOpen, setAttachOpen] = useState(false);
-  const setPanelTab = useLayoutStore((s) => s.setPanelTab);
+  const [contextOpen, setContextOpen] = useState(false);
+  const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const setDraft = useContextStore((s) => s.setDraft);
-  const attachments = useContextStore((s) => s.attachments);
-  const addAttachments = useContextStore((s) => s.addAttachments);
-  const removeAttachment = useContextStore((s) => s.removeAttachment);
-  const clearAttachments = useContextStore((s) => s.clearAttachments);
+  const contextFiles = useContextStore((s) => s.contextFiles);
+  const addContextFiles = useContextStore((s) => s.addContextFiles);
+  const removeContextFile = useContextStore((s) => s.removeContextFile);
+  const clearContextFiles = useContextStore((s) => s.clearContextFiles);
   const unavailable = useContextStore((s) => s.unavailable);
   const budgetWarning = useChatStore((s) => s.budgetWarning);
   const dismissBudgetWarning = useChatStore((s) => s.dismissBudgetWarning);
-  const chatError = useChatStore((s) => s.error);
+  const sendError = useChatStore((s) => s.messageError);
+  const chatError = useChatStore((s) => s.messageError ?? s.streamError ?? s.conversationError);
+  const sending = useChatStore((s) => s.sending);
+  const stopping = useChatStore((s) => s.stopping);
   const dismissError = useChatStore((s) => s.dismissError);
+  const providerNotice = useChatStore((s) => s.providerNotice);
+  const dismissProviderNotice = useChatStore((s) => s.dismissProviderNotice);
+  const usage = useChatStore((s) => s.usage);
+  const settings = useAppStore((s) => s.settings);
+  const preview = useContextStore((s) => s.preview);
+  const previewing = useContextStore((s) => s.previewing);
 
   const disabled = disabledReason !== null;
-  const canSend = !disabled && !isStreaming && value.trim().length > 0;
+  const canSend = !disabled && !isStreaming && !sending && value.trim().length > 0;
   const speech = useSpeechRecognition();
 
   function handleChange(next: string) {
@@ -65,12 +76,13 @@ export function Composer({
     setDraft(projectId, conversationId, next);
   }
 
-  function handleSend() {
+  async function handleSend() {
     if (!canSend) return;
     if (speech.listening) speech.stop();
-    onSend(value.trim(), attachments);
+    const accepted = await onSend(value.trim(), contextFiles);
+    if (!accepted) return;
     setValue("");
-    clearAttachments();
+    clearContextFiles();
     setDraft(projectId, conversationId, "");
   }
 
@@ -89,19 +101,25 @@ export function Composer({
       const before = selectionStart > 0 ? text[selectionStart - 1] : " ";
       if (/\s/.test(before)) {
         event.preventDefault();
-        setAttachOpen(true);
+        setContextOpen(true);
       }
       return;
     }
     if (event.key !== "Enter") return;
     if (event.shiftKey) return; // Shift+Enter falls through and inserts a newline.
     event.preventDefault();
-    handleSend();
+    void handleSend();
   }
 
+  const retrievalLabel = unavailable || !discoveryEnabled
+    ? "Selected context only"
+    : settings?.agenticRetrievalEnabled
+      ? "Agent can search project"
+      : "Project discovery on";
+
   return (
-    <div className="border-border shrink-0 border-t p-3">
-      <div className="mx-auto max-w-3xl space-y-2">
+    <div className={cn("shrink-0", variant === "docked" ? "px-4 pt-2 pb-4" : "w-full")}>
+      <div className="mx-auto max-w-[var(--transcript-width)] space-y-2">
         {budgetWarning && (
           <div className="border-warning/40 bg-warning/10 text-warning flex items-center gap-2 rounded-md border px-2 py-1.5 text-ui">
             <Wallet className="size-3.5 shrink-0" strokeWidth={1.5} />
@@ -121,9 +139,20 @@ export function Composer({
             className="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui"
           >
             <span className="min-w-0 flex-1 break-words">{chatError}</span>
+            {sendError && value.trim() && !isStreaming && (
+              <Button size="sm" variant="ghost" className="h-6 shrink-0" disabled={sending} onClick={() => void handleSend()}>
+                Retry
+              </Button>
+            )}
             <button type="button" onClick={dismissError} aria-label="Dismiss error" className="shrink-0">
               <X className="size-3.5" strokeWidth={1.5} />
             </button>
+          </div>
+        )}
+        {providerNotice && (
+          <div className="border-border bg-muted text-muted-foreground flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui">
+            <span className="min-w-0 flex-1 break-words">{providerNotice}</span>
+            <button type="button" onClick={dismissProviderNotice} aria-label="Dismiss provider notice" className="shrink-0"><X className="size-3.5" /></button>
           </div>
         )}
 
@@ -137,31 +166,34 @@ export function Composer({
         )}
 
         {unavailable && (
-          <button
-            type="button"
-            onClick={() => setPanelTab("files")}
+          <div
             className="border-warning/40 bg-warning/10 text-warning flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-ui"
             title={unavailable}
           >
             <ShieldAlert className="size-3.5 shrink-0" strokeWidth={1.5} />
-            Discovery unavailable — attached files only.
-          </button>
+            Discovery unavailable — selected context only.
+          </div>
         )}
 
-        {attachments.length > 0 && (
-          <ul className="flex flex-wrap gap-1.5" aria-label="Attached files">
-            {attachments.map((path) => (
+        <div className={cn(
+          "border-border bg-composer rounded-lg border p-2 transition-colors",
+          "focus-within:border-ring/70",
+          variant === "hero" && "bg-card",
+        )}>
+        {contextFiles.length > 0 && (
+          <ul className="flex flex-wrap gap-1.5 px-1 pt-1" aria-label="Selected context files">
+            {contextFiles.map((path) => (
               <li
                 key={path}
-                className="border-border bg-muted text-foreground flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px]"
+                className="border-border bg-muted text-foreground flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-xs"
                 title={path}
               >
-                <Paperclip className="size-3 shrink-0" strokeWidth={1.5} />
+                <FileCode2 className="size-3 shrink-0" strokeWidth={1.5} />
                 <span className="max-w-64 truncate">{path}</span>
                 <button
                   type="button"
-                  onClick={() => removeAttachment(path)}
-                  aria-label={`Remove ${path}`}
+                  onClick={() => removeContextFile(path)}
+                  aria-label={`Remove ${path} from context`}
                   className="text-muted-foreground hover:text-foreground"
                 >
                   <X className="size-3" strokeWidth={1.5} />
@@ -171,86 +203,122 @@ export function Composer({
           </ul>
         )}
 
-        <div className="relative">
+        <div className="relative mt-1">
           <Textarea
             value={value}
             onChange={(e) => handleChange(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={disabled}
-            rows={3}
-            className="pb-9"
+            rows={variant === "hero" ? 4 : 2}
+            className="max-h-48 min-h-20 border-0 bg-transparent px-2 py-2 pb-3 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0"
             placeholder={
               disabledReason ??
               (discoveryEnabled
-                ? "Ask for a change… (Enter to send, Shift+Enter for a new line, @ to attach a file)"
-                : "Ask for a change… (@ or the + to attach the files to send)")
+                ? "Ask for a change… (Enter to send, Shift+Enter for a new line, @ to add context)"
+                : "Ask for a change… (@ or the + to add files to context)")
             }
             aria-label="Message"
           />
-          <Button
-            size="icon"
-            variant="ghost"
-            className="text-muted-foreground hover:text-foreground absolute bottom-2 left-2 size-6 rounded-full"
-            disabled={disabled}
-            onClick={() => setAttachOpen(true)}
-            aria-label="Attach files to this message"
-            title="Attach files to this message"
-          >
-            <Plus className="size-4" strokeWidth={1.5} />
-          </Button>
-          <Button
-            size="icon"
-            variant="ghost"
-            className={cn(
-              "absolute bottom-2 left-9 size-6 rounded-full",
-              speech.listening
-                ? "text-destructive hover:text-destructive animate-pulse"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            disabled={disabled || !speech.supported}
-            onClick={toggleDictation}
-            aria-label={speech.listening ? "Stop voice input" : "Start voice input"}
-            title={
-              speech.supported
-                ? speech.listening
-                  ? "Stop voice input"
-                  : "Dictate — speak and it types as you talk"
-                : "Voice input isn't supported in this browser"
-            }
-          >
-            <Mic className="size-4" strokeWidth={1.5} />
-          </Button>
         </div>
 
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex min-h-8 items-center gap-1 px-1">
+          <ComposerIconButton
+            label="Add context"
+            icon={Plus}
+            disabled={disabled}
+            onClick={() => setContextOpen(true)}
+          />
+          <ComposerIconButton
+            label={speech.listening ? "Stop voice input" : "Start voice input"}
+            icon={Mic}
+            disabled={disabled || !speech.supported}
+            active={speech.listening}
+            onClick={toggleDictation}
+          />
+
+          <div className="text-muted-foreground ml-1 flex min-w-0 items-center gap-1.5 text-xs">
+            <Search className="size-3 shrink-0" strokeWidth={1.5} />
+            <span className="truncate">{retrievalLabel}</span>
+            {settings?.webSearchEnabled && (
+              <span className="hidden items-center gap-1 sm:flex">
+                <span>·</span><Globe2 className="size-3" strokeWidth={1.5} /> Web
+              </span>
+            )}
+            {previewing ? <span>· resolving…</span> : preview ? <span>· {preview.totalTokens.toLocaleString()} tokens</span> : null}
+          </div>
+
+          <div className="text-muted-foreground ml-auto hidden shrink-0 items-center gap-2 text-xs md:flex">
+            <span className="max-w-36 truncate" title={settings?.model}>{settings?.model || "No model"}</span>
+            <span>· {formatCostTotal(usage?.conversation)}</span>
+          </div>
+
           {isStreaming ? (
-            <Button size="sm" variant="outline" onClick={onStop}>
+            <Button size="sm" variant="outline" className="ml-1 h-7" disabled={stopping} onClick={() => void onStop()}>
               <Square className="size-3.5" strokeWidth={1.5} />
-              Stop
+              {stopping ? "Stopping…" : "Stop"}
             </Button>
           ) : (
-            <Button size="sm" onClick={handleSend} disabled={!canSend}>
+            <Button size="sm" className="ml-1 h-7" onClick={() => void handleSend()} disabled={!canSend}>
               <Send className="size-3.5" strokeWidth={1.5} />
-              Send
+              {sending ? "Sending…" : "Send"}
             </Button>
           )}
         </div>
+        </div>
 
         {!discoveryEnabled && !disabledReason && (
-          <p className="text-muted-foreground text-[11px]">
-            Discovery is off for this project — attach the files you want sent.
+          <p className="text-muted-foreground text-xs">
+            Discovery is off for this project — add the files you want included as context.
           </p>
         )}
-        {disabledReason && <p className="text-muted-foreground text-[11px]">{disabledReason}</p>}
+        {disabledReason && (
+          <div className="flex items-center justify-between gap-3 text-ui">
+            <p className="text-muted-foreground">{disabledReason}</p>
+            <Button size="sm" variant="outline" onClick={() => openAppSettings("provider")}>
+              Connect AI
+            </Button>
+          </div>
+        )}
       </div>
 
-      <AttachFilesDialog
-        open={attachOpen}
-        onOpenChange={setAttachOpen}
+      <ContextFilesDialog
+        open={contextOpen}
+        onOpenChange={setContextOpen}
         projectId={projectId}
-        attached={attachments}
-        onAttach={addAttachments}
+        selectedPaths={contextFiles}
+        onAdd={addContextFiles}
       />
     </div>
+  );
+}
+
+function ComposerIconButton({
+  label,
+  icon: Icon,
+  disabled,
+  active = false,
+  onClick,
+}: {
+  label: string;
+  icon: typeof Mic;
+  disabled: boolean;
+  active?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      size="icon"
+      variant="ghost"
+      className={cn(
+        "text-muted-foreground hover:text-foreground size-7",
+        active && "text-destructive hover:text-destructive animate-pulse",
+      )}
+      disabled={disabled}
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+    >
+      <Icon className="size-4" strokeWidth={1.5} />
+    </Button>
   );
 }

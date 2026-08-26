@@ -123,6 +123,16 @@ pub fn list(conn: &Connection) -> Result<Vec<Project>, StoreError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+pub fn list_archived(conn: &Connection) -> Result<Vec<Project>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, root_path, app_url, instructions, is_git, discovery_enabled,
+                archived, created_at, updated_at, last_opened_at
+         FROM projects WHERE archived = 1 ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map([], map_project)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Project>, StoreError> {
     conn.query_row(
         "SELECT id, name, root_path, app_url, instructions, is_git, discovery_enabled,
@@ -133,6 +143,26 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Project>, StoreError> {
     )
     .optional()
     .map_err(Into::into)
+}
+
+pub fn get_by_root(conn: &Connection, root_path: &str) -> Result<Option<Project>, StoreError> {
+    conn.query_row(
+        "SELECT id, name, root_path, app_url, instructions, is_git, discovery_enabled,
+                archived, created_at, updated_at, last_opened_at
+         FROM projects WHERE root_path = ?1",
+        params![root_path],
+        map_project,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn restore(conn: &Connection, id: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE projects SET archived = 0 WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
 }
 
 /// Insert a project and its three default command rows in one transaction.

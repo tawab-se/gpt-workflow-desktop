@@ -6,10 +6,10 @@ import type { ContextPreview } from "@/lib/ipc";
 /**
  * The context preview for the message being composed (AGENTS.md §15 "User
  * control", §17 "shown to the user before send"; phase-6 F11/W10) and the
- * message's attachments (UX change U5/U6).
+ * message's explicitly selected context files (UX change U5/U6).
  *
- * The Composer feeds `setDraft` and the attachment list; a debounced
- * `preview_context` call runs full discovery on both, and the Files tab and
+ * The Composer feeds `setDraft` and the context file list; a debounced
+ * `preview_context` runs full discovery on both, and the composer and
  * the Composer's token readout read the result. `unavailable` is the §15
  * failure notice: set by `context:unavailable`, cleared by the next
  * successful resolve.
@@ -21,8 +21,8 @@ interface ContextState {
   projectId: number | null;
   conversationId: number | null;
   draft: string;
-  /** Project-relative paths attached to the message being composed. */
-  attachments: string[];
+  /** Project-relative files selected as context for the message being composed. */
+  contextFiles: string[];
   preview: ContextPreview | null;
   previewing: boolean;
   previewError: string | null;
@@ -31,9 +31,9 @@ interface ContextState {
   rulesVersion: number;
 
   setDraft: (projectId: number, conversationId: number | null, draft: string) => void;
-  addAttachments: (paths: string[]) => void;
-  removeAttachment: (path: string) => void;
-  clearAttachments: () => void;
+  addContextFiles: (paths: string[]) => void;
+  removeContextFile: (path: string) => void;
+  clearContextFiles: () => void;
   /** Run the preview now (rule change, Retry). */
   refresh: () => Promise<void>;
   bumpRules: () => void;
@@ -45,12 +45,12 @@ let sequence = 0;
 
 export const useContextStore = create<ContextState>()((set, get) => {
   const run = async () => {
-    const { projectId, conversationId, draft, attachments } = get();
+    const { projectId, conversationId, draft, contextFiles } = get();
     if (projectId === null) return;
     const mine = ++sequence;
     set({ previewing: true, previewError: null });
     try {
-      const preview = await ipc.previewContext(projectId, conversationId, draft, attachments);
+      const preview = await ipc.previewContext(projectId, conversationId, draft, contextFiles);
       if (mine !== sequence) return; // a newer draft superseded this one
       set({
         preview,
@@ -78,7 +78,7 @@ export const useContextStore = create<ContextState>()((set, get) => {
     projectId: null,
     conversationId: null,
     draft: "",
-    attachments: [],
+    contextFiles: [],
     preview: null,
     previewing: false,
     previewError: null,
@@ -91,28 +91,28 @@ export const useContextStore = create<ContextState>()((set, get) => {
         projectId,
         conversationId,
         draft,
-        // Attachments belong to one project's message.
-        attachments: changedProject ? [] : get().attachments,
+        // Explicit context belongs to one project's message.
+        contextFiles: changedProject ? [] : get().contextFiles,
       });
       schedule(changedProject ? 0 : PREVIEW_DEBOUNCE_MS);
     },
 
-    addAttachments: (paths) => {
+    addContextFiles: (paths) => {
       set((s) => {
-        const next = s.attachments.slice();
+        const next = s.contextFiles.slice();
         for (const path of paths) if (!next.includes(path)) next.push(path);
-        return { attachments: next };
+        return { contextFiles: next };
       });
       schedule(0);
     },
 
-    removeAttachment: (path) => {
-      set((s) => ({ attachments: s.attachments.filter((p) => p !== path) }));
+    removeContextFile: (path) => {
+      set((s) => ({ contextFiles: s.contextFiles.filter((p) => p !== path) }));
       schedule(0);
     },
 
-    clearAttachments: () => {
-      set({ attachments: [] });
+    clearContextFiles: () => {
+      set({ contextFiles: [] });
       schedule(0);
     },
 
@@ -133,7 +133,7 @@ export const useContextStore = create<ContextState>()((set, get) => {
         projectId: null,
         conversationId: null,
         draft: "",
-        attachments: [],
+        contextFiles: [],
         preview: null,
         previewing: false,
         previewError: null,

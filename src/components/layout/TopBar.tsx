@@ -1,22 +1,16 @@
-import { ChevronRight, ExternalLink, PanelLeft, PanelRight, Settings } from "lucide-react";
+import { useEffect } from "react";
+import { ChevronDown, ChevronRight, ExternalLink, PanelLeft, PanelRight, Settings, Sparkles } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import * as ipc from "@/lib/ipc";
+import { useAppStore } from "@/store/useAppStore";
+import { useChatStore } from "@/store/useChatStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useActiveProject } from "@/store/useProjectStore";
+import { useRunStore } from "@/store/useRunStore";
 
-/**
- * The 44 px top bar: rail toggle, breadcrumb, then the three right-aligned
- * controls.
- *
- * Open App is disabled here and becomes live in Phase 5, when a run has
- * actually started something to open. It calls `open_app_url`, which validates
- * the scheme in Rust (sections 19 and 22).
- */
+/** Compact task bar: real workspace title, live run state, and global actions. */
 export function TopBar() {
   const railCollapsed = useLayoutStore((s) => s.railCollapsed);
   const toggleRail = useLayoutStore((s) => s.toggleRail);
@@ -24,64 +18,98 @@ export function TopBar() {
   const togglePanel = useLayoutStore((s) => s.togglePanel);
   const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
+  const model = useAppStore((s) => s.settings?.model ?? "");
   const project = useActiveProject();
+  const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const conversationTitle = useChatStore(
+    (s) => s.conversations.find((item) => item.id === activeConversationId)?.title ?? null,
+  );
+  const runs = useRunStore((s) => s.runs);
+  const runsProjectId = useRunStore((s) => s.projectId);
+  const loadRuns = useRunStore((s) => s.loadRuns);
+  const selectRun = useRunStore((s) => s.selectRun);
+
+  useEffect(() => {
+    if (project) void loadRuns(project.id);
+  }, [project, loadRuns]);
+
+  const projectRuns = runsProjectId === project?.id ? runs : [];
+  const activeRun = projectRuns.find(({ run }) => run.status === "running")?.run;
+  const activeRunItem = projectRuns.find(({ run }) => run.status === "running");
+  const activeStep = activeRunItem?.steps.find((step) => step.status === "running");
+  const latestRun = projectRuns[0]?.run;
+  const appUrl = project?.appUrl?.trim() ?? "";
+  const canOpenApp = Boolean(latestRun?.status === "succeeded" && !latestRun.revertedAt && appUrl);
 
   return (
-    <header className="border-border flex h-11 shrink-0 items-center gap-2 border-b px-2">
+    <header className="border-border bg-background flex h-11 shrink-0 items-center gap-2 border-b px-2">
       <IconButton
         icon={PanelLeft}
-        label={railCollapsed ? "Show the rail" : "Hide the rail"}
+        label={railCollapsed ? "Show the sidebar" : "Hide the sidebar"}
         hint="Ctrl+B"
         onClick={toggleRail}
       />
 
-      <nav className="flex min-w-0 items-center gap-1 text-ui">
-        {project ? (
-          <button
-            type="button"
-            onClick={() => openProjectSettings(project.id)}
-            className="text-foreground hover:underline truncate font-medium"
-            title="Project settings"
-          >
-            {project.name}
-          </button>
-        ) : (
-          <span className="text-foreground truncate font-medium">DevLoop</span>
+      <nav className="flex min-w-0 items-center gap-1.5 text-ui">
+        <button
+          type="button"
+          disabled={!project}
+          onClick={() => project && openProjectSettings(project.id)}
+          className="text-foreground flex min-w-0 items-center gap-1 truncate font-medium enabled:hover:underline"
+          title={project ? "Project settings" : undefined}
+        >
+          <span className="truncate">{project?.name ?? "DevLoop"}</span>
+          {project && <ChevronDown className="size-3 shrink-0" aria-hidden="true" />}
+        </button>
+        {conversationTitle && (
+          <>
+            <ChevronRight className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.5} />
+            <span className="text-muted-foreground max-w-[36vw] truncate">{conversationTitle}</span>
+          </>
         )}
-        <ChevronRight
-          className="text-muted-foreground size-4 shrink-0"
-          strokeWidth={1.5}
-        />
-        <span className="text-muted-foreground truncate">No conversation</span>
       </nav>
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="block">
-              <Button
-                size="sm"
-                disabled
-                title="Enabled after a successful run"
-                className="h-7"
-              >
-                <ExternalLink className="size-4" strokeWidth={1.5} />
-                Open App
-              </Button>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>Enabled after a successful run</TooltipContent>
-        </Tooltip>
+        {model && (
+          <span className="text-muted-foreground mr-1 hidden max-w-40 items-center gap-1.5 truncate font-mono text-[11px] lg:flex" title={model}>
+            <Sparkles className="size-3 shrink-0" strokeWidth={1.5} />
+            <span className="truncate">{model}</span>
+          </span>
+        )}
+        {activeRun && (
+          <button
+            type="button"
+            onClick={() => {
+              useLayoutStore.getState().openInspector("runs");
+              selectRun(activeRun.id);
+            }}
+            className="text-muted-foreground hover:text-foreground mr-1 flex items-center gap-1.5 text-[11px]"
+          >
+            <span className="bg-primary size-1.5 animate-pulse rounded-full" />
+            {activeStep ? `${activeStep.stage} · run #${activeRun.id}` : `Run #${activeRun.id} in progress`}
+          </button>
+        )}
+
+        <Button
+          size="sm"
+          disabled={!canOpenApp}
+          title={canOpenApp ? appUrl : "Enabled after a successful run with an app URL"}
+          className="h-7"
+          onClick={() => void ipc.openAppUrl(appUrl)}
+        >
+          <ExternalLink className="size-3.5" strokeWidth={1.5} />
+          Open App
+        </Button>
 
         <IconButton
           icon={PanelRight}
-          label={panelOpen ? "Hide the side panel" : "Show the side panel"}
+          label={panelOpen ? "Hide the inspector" : "Show the inspector"}
           hint="Ctrl+."
           onClick={togglePanel}
         />
         <IconButton
           icon={Settings}
-          label="Settings"
+          label="App settings"
           hint="Ctrl+,"
           onClick={() => openAppSettings()}
         />

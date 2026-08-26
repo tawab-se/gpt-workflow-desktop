@@ -1,10 +1,12 @@
 //! Provider clients, prompt assembly, streaming. AGENTS.md section 16.
 //!
-//! One trait, one implementation at launch (`openai.rs`), so a second
-//! provider is an addition rather than a refactor.
+//! The shared request/usage boundary is implemented by native OpenAI and
+//! Anthropic transports; Custom reuses the OpenAI-compatible transport.
 
+pub mod anthropic;
 pub mod openai;
 pub mod prompt;
+pub mod responses;
 
 use crate::store::messages::Role;
 
@@ -16,6 +18,21 @@ pub enum ModelError {
     #[error("the provider returned an error: {0}")]
     Provider(String),
 
+    #[error("the provider stream ended before completion")]
+    IncompleteStream,
+
+    #[error("cancelled")]
+    Cancelled,
+
+    #[error("{message}")]
+    Budget { code: String, message: String },
+
+    #[error("{message}")]
+    AgentLimit { code: String, message: String },
+
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+
     #[error("could not reach the provider: {0}")]
     Transport(#[from] reqwest::Error),
 
@@ -24,6 +41,21 @@ pub enum ModelError {
 
     #[error("the request base URL is invalid: {0}")]
     InvalidBaseUrl(String),
+}
+
+pub const MAX_PROVIDER_ERROR_CHARS: usize = 4_000;
+
+pub fn bounded_error(message: impl AsRef<str>) -> String {
+    let message = message.as_ref().trim();
+    if message.chars().count() <= MAX_PROVIDER_ERROR_CHARS {
+        return message.to_owned();
+    }
+    let mut out = message
+        .chars()
+        .take(MAX_PROVIDER_ERROR_CHARS)
+        .collect::<String>();
+    out.push_str("… [truncated]");
+    out
 }
 
 /// One line of conversation history handed to the provider. Deliberately not
@@ -60,6 +92,7 @@ pub enum ToolChoice {
 /// four into one string; the rest are their own fields.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
+    pub provider: String,
     pub base_url: String,
     pub model: String,
     pub system_prompt: String,
@@ -68,12 +101,14 @@ pub struct ChatRequest {
     /// Empty means "no tools" and the wire request omits the field.
     pub tools: Vec<ToolSpec>,
     pub tool_choice: ToolChoice,
+    pub agent: crate::agent::AgentConfig,
 }
 
 /// One completed tool call, assembled from streamed argument deltas
 /// (section 16: parsed from the completed output, never from the stream).
 #[derive(Debug, Clone)]
 pub struct ToolCall {
+    pub call_id: String,
     pub name: String,
     pub arguments: String,
 }

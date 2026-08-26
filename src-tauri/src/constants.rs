@@ -30,8 +30,16 @@ pub const KEYRING_SERVICE: &str = "DevLoop";
 
 /// Section 16: the model name is never hardcoded, but the endpoint has a
 /// sensible default the user can change.
+pub const DEFAULT_PROVIDER: &str = "openai";
 pub const DEFAULT_PROVIDER_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_PROVIDER_ACCOUNT: &str = "openai";
+pub const OPENAI_PROVIDER_ACCOUNT: &str = "openai";
+pub const ANTHROPIC_PROVIDER_ACCOUNT: &str = "anthropic";
+pub const CUSTOM_PROVIDER_ACCOUNT: &str = "custom";
+pub const PROVIDERS: [&str; 3] = [
+    OPENAI_PROVIDER_ACCOUNT,
+    ANTHROPIC_PROVIDER_ACCOUNT,
+    CUSTOM_PROVIDER_ACCOUNT,
+];
 
 /// Chrome geometry for the section 20 layout, in CSS pixels.
 ///
@@ -39,7 +47,7 @@ pub const DEFAULT_PROVIDER_ACCOUNT: &str = "openai";
 /// `update_settings` validates a persisted layout against, so they live here
 /// rather than in the layout store. `src/lib/constants.ts` mirrors them and
 /// adds the two the backend never needs.
-pub const RAIL_WIDTH_DEFAULT: i64 = 240;
+pub const RAIL_WIDTH_DEFAULT: i64 = 288;
 pub const RAIL_WIDTH_MIN: i64 = 180;
 pub const RAIL_WIDTH_MAX: i64 = 360;
 pub const PANEL_WIDTH_DEFAULT: i64 = 480;
@@ -48,7 +56,7 @@ pub const PANEL_WIDTH_MAX: i64 = 720;
 
 /// The side panel tabs of section 20, in order. Also the accepted values of
 /// the persisted `ui_panel_tab` setting.
-pub const PANEL_TABS: [&str; 4] = ["files", "diff", "runs", "logs"];
+pub const PANEL_TABS: [&str; 4] = ["activity", "diff", "runs", "logs"];
 
 /// Ceiling on how many activity-log rows one `get_logs` call may return.
 /// Section 13's spirit: never hand the UI an unbounded result set.
@@ -63,6 +71,11 @@ pub const EXPECTED_COMPLETION_TOKENS: i64 = 4_000;
 
 /// Section 18: activity-log retention, pruned at startup.
 pub const LOG_RETENTION_DAYS: i64 = 30;
+pub const MAX_AGENT_ROUNDS: i64 = 6;
+pub const MAX_LOCAL_TOOL_CALLS: i64 = 12;
+pub const MAX_WEB_SEARCH_CALLS: i64 = 3;
+pub const MAX_AGENT_TOOL_TOKENS: i64 = 16_000;
+pub const MAX_FILES_PER_TOOL_CALL: i64 = 5;
 
 /// Section 12 default shell, `cfg`-gated per PLAN decision 10 so Phase 5 has a
 /// boundary to build against rather than a hardcode to unpick.

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { EyeOff, Paperclip, RefreshCw, Search, Settings2, ShieldAlert, X } from "lucide-react";
+import { EyeOff, FileCode2, RefreshCw, Search, Settings2, ShieldAlert, X } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
@@ -20,7 +20,7 @@ import { useActiveProject } from "@/store/useProjectStore";
  * U8): the resolved set for the message being composed, every candidate
  * with its source, rank, and token count; exclude on discovered rows;
  * dropped candidates; withheld files; then the recorded set of the last
- * message sent. Attachments are chosen in the composer; exclusions and deny
+ * message sent. Explicit context files are chosen in the composer; exclusions and deny
  * patterns are managed in Project Settings → Context.
  *
  * Section 20: status is a word first; the colour only reinforces it.
@@ -52,13 +52,15 @@ export function FilesTab({ latestMessageId }: FilesTabProps) {
   );
 }
 
-/** `pinned` is the stored value for an attachment (U6); the UI says "attached". */
+/** `pinned` is also the stored value for explicit per-message context. */
 const SOURCE_LABEL: Record<SelectionSource, string> = {
-  pinned: "attached",
+  pinned: "selected",
   error_trace: "error trace",
   changeset: "changeset",
   search: "search",
   symbol_map: "symbol map",
+  agent_search: "agent search",
+  agent_read: "agent read",
 };
 
 const SOURCE_BADGE: Record<SelectionSource, "accent" | "success" | "warning" | "info" | "default"> =
@@ -68,11 +70,13 @@ const SOURCE_BADGE: Record<SelectionSource, "accent" | "success" | "warning" | "
     changeset: "info",
     search: "default",
     symbol_map: "default",
+    agent_search: "info",
+    agent_read: "accent",
   };
 
 const REASON_WORDS: Record<ExcludedReason, string> = {
   user_excluded: "excluded by you",
-  denylisted: "withheld — secret denylist",
+  denylisted: "withheld — Secret protection",
   over_file_limit: "over the file limit",
   over_token_limit: "over the token limit",
   unreadable: "could not be read",
@@ -93,12 +97,15 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
   const previewError = useContextStore((s) => s.previewError);
   const unavailable = useContextStore((s) => s.unavailable);
   const draft = useContextStore((s) => s.draft);
-  const attachments = useContextStore((s) => s.attachments);
+  const contextFiles = useContextStore((s) => s.contextFiles);
   const storeProjectId = useContextStore((s) => s.projectId);
   const setDraft = useContextStore((s) => s.setDraft);
   const refresh = useContextStore((s) => s.refresh);
-  const removeAttachment = useContextStore((s) => s.removeAttachment);
+  const removeContextFile = useContextStore((s) => s.removeContextFile);
   const bumpRules = useContextStore((s) => s.bumpRules);
+  const [rulePending, setRulePending] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [excluded, setExcluded] = useState<{ path: string; ruleId: number } | null>(null);
 
   // Opening the tab for a project the store has not previewed yet runs the
   // preview on whatever draft is current.
@@ -108,11 +115,31 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
   }, [projectId]);
 
   async function exclude(path: string) {
+    setRulePending(path);
+    setRuleError(null);
     try {
-      await ipc.addContextRule(projectId, "exclude", path);
+      const rule = await ipc.addContextRule(projectId, "exclude", path);
+      setExcluded({ path, ruleId: rule.id });
       bumpRules();
-    } catch {
-      // The Project Settings window shows the rule list and its errors.
+    } catch (e) {
+      setRuleError(ipc.describeError(e));
+    } finally {
+      setRulePending(null);
+    }
+  }
+
+  async function undoExclude() {
+    if (!excluded) return;
+    setRulePending(excluded.path);
+    try {
+      await ipc.removeContextRule(excluded.ruleId);
+      setExcluded(null);
+      setRuleError(null);
+      bumpRules();
+    } catch (e) {
+      setRuleError(ipc.describeError(e));
+    } finally {
+      setRulePending(null);
     }
   }
 
@@ -128,7 +155,7 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
     () => (preview?.rows ?? []).filter((r) => r.excludedReason === "user_excluded"),
     [preview],
   );
-  const attachedSet = useMemo(() => new Set(attachments), [attachments]);
+  const selectedSet = useMemo(() => new Set(contextFiles), [contextFiles]);
   const over = (preview?.totalTokens ?? 0) > maxTokens;
 
   return (
@@ -141,10 +168,19 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
           onOpenContextSettings={() => openProjectSettings(projectId, "context")}
         />
 
+        <p className="text-muted-foreground text-xs">Selected context and exclusions apply immediately.</p>
+        {excluded && (
+          <div role="status" className="border-border bg-muted flex items-center gap-2 rounded-md border px-2 py-1.5 text-sm">
+            <span className="min-w-0 flex-1 truncate">Excluded {excluded.path} from future requests.</span>
+            <Button size="sm" variant="ghost" className="h-6" disabled={rulePending !== null} onClick={() => void undoExclude()}>Undo</Button>
+          </div>
+        )}
+        {ruleError && <p role="alert" className="text-destructive text-sm">{ruleError}</p>}
+
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-foreground text-ui font-medium">
-              {draft.trim() || attachments.length > 0 ? "Will be sent with this message" : "Will be sent"}
+              {draft.trim() || contextFiles.length > 0 ? "Context for this message" : "Context preview"}
             </h3>
             <span
               className={cn("font-mono text-[11px]", over ? "text-destructive" : "text-muted-foreground")}
@@ -162,8 +198,8 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
           ) : included.length === 0 ? (
             <p className="text-muted-foreground text-ui">
               {discoveryEnabled
-                ? "Nothing yet. Type a request and the files it needs appear here; attach a file from the composer to always include it."
-                : "Nothing yet. Attach the files to send from the composer's paperclip or with @."}
+                ? "Nothing yet. Type a request and relevant files will appear here, or add a file from the composer to include it explicitly."
+                : "Nothing yet. Add project files to context from the composer using + or @."}
             </p>
           ) : (
             <ul className="divide-border divide-y">
@@ -172,9 +208,10 @@ function FilesTabContent({ projectId, discoveryEnabled, latestMessageId }: Files
                   key={`${row.path}:${row.lines?.join("-") ?? "all"}`}
                   row={row}
                   rank={row.source === "search" ? index + 1 : null}
-                  attached={attachedSet.has(row.path)}
-                  onRemoveAttachment={() => removeAttachment(row.path)}
+                  selected={selectedSet.has(row.path)}
+                  onRemoveContext={() => removeContextFile(row.path)}
                   onExclude={() => void exclude(row.path)}
+                  excludePending={rulePending === row.path}
                 />
               ))}
             </ul>
@@ -223,7 +260,7 @@ function DiscoveryStatus({
       variant="ghost"
       className="text-muted-foreground hover:text-foreground h-6 shrink-0 px-1.5"
       onClick={onOpenContextSettings}
-      title="Project settings → Context"
+      title="Project settings → Files & privacy"
     >
       <Settings2 className="size-3.5" strokeWidth={1.5} />
     </Button>
@@ -231,9 +268,9 @@ function DiscoveryStatus({
   if (!enabled) {
     return (
       <div className="text-muted-foreground flex items-center gap-2 text-ui">
-        <Paperclip className="size-3.5 shrink-0" strokeWidth={1.5} />
+        <FileCode2 className="size-3.5 shrink-0" strokeWidth={1.5} />
         <span className="min-w-0 flex-1">
-          Discovery is off for this project — attach the files you want sent.
+          Discovery is off for this project — selected context only.
         </span>
         {settingsButton}
       </div>
@@ -244,8 +281,8 @@ function DiscoveryStatus({
       <div className="border-warning/40 bg-warning/10 text-warning flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui">
         <ShieldAlert className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.5} />
         <div className="min-w-0 flex-1">
-          <p className="font-medium">Discovery unavailable — attached files only.</p>
-          <p className="text-[11px] break-words">{unavailable}</p>
+          <p className="font-medium">Discovery unavailable — selected context only.</p>
+          <p className="text-xs break-words">{unavailable}</p>
         </div>
         <Button size="sm" variant="ghost" className="h-6 shrink-0 px-1.5" onClick={onRetry}>
           <RefreshCw className="size-3.5" strokeWidth={1.5} />
@@ -265,15 +302,17 @@ function DiscoveryStatus({
 function ResolvedRow({
   row,
   rank,
-  attached,
-  onRemoveAttachment,
+  selected,
+  onRemoveContext,
   onExclude,
+  excludePending,
 }: {
   row: ContextRow;
   rank: number | null;
-  attached: boolean;
-  onRemoveAttachment: () => void;
+  selected: boolean;
+  onRemoveContext: () => void;
   onExclude: () => void;
+  excludePending: boolean;
 }) {
   const isMap = row.source === "symbol_map";
   return (
@@ -296,14 +335,14 @@ function ResolvedRow({
       <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
         {row.tokenCount.toLocaleString()}
       </span>
-      {attached ? (
+      {selected ? (
         <Button
           variant="ghost"
           size="icon"
           className="size-6 shrink-0"
-          aria-label={`Remove attachment ${row.path}`}
-          title="Remove from this message"
-          onClick={onRemoveAttachment}
+          aria-label={`Remove ${row.path} from context`}
+          title="Remove from this message's context"
+          onClick={onRemoveContext}
         >
           <X className="size-3.5" strokeWidth={1.5} />
         </Button>
@@ -315,6 +354,7 @@ function ResolvedRow({
           aria-label={`Exclude ${row.path}`}
           title="Exclude — never send this file"
           onClick={onExclude}
+          disabled={excludePending}
         >
           <EyeOff className="size-3.5" strokeWidth={1.5} />
         </Button>
@@ -327,7 +367,7 @@ function WithheldNotice({ withheld }: { withheld: ipc.WithheldFile[] }) {
   return (
     <div className="border-warning/40 bg-warning/10 text-warning rounded-md border px-2 py-1.5 text-ui">
       <p className="font-medium">
-        {withheld.length} file{withheld.length === 1 ? "" : "s"} withheld by the secret denylist
+        {withheld.length} file{withheld.length === 1 ? "" : "s"} withheld by Secret protection
       </p>
       <ul className="mt-1 space-y-0.5 font-mono text-[11px]">
         {withheld.map((w) => (
@@ -426,7 +466,7 @@ function useSelection(messageId: number): [ipc.ContextSelection[] | null, string
   useEffect(() => {
     let cancelled = false;
     setState([null, null]);
-    ipc
+    const load = () => ipc
       .getContextSelection(messageId)
       .then((rows) => {
         if (!cancelled) setState([rows, null]);
@@ -434,8 +474,14 @@ function useSelection(messageId: number): [ipc.ContextSelection[] | null, string
       .catch((e) => {
         if (!cancelled) setState([null, ipc.describeError(e)]);
       });
+    void load();
+    const listeners = Promise.all([
+      ipc.onAgentToolStarted((event) => { if (event.messageId === messageId) void load(); }),
+      ipc.onAgentToolCompleted((event) => { if (event.messageId === messageId) void load(); }),
+    ]);
     return () => {
       cancelled = true;
+      void listeners.then((items) => items.forEach((off) => off()));
     };
   }, [messageId]);
   return state;

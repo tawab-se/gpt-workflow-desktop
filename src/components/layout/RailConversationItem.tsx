@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
+import { Archive, Loader2, MessageSquare, MoreHorizontal, Pencil } from "lucide-react";
 
 import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
 import { RailRowCheckbox } from "@/components/layout/RailRowCheckbox";
@@ -28,6 +28,7 @@ interface RailConversationItemProps {
   selectionMode: boolean;
   checked: boolean;
   onToggleChecked: (id: number, checked: boolean) => void;
+  streaming?: boolean;
 }
 
 export function RailConversationItem({
@@ -38,6 +39,7 @@ export function RailConversationItem({
   selectionMode,
   checked,
   onToggleChecked,
+  streaming = false,
 }: RailConversationItemProps) {
   const renameConversation = useChatStore((s) => s.renameConversation);
   const deleteConversation = useChatStore((s) => s.deleteConversation);
@@ -91,6 +93,7 @@ export function RailConversationItem({
             <span className="bg-primary absolute top-1 bottom-1 -left-2 w-0.5 rounded-full" />
           )}
           <MessageSquare className="size-4" strokeWidth={1.5} />
+          {streaming && <span className="bg-primary absolute right-0.5 bottom-0.5 size-1.5 animate-pulse rounded-full" />}
         </TooltipTrigger>
         <TooltipContent side="right">{conversation.title}</TooltipContent>
       </Tooltip>
@@ -123,10 +126,10 @@ export function RailConversationItem({
   return (
     <div
       className={cn(
-        "group relative flex h-8 w-full min-w-0 items-center rounded-md border pr-1 pl-2 transition-colors duration-100",
+        "group relative flex h-13 w-full min-w-0 items-center rounded-md pr-1.5 pl-2.5 transition-colors duration-100",
         active
-          ? "bg-primary/10 border-primary/30 text-foreground"
-          : "border-border/60 text-muted-foreground hover:bg-muted hover:border-border hover:text-foreground",
+          ? "bg-selected-surface text-foreground"
+          : "text-muted-foreground hover:bg-hover-surface hover:text-foreground",
       )}
     >
       {active && (
@@ -145,29 +148,34 @@ export function RailConversationItem({
         type="button"
         onClick={() => onSelect(conversation.id)}
         onDoubleClick={startRename}
-        className="min-w-0 flex-1 cursor-pointer text-left"
+        className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left"
       >
         {titleTruncated ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span ref={titleRef} className="block truncate text-ui">
+              <span ref={titleRef} className="block truncate text-ui font-medium">
                 {conversation.title}
               </span>
             </TooltipTrigger>
             <TooltipContent side="top">{conversation.title}</TooltipContent>
           </Tooltip>
         ) : (
-          <span ref={titleRef} className="block truncate text-ui">
+          <span ref={titleRef} className="block truncate text-ui font-medium">
             {conversation.title}
           </span>
         )}
+        <span className="text-muted-foreground font-mono text-[10px]">
+          {formatConversationTime(conversation.createdAt)}
+        </span>
       </button>
+
+      {streaming && <Loader2 className="text-primary mr-1 size-3 animate-spin" aria-label="Response in progress" />}
 
       {!selectionMode && (
       <DropdownMenu>
         <DropdownMenuTrigger
           aria-label={`${conversation.title} actions`}
-          className="text-muted-foreground hover:text-foreground grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm opacity-0 transition-opacity group-hover:opacity-100 data-[state=open]:opacity-100"
+          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 data-[state=open]:opacity-100"
         >
           <MoreHorizontal className="size-4" strokeWidth={1.5} />
         </DropdownMenuTrigger>
@@ -181,8 +189,8 @@ export function RailConversationItem({
             className="text-destructive focus:text-destructive"
             onSelect={() => setConfirmingDelete(true)}
           >
-            <Trash2 strokeWidth={1.5} />
-            Delete
+            <Archive strokeWidth={1.5} />
+            Archive
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -190,12 +198,26 @@ export function RailConversationItem({
 
       <ConfirmDeleteDialog
         open={confirmingDelete}
-        title="Delete this conversation?"
-        description="It will be removed from the rail."
+        title={`Archive “${conversation.title}”?`}
+        description="It will leave the recent list and can be restored from Archived."
         busy={deleting}
         onCancel={() => setConfirmingDelete(false)}
         onConfirm={() => void handleDelete()}
       />
     </div>
   );
+}
+
+function formatConversationTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const elapsed = Date.now() - date.getTime();
+  const minutes = Math.max(0, Math.floor(elapsed / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }

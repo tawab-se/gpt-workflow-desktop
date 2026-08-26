@@ -45,15 +45,26 @@ export interface GuardSettings {
   runBudgetUsd: number;
   dailyBudgetUsd: number;
   logRetentionDays: number;
+  maxAgentRounds: number;
+  maxLocalToolCalls: number;
+  maxWebSearchCalls: number;
+  maxAgentToolTokens: number;
+  maxFilesPerToolCall: number;
 }
 
 export interface Settings {
+  provider: ProviderId;
   providerBaseUrl: string;
   model: string;
+  providerTransport: "auto" | "responses" | "chat_completions";
+  agenticRetrievalEnabled: boolean;
+  webSearchEnabled: boolean;
   activeProjectId: number | null;
   ui: UiSettings;
   guards: GuardSettings;
 }
+
+export type ProviderId = "openai" | "anthropic" | "custom";
 
 /** Mirrors src-tauri/src/store/logs.rs::LogRow. */
 export interface LogRow {
@@ -168,16 +179,16 @@ export async function openAppUrl(url: string): Promise<void> {
 
 // Secrets: the key value crosses this boundary once, inbound, and never returns.
 // There is no getApiKey, by design (section 21).
-export async function setApiKey(key: string): Promise<void> {
-  await invoke("set_api_key", { key });
+export async function setApiKey(provider: ProviderId, key: string): Promise<void> {
+  await invoke("set_api_key", { provider, key });
 }
 
-export async function hasApiKey(): Promise<boolean> {
-  return invoke<boolean>("has_api_key");
+export async function hasApiKey(provider: ProviderId): Promise<boolean> {
+  return invoke<boolean>("has_api_key", { provider });
 }
 
-export async function clearApiKey(): Promise<void> {
-  await invoke("clear_api_key");
+export async function clearApiKey(provider: ProviderId): Promise<void> {
+  await invoke("clear_api_key", { provider });
 }
 
 // Phase 1 — projects and configuration (AGENTS.md section 6/7/19).
@@ -253,6 +264,14 @@ export async function listProjects(): Promise<Project[]> {
   return invoke<Project[]>("list_projects");
 }
 
+export async function listArchivedProjects(): Promise<Project[]> {
+  return invoke<Project[]>("list_archived_projects");
+}
+
+export async function restoreProject(id: number): Promise<Project> {
+  return invoke<Project>("restore_project", { id });
+}
+
 export async function getProject(id: number): Promise<Project> {
   return invoke<Project>("get_project", { id });
 }
@@ -317,6 +336,7 @@ export interface Conversation {
 
 export const MESSAGE_ROLES = ["system", "user", "assistant", "tool_result"] as const;
 export type MessageRole = (typeof MESSAGE_ROLES)[number];
+export type MessageDeliveryStatus = "streaming" | "completed" | "failed" | "cancelled";
 
 /** Mirrors `src-tauri/src/store/messages.rs::Message`. */
 export interface ChatMessage {
@@ -325,6 +345,8 @@ export interface ChatMessage {
   role: MessageRole;
   content: string;
   changesetId: number | null;
+  annotationsJson: string;
+  deliveryStatus: MessageDeliveryStatus;
   createdAt: string;
 }
 
@@ -347,6 +369,8 @@ export const SELECTION_SOURCES = [
   "changeset",
   "search",
   "symbol_map",
+  "agent_search",
+  "agent_read",
 ] as const;
 export type SelectionSource = (typeof SELECTION_SOURCES)[number];
 
@@ -468,6 +492,10 @@ export async function listConversations(projectId: number): Promise<Conversation
   return invoke<Conversation[]>("list_conversations", { projectId });
 }
 
+export async function listArchivedConversations(projectId: number): Promise<Conversation[]> {
+  return invoke<Conversation[]>("list_archived_conversations", { projectId });
+}
+
 export async function getConversation(
   id: number,
 ): Promise<[Conversation, ChatMessage[]]> {
@@ -482,6 +510,10 @@ export async function archiveConversation(id: number): Promise<void> {
   await invoke("archive_conversation", { id });
 }
 
+export async function restoreConversation(id: number, projectId: number): Promise<Conversation> {
+  return invoke<Conversation>("restore_conversation", { id, projectId });
+}
+
 export async function renameConversation(id: number, title: string): Promise<void> {
   await invoke("rename_conversation", { id, title });
 }
@@ -494,13 +526,13 @@ export async function previewContext(
   projectId: number,
   conversationId: number | null,
   draft: string,
-  attachedPaths: string[] = [],
+  contextPaths: string[] = [],
 ): Promise<ContextPreview> {
   return invoke<ContextPreview>("preview_context", {
     projectId,
     conversationId,
     draft,
-    attachedPaths,
+    contextPaths,
   });
 }
 
@@ -518,8 +550,8 @@ export async function sendMessage(input: {
   conversationId: number;
   projectId: number;
   content: string;
-  /** Files attached to this message only (UX change U5/U6). */
-  attachedPaths: string[];
+  /** Project files selected as context for this message only. */
+  contextPaths: string[];
 }): Promise<SendMessageResult> {
   return invoke<SendMessageResult>("send_message", { input });
 }
@@ -528,13 +560,38 @@ export async function cancelMessage(messageId: number): Promise<void> {
   await invoke("cancel_message", { messageId });
 }
 
-/** Failure degrades to free text in the caller — never thrown to the user unhandled. */
-export async function listModels(baseUrl: string): Promise<string[]> {
-  return invoke<string[]>("list_models", { baseUrl });
+/** Provider model discovery; the caller preserves bundled or cached dropdown choices on failure. */
+export async function listModels(provider: ProviderId, baseUrl: string): Promise<string[]> {
+  return invoke<string[]>("list_models", { provider, baseUrl });
 }
 
 export async function getUsageSummary(conversationId: number): Promise<UsageSummary> {
   return invoke<UsageSummary>("get_usage_summary", { conversationId });
+}
+
+export interface AgentToolCall {
+  id: number; conversationId: number; messageId: number; runId: number | null;
+  attempt: number; roundIndex: number; callIndex: number; providerCallId: string;
+  toolName: "search_project" | "read_project_files" | "web_search";
+  status: "requested" | "running" | "completed" | "failed" | "blocked" | "cancelled";
+  argumentsJson: string; resultMetaJson: string | null; errorCode: string | null;
+  errorMessage: string | null; durationMs: number | null; createdAt: string; completedAt: string | null;
+}
+
+export async function getAgentToolCalls(messageId: number): Promise<AgentToolCall[]> {
+  return invoke<AgentToolCall[]>("get_agent_tool_calls", { messageId });
+}
+
+export interface AgentToolEvent { conversationId: number; messageId: number; toolCallId: number; toolName: string; status?: string; durationMs?: number; }
+export function onAgentToolStarted(handler: (event: AgentToolEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentToolEvent>("agent:tool_started", (e) => handler(e.payload));
+}
+export function onAgentToolCompleted(handler: (event: AgentToolEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentToolEvent>("agent:tool_completed", (e) => handler(e.payload));
+}
+export interface AgentFallbackEvent { conversationId: number; message: string; }
+export function onAgentFallback(handler: (event: AgentFallbackEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentFallbackEvent>("agent:fallback", (e) => handler(e.payload));
 }
 
 export async function listProjectFiles(

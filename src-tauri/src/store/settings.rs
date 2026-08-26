@@ -9,14 +9,20 @@ use serde::{Deserialize, Serialize};
 
 use super::StoreError;
 use crate::constants::{
-    BUILD_TIMEOUT_SECONDS, DAILY_BUDGET_USD, DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS,
-    LOG_RETENTION_DAYS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS, MAX_MAP_TOKENS,
-    MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS, PANEL_TABS, PANEL_WIDTH_DEFAULT, RAIL_WIDTH_DEFAULT,
+    BUILD_TIMEOUT_SECONDS, DAILY_BUDGET_USD, DEFAULT_PROVIDER, DEFAULT_PROVIDER_BASE_URL,
+    DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS, MAX_AGENT_TOOL_TOKENS,
+    MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS, MAX_FILES_PER_TOOL_CALL,
+    MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS,
+    MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, RAIL_WIDTH_DEFAULT,
     READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS,
 };
 
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
+const KEY_PROVIDER: &str = "provider";
 const KEY_MODEL: &str = "model";
+const KEY_PROVIDER_TRANSPORT: &str = "provider_transport";
+const KEY_AGENTIC_RETRIEVAL_ENABLED: &str = "agentic_retrieval_enabled";
+const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
 const KEY_LAUNCH_COUNT: &str = "launch_count";
 const KEY_ACTIVE_PROJECT_ID: &str = "active_project_id";
 const KEY_BUDGET_WARNING_DAY: &str = "budget_warning_day";
@@ -41,15 +47,23 @@ const KEY_GUARD_MAX_MAP_TOKENS: &str = "guard_max_map_tokens";
 const KEY_GUARD_MAX_SEARCH_RESULTS: &str = "guard_max_search_results";
 const KEY_GUARD_DISCOVERY_TIMEOUT: &str = "guard_discovery_timeout_seconds";
 const KEY_GUARD_LOG_RETENTION_DAYS: &str = "guard_log_retention_days";
+const KEY_GUARD_MAX_AGENT_ROUNDS: &str = "guard_max_agent_rounds";
+const KEY_GUARD_MAX_LOCAL_TOOL_CALLS: &str = "guard_max_local_tool_calls";
+const KEY_GUARD_MAX_WEB_SEARCH_CALLS: &str = "guard_max_web_search_calls";
+const KEY_GUARD_MAX_AGENT_TOOL_TOKENS: &str = "guard_max_agent_tool_tokens";
+const KEY_GUARD_MAX_FILES_PER_TOOL_CALL: &str = "guard_max_files_per_tool_call";
 
 /// User-facing settings that survive a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    pub provider: String,
     pub provider_base_url: String,
-    /// Section 16 forbids hardcoding a model name, so this starts empty and the
-    /// user supplies it. Phase 2 replaces free text with a fetched list.
+    /// Selected from bundled and provider-discovered dropdown choices.
     pub model: String,
+    pub provider_transport: String,
+    pub agentic_retrieval_enabled: bool,
+    pub web_search_enabled: bool,
     /// Phase 1 (W5): which project the app reopens to. `None` until a project
     /// has been registered and selected at least once.
     pub active_project_id: Option<i64>,
@@ -62,12 +76,39 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider: DEFAULT_PROVIDER.to_owned(),
             provider_base_url: DEFAULT_PROVIDER_BASE_URL.to_owned(),
-            model: String::new(),
+            model: "gpt-5.6".to_owned(),
+            provider_transport: "responses".to_owned(),
+            agentic_retrieval_enabled: true,
+            web_search_enabled: false,
             active_project_id: None,
             ui: UiSettings::default(),
             guards: GuardSettings::default(),
         }
+    }
+}
+
+impl Settings {
+    pub fn responses_enabled(&self) -> bool {
+        if self.provider == "anthropic" {
+            return false;
+        }
+        if self.provider == "openai" {
+            return true;
+        }
+        match self.provider_transport.as_str() {
+            "responses" => true,
+            "chat_completions" => false,
+            _ => {
+                self.provider_base_url.trim_end_matches('/')
+                    == crate::constants::DEFAULT_PROVIDER_BASE_URL
+            }
+        }
+    }
+
+    pub fn agent_enabled(&self) -> bool {
+        self.agentic_retrieval_enabled && (self.provider == "anthropic" || self.responses_enabled())
     }
 }
 
@@ -124,6 +165,11 @@ pub struct GuardSettings {
     pub max_search_results: i64,
     pub discovery_timeout_seconds: i64,
     pub log_retention_days: i64,
+    pub max_agent_rounds: i64,
+    pub max_local_tool_calls: i64,
+    pub max_web_search_calls: i64,
+    pub max_agent_tool_tokens: i64,
+    pub max_files_per_tool_call: i64,
 }
 
 impl Default for GuardSettings {
@@ -145,6 +191,11 @@ impl Default for GuardSettings {
             max_search_results: MAX_SEARCH_RESULTS as i64,
             discovery_timeout_seconds: DISCOVERY_TIMEOUT_SECONDS as i64,
             log_retention_days: LOG_RETENTION_DAYS,
+            max_agent_rounds: MAX_AGENT_ROUNDS,
+            max_local_tool_calls: MAX_LOCAL_TOOL_CALLS,
+            max_web_search_calls: MAX_WEB_SEARCH_CALLS,
+            max_agent_tool_tokens: MAX_AGENT_TOOL_TOKENS,
+            max_files_per_tool_call: MAX_FILES_PER_TOOL_CALL,
         }
     }
 }
@@ -153,8 +204,25 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
     let defaults = Settings::default();
     let g = &defaults.guards;
     Ok(Settings {
+        provider: read(conn, KEY_PROVIDER)?.unwrap_or_else(|| {
+            let base = read(conn, KEY_PROVIDER_BASE_URL)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| defaults.provider_base_url.clone());
+            if base.trim_end_matches('/') == DEFAULT_PROVIDER_BASE_URL {
+                "openai".to_owned()
+            } else {
+                "custom".to_owned()
+            }
+        }),
         provider_base_url: read(conn, KEY_PROVIDER_BASE_URL)?.unwrap_or(defaults.provider_base_url),
         model: read(conn, KEY_MODEL)?.unwrap_or(defaults.model),
+        provider_transport: read(conn, KEY_PROVIDER_TRANSPORT)?
+            .unwrap_or(defaults.provider_transport),
+        agentic_retrieval_enabled: read_bool(conn, KEY_AGENTIC_RETRIEVAL_ENABLED)?
+            .unwrap_or(defaults.agentic_retrieval_enabled),
+        web_search_enabled: read_bool(conn, KEY_WEB_SEARCH_ENABLED)?
+            .unwrap_or(defaults.web_search_enabled),
         active_project_id: read_i64(conn, KEY_ACTIVE_PROJECT_ID)?,
         ui: UiSettings {
             rail_collapsed: read_bool(conn, KEY_UI_RAIL_COLLAPSED)?
@@ -195,13 +263,35 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
                 .unwrap_or(g.discovery_timeout_seconds),
             log_retention_days: read_i64(conn, KEY_GUARD_LOG_RETENTION_DAYS)?
                 .unwrap_or(g.log_retention_days),
+            max_agent_rounds: read_i64(conn, KEY_GUARD_MAX_AGENT_ROUNDS)?
+                .unwrap_or(g.max_agent_rounds),
+            max_local_tool_calls: read_i64(conn, KEY_GUARD_MAX_LOCAL_TOOL_CALLS)?
+                .unwrap_or(g.max_local_tool_calls),
+            max_web_search_calls: read_i64(conn, KEY_GUARD_MAX_WEB_SEARCH_CALLS)?
+                .unwrap_or(g.max_web_search_calls),
+            max_agent_tool_tokens: read_i64(conn, KEY_GUARD_MAX_AGENT_TOOL_TOKENS)?
+                .unwrap_or(g.max_agent_tool_tokens),
+            max_files_per_tool_call: read_i64(conn, KEY_GUARD_MAX_FILES_PER_TOOL_CALL)?
+                .unwrap_or(g.max_files_per_tool_call),
         },
     })
 }
 
 pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> {
+    write(conn, KEY_PROVIDER, &settings.provider)?;
     write(conn, KEY_PROVIDER_BASE_URL, &settings.provider_base_url)?;
     write(conn, KEY_MODEL, &settings.model)?;
+    write(conn, KEY_PROVIDER_TRANSPORT, &settings.provider_transport)?;
+    write(
+        conn,
+        KEY_AGENTIC_RETRIEVAL_ENABLED,
+        bool_to_str(settings.agentic_retrieval_enabled),
+    )?;
+    write(
+        conn,
+        KEY_WEB_SEARCH_ENABLED,
+        bool_to_str(settings.web_search_enabled),
+    )?;
 
     match settings.active_project_id {
         Some(id) => write(conn, KEY_ACTIVE_PROJECT_ID, &id.to_string())?,
@@ -295,6 +385,31 @@ pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> 
         conn,
         KEY_GUARD_LOG_RETENTION_DAYS,
         &g.log_retention_days.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_MAX_AGENT_ROUNDS,
+        &g.max_agent_rounds.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_MAX_LOCAL_TOOL_CALLS,
+        &g.max_local_tool_calls.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_MAX_WEB_SEARCH_CALLS,
+        &g.max_web_search_calls.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_MAX_AGENT_TOOL_TOKENS,
+        &g.max_agent_tool_tokens.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_MAX_FILES_PER_TOOL_CALL,
+        &g.max_files_per_tool_call.to_string(),
     )
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Archive, Ban, FolderOpen, GitBranch, Settings2, ShieldOff, Terminal, TriangleAlert } from "lucide-react";
+import { Archive, Ban, ChevronRight, FolderOpen, GitBranch, Settings2, ShieldOff, Terminal } from "lucide-react";
 
 import { CommandSection } from "@/components/settings/CommandsSection";
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
@@ -18,7 +18,7 @@ import { useProjectStore } from "@/store/useProjectStore";
 
 /**
  * Project Settings (AGENTS.md section 7, section 15 "User control"; UX
- * change U1/U2/U3): General, Commands, Context, Danger. One dirty-tracked
+ * change U1/U2/U3): General, Automation, and Files & privacy. One dirty-tracked
  * Save covers General, Commands, and the discovery switch; exclusion and
  * deny rules apply immediately (they always did). After a one-click import
  * the window opens with the detected commands pre-filled and unsaved —
@@ -26,10 +26,9 @@ import { useProjectStore } from "@/store/useProjectStore";
  */
 
 const SECTIONS: ShellSection<ProjectSettingsSection>[] = [
-  { key: "general", label: "General", icon: Settings2, hint: "Name, URL, instructions, Git" },
-  { key: "commands", label: "Commands", icon: Terminal, hint: "Build, start, test" },
-  { key: "context", label: "Context", icon: ShieldOff, hint: "Discovery, exclusions, secrets" },
-  { key: "danger", label: "Danger", icon: TriangleAlert, danger: true },
+  { key: "general", label: "General", icon: Settings2, hint: "Name, app URL, and Git" },
+  { key: "commands", label: "Automation", icon: Terminal, hint: "Build, start, and test" },
+  { key: "context", label: "Files & privacy", icon: ShieldOff, hint: "File discovery and protection" },
 ];
 
 export function ProjectSettingsWindow() {
@@ -48,7 +47,8 @@ export function ProjectSettingsWindow() {
     [target, projects],
   );
   const open = target !== null && project !== null;
-  const active: ProjectSettingsSection = target?.section ?? "general";
+  const requestedSection: ProjectSettingsSection = target?.section ?? "general";
+  const active: ProjectSettingsSection = requestedSection === "danger" ? "general" : requestedSection;
 
   const [name, setName] = useState("");
   const [appUrl, setAppUrl] = useState("");
@@ -60,6 +60,8 @@ export function ProjectSettingsWindow() {
   const [denyPattern, setDenyPattern] = useState("");
   const [dirty, setDirty] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [builtInsOpen, setBuiltInsOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -81,6 +83,8 @@ export function ProjectSettingsWindow() {
     setDiscoveryEnabled(project.discoveryEnabled);
     setDirty(false);
     setConfirmArchive(false);
+    setInstructionsOpen(false);
+    setBuiltInsOpen(false);
     setError(null);
     setStatus(null);
     setDenyPattern("");
@@ -130,8 +134,27 @@ export function ProjectSettingsWindow() {
     setStatus(null);
   }
 
+  const nameProblem = name.trim() ? null : "Project name is required.";
+  const appUrlProblem = appUrl.trim() && !/^https?:\/\//i.test(appUrl.trim())
+    ? "App URL must start with http:// or https://."
+    : null;
+  const commandProblems = Object.fromEntries(
+    commands.map((command) => [command.stage, validateCommand(command)]),
+  ) as Record<ProjectStage, string[]>;
+  const firstCommandProblem = STAGES.flatMap((stage) => commandProblems[stage] ?? [])[0] ?? null;
+
   async function handleSave() {
     if (!project) return;
+    if (nameProblem || appUrlProblem) {
+      setError(nameProblem ?? appUrlProblem);
+      openProjectSettings(project.id, "general", target?.prefill ?? null);
+      return;
+    }
+    if (firstCommandProblem) {
+      setError(firstCommandProblem);
+      openProjectSettings(project.id, "commands", target?.prefill ?? null);
+      return;
+    }
     setBusy(true);
     setError(null);
     const generalOk = await update({
@@ -211,6 +234,8 @@ export function ProjectSettingsWindow() {
 
   const excludes = (rules ?? []).filter((r) => r.kind === "exclude");
   const denies = (rules ?? []).filter((r) => r.kind === "deny");
+  const builtInDenies = denies.filter((r) => r.builtin);
+  const customDenies = denies.filter((r) => !r.builtin);
 
   const note = error ? (
     <span role="alert" className="text-destructive">
@@ -222,17 +247,16 @@ export function ProjectSettingsWindow() {
     <span>Unsaved changes.</span>
   ) : null;
 
-  const footer =
-    active === "danger" ? undefined : (
-      <>
-        <Button variant="ghost" size="sm" onClick={() => handleOpenChange(false)} disabled={busy}>
-          {dirty ? "Discard" : "Close"}
-        </Button>
-        <Button size="sm" onClick={handleSave} disabled={!dirty || busy}>
-          Save
-        </Button>
-      </>
-    );
+  const footer = (
+    <>
+      <Button variant="ghost" size="sm" onClick={() => handleOpenChange(false)} disabled={busy}>
+        {dirty ? "Discard" : "Close"}
+      </Button>
+      <Button size="sm" onClick={handleSave} disabled={!dirty || busy}>
+        Save
+      </Button>
+    </>
+  );
 
   return (
     <SettingsShell
@@ -251,7 +275,8 @@ export function ProjectSettingsWindow() {
           <SettingsGroup title="Project">
             <div className="space-y-1.5">
               <Label htmlFor="settings-name">Name</Label>
-              <Input id="settings-name" value={name} onChange={(e) => markDirty(setName)(e.target.value)} />
+              <Input id="settings-name" aria-invalid={Boolean(nameProblem)} value={name} onChange={(e) => markDirty(setName)(e.target.value)} />
+              {nameProblem && <p role="alert" className="text-destructive text-xs">{nameProblem}</p>}
             </div>
             <div className="space-y-1.5">
               <Label>Folder</Label>
@@ -273,6 +298,7 @@ export function ProjectSettingsWindow() {
               <Label htmlFor="settings-app-url">App URL</Label>
               <Input
                 id="settings-app-url"
+                aria-invalid={Boolean(appUrlProblem)}
                 value={appUrl}
                 onChange={(e) => markDirty(setAppUrl)(e.target.value)}
                 placeholder="http://localhost:3000"
@@ -280,21 +306,38 @@ export function ProjectSettingsWindow() {
               <p className="text-muted-foreground text-xs">
                 Opened by the Open App button after a successful run. Never guessed.
               </p>
+              {appUrlProblem && <p role="alert" className="text-destructive text-xs">{appUrlProblem}</p>}
             </div>
           </SettingsGroup>
 
-          <SettingsGroup
-            title="Instructions"
-            description="Appended to the system prompt for every message in this project."
+          <button
+            type="button"
+            onClick={() => setInstructionsOpen((value) => !value)}
+            className="hover:bg-muted/40 flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors"
+            aria-expanded={instructionsOpen}
           >
-            <Textarea
-              id="settings-instructions"
-              rows={5}
-              value={instructions}
-              onChange={(e) => markDirty(setInstructions)(e.target.value)}
-              placeholder="Coding conventions, what to avoid, how to run things…"
+            <ChevronRight
+              className={`text-muted-foreground size-3.5 shrink-0 transition-transform ${instructionsOpen ? "rotate-90" : ""}`}
+              strokeWidth={1.5}
             />
-          </SettingsGroup>
+            <span className="min-w-0">
+              <span className="block text-ui font-medium">Additional instructions</span>
+              <span className="text-muted-foreground block text-xs">
+                Optional coding conventions and project-specific guidance.
+              </span>
+            </span>
+          </button>
+          {instructionsOpen && (
+            <SettingsGroup title="Additional instructions">
+              <Textarea
+                id="settings-instructions"
+                rows={5}
+                value={instructions}
+                onChange={(e) => markDirty(setInstructions)(e.target.value)}
+                placeholder="Coding conventions, what to avoid, how to run things…"
+              />
+            </SettingsGroup>
+          )}
 
           <SettingsGroup
             title="Git"
@@ -320,13 +363,39 @@ export function ProjectSettingsWindow() {
               </div>
             )}
           </SettingsGroup>
+
+          <SettingsGroup
+            title="Archive project"
+            description="Hides this project from the app. It can be restored from the project switcher; project files are never deleted."
+          >
+            {confirmArchive ? (
+              <div className="space-y-2">
+                <p className="text-ui">
+                  Archive &ldquo;{project.name}&rdquo;? Its saved history stays in DevLoop.
+                </p>
+                <div className="flex gap-2">
+                  <Button variant="destructive" size="sm" onClick={handleArchive} disabled={busy}>
+                    Archive project
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => setConfirmArchive(false)}>
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setConfirmArchive(true)}>
+                <Archive className="size-4" strokeWidth={1.5} />
+                Archive project
+              </Button>
+            )}
+          </SettingsGroup>
         </>
       )}
 
       {active === "commands" && (
         <SettingsGroup
-          title="Stages"
-          description="Each stage is your own command, run as-is. Leave one blank to skip it. Nothing runs until you click Apply on a change."
+          title="Automation"
+          description="Set the commands DevLoop uses after you approve a change. Leave a command blank to skip that step."
         >
           {STAGES.map((stage) => {
             const command = commands.find((c) => c.stage === stage);
@@ -337,6 +406,7 @@ export function ProjectSettingsWindow() {
                 stage={stage}
                 command={command}
                 suggestedFrom={suggestedFrom[stage] ?? null}
+                errors={commandProblems[stage] ?? []}
                 onChange={(patch) => updateCommand(stage, patch)}
               />
             );
@@ -349,9 +419,9 @@ export function ProjectSettingsWindow() {
           <SettingsGroup title="Automatic file discovery">
             <div className="flex items-start justify-between gap-4">
               <p className="text-muted-foreground text-xs">
-                When on, DevLoop searches the project for the files a request needs and shows the
-                set in the Files tab before sending. When off, only the files you attach to a
-                message are sent.
+                When on, DevLoop searches the project for the files a request needs and shows what
+                it selected before sending. When off, only the files you explicitly add to a
+                message&apos;s context are sent.
               </p>
               <Switch checked={discoveryEnabled} onCheckedChange={markDirty(setDiscoveryEnabled)} />
             </div>
@@ -359,7 +429,7 @@ export function ProjectSettingsWindow() {
 
           <SettingsGroup
             title="Exclusions"
-            description="Never sent, even when discovery or an error trace names them. Add one from the Files tab's row controls; remove here."
+            description="Never sent, even when discovery or an error trace names them. Changes here apply immediately project-wide."
           >
             {rules === null ? (
               <p className="text-muted-foreground text-ui">Loading…</p>
@@ -386,17 +456,42 @@ export function ProjectSettingsWindow() {
           </SettingsGroup>
 
           <SettingsGroup
-            title="Secret denylist"
-            description="Files matching these patterns are withheld from every prompt and reported when withheld. Built-in patterns cannot be removed; add your own below."
+            title="Secret protection"
+            description="Sensitive files matching these patterns are never sent to the model."
           >
-            {denies.length > 0 && (
-              <ul className="divide-border divide-y">
-                {denies.map((rule) => (
+            <button
+              type="button"
+              onClick={() => setBuiltInsOpen((value) => !value)}
+              className="hover:bg-muted/40 flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors"
+              aria-expanded={builtInsOpen}
+            >
+              <ChevronRight
+                className={`text-muted-foreground size-3.5 shrink-0 transition-transform ${builtInsOpen ? "rotate-90" : ""}`}
+                strokeWidth={1.5}
+              />
+              <span className="text-ui">
+                {rules === null ? "Loading built-in protections…" : `${builtInDenies.length} built-in protections active`}
+              </span>
+            </button>
+            {builtInsOpen && builtInDenies.length > 0 && (
+              <ul className="divide-border divide-y pl-5">
+                {builtInDenies.map((rule) => (
                   <li key={rule.id} className="flex items-center gap-2 py-1.5 text-ui">
                     <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{rule.pattern}</span>
-                    {rule.builtin ? (
-                      <span className="text-muted-foreground shrink-0 text-[11px]">built in</span>
-                    ) : (
+                    <span className="text-muted-foreground shrink-0 text-[11px]">built in</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="space-y-1.5">
+              <Label>Custom protected patterns</Label>
+              {customDenies.length === 0 ? (
+                <p className="text-muted-foreground text-xs">No custom patterns.</p>
+              ) : (
+                <ul className="divide-border divide-y">
+                  {customDenies.map((rule) => (
+                    <li key={rule.id} className="flex items-center gap-2 py-1.5 text-ui">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{rule.pattern}</span>
                       <Button
                         variant="ghost"
                         size="icon"
@@ -406,11 +501,11 @@ export function ProjectSettingsWindow() {
                       >
                         <Ban className="size-3.5" strokeWidth={1.5} />
                       </Button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <form
               className="flex items-center gap-2"
               onSubmit={(e) => {
@@ -435,32 +530,30 @@ export function ProjectSettingsWindow() {
           </SettingsGroup>
         </>
       )}
-
-      {active === "danger" && (
-        <SettingsGroup
-          title="Archive project"
-          description="Hides the project from the rail. Its conversations, runs, and checkpoints stay in the database; nothing in the folder is touched."
-        >
-          {confirmArchive ? (
-            <div className="space-y-2">
-              <p className="text-ui">Archive &ldquo;{project.name}&rdquo;? This cannot be undone from the UI.</p>
-              <div className="flex gap-2">
-                <Button variant="destructive" size="sm" onClick={handleArchive} disabled={busy}>
-                  Archive project
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => setConfirmArchive(false)}>
-                  Cancel
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <Button variant="outline" size="sm" onClick={() => setConfirmArchive(true)}>
-              <Archive className="size-4" strokeWidth={1.5} />
-              Archive project
-            </Button>
-          )}
-        </SettingsGroup>
-      )}
     </SettingsShell>
   );
+}
+
+function validateCommand(command: ProjectCommand): string[] {
+  const errors: string[] = [];
+  const workingDir = command.workingDir.trim();
+  if (!workingDir) errors.push(`${command.stage}: working directory is required.`);
+  if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(workingDir) || workingDir.split(/[\\/]/).includes("..")) {
+    errors.push(`${command.stage}: working directory must stay inside the project.`);
+  }
+  if (!Number.isFinite(command.timeoutSeconds) || command.timeoutSeconds < 1) {
+    errors.push(`${command.stage}: timeout must be at least 1 second.`);
+  }
+  if (command.readinessUrl && !/^https?:\/\//i.test(command.readinessUrl.trim())) {
+    errors.push(`${command.stage}: readiness URL must start with http:// or https://.`);
+  }
+  try {
+    const env: unknown = JSON.parse(command.envJson);
+    if (!env || typeof env !== "object" || Array.isArray(env) || Object.values(env).some((value) => typeof value !== "string")) {
+      errors.push(`${command.stage}: environment variables must be text key/value pairs.`);
+    }
+  } catch {
+    errors.push(`${command.stage}: environment variables are not valid JSON.`);
+  }
+  return errors;
 }

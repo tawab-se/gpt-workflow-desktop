@@ -3,6 +3,7 @@ import { PlayCircle, RefreshCw, Undo2 } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { RevertDialog } from "@/components/runs/RevertDialog";
+import { StageTracker } from "@/components/runs/StageTracker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -69,7 +70,19 @@ export function RunsTab() {
   const error = useRunStore((s) => s.error);
   const loadRuns = useRunStore((s) => s.loadRuns);
   const clear = useRunStore((s) => s.clear);
+  const selectedRunId = useRunStore((s) => s.selectedRunId);
+  const selectRun = useRunStore((s) => s.selectRun);
   const [revertTarget, setRevertTarget] = useState<Run | null>(null);
+  const latestRun = runs[0]?.run;
+  const openAppReason = !project?.appUrl?.trim()
+    ? "Set an App URL in Project settings to enable Open App."
+    : !latestRun
+      ? "Open App becomes available after the latest run succeeds."
+      : latestRun.status === "running"
+        ? "Open App will be available if the current run succeeds."
+        : latestRun.status !== "succeeded" || latestRun.revertedAt
+          ? `Open App is unavailable because the latest run is ${latestRun.revertedAt ? "reverted" : latestRun.status.replace("_", " ")}.`
+          : null;
 
   // Radix unmounts an inactive tab, so this runs on open and on project
   // change; the store's listeners keep it fresh in between.
@@ -99,6 +112,7 @@ export function RunsTab() {
           Refresh
         </Button>
       </div>
+      {openAppReason && <p className="border-border text-muted-foreground border-b px-3 py-2 text-sm">{openAppReason}</p>}
 
       <div className="min-h-0 flex-1">
         {error ? (
@@ -125,6 +139,7 @@ export function RunsTab() {
             <ul className="divide-border divide-y">
               {runs.map(({ run, changesetSummary, checkpointPassed, steps }) => (
                 <li key={run.id} className="space-y-1.5 px-3 py-2.5">
+                  <button type="button" className="w-full space-y-1.5 text-left" aria-expanded={selectedRunId === run.id} onClick={() => selectRun(selectedRunId === run.id ? null : run.id)}>
                   <div className="flex items-center gap-2">
                     <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
                       #{run.id}
@@ -133,13 +148,14 @@ export function RunsTab() {
                       {run.status.replace("_", " ")}
                     </Badge>
                     <span className="text-muted-foreground ml-auto shrink-0 font-mono text-[11px]">
-                      {run.startedAt}
+                      {formatTimestamp(run.startedAt)}
                     </span>
                   </div>
                   <p className="text-foreground truncate text-ui" title={changesetSummary}>
                     {changesetSummary}
                   </p>
                   <StageStrip steps={steps} />
+                  </button>
                   <div className="text-muted-foreground flex items-center gap-3 font-mono text-[11px]">
                     <span>
                       checkpoint {checkpointPassed ? checkpointLabel(run) : "—"}
@@ -164,6 +180,11 @@ export function RunsTab() {
                       ) : null}
                     </span>
                   </div>
+                  {selectedRunId === run.id && (
+                    <div className="border-border mt-2 overflow-hidden rounded-md border">
+                      <StageTracker run={{ ...run, checkpointPassed }} project={project} />
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>
@@ -179,4 +200,9 @@ export function RunsTab() {
       />
     </div>
   );
+}
+
+function formatTimestamp(value: string): string {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }

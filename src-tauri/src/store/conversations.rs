@@ -27,6 +27,17 @@ pub fn list(conn: &Connection, project_id: i64) -> Result<Vec<Conversation>, Sto
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+pub fn list_archived(conn: &Connection, project_id: i64) -> Result<Vec<Conversation>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, title, created_at, archived
+         FROM conversations
+         WHERE project_id = ?1 AND archived = 1
+         ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map(params![project_id], map_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Conversation>, StoreError> {
     conn.query_row(
         "SELECT id, project_id, title, created_at, archived FROM conversations WHERE id = ?1",
@@ -52,6 +63,13 @@ pub fn archive(conn: &Connection, id: i64) -> Result<(), StoreError> {
         params![id],
     )?;
     Ok(())
+}
+
+pub fn restore(conn: &Connection, id: i64, project_id: i64) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE conversations SET archived = 0 WHERE id = ?1 AND project_id = ?2",
+        params![id, project_id],
+    )? > 0)
 }
 
 /// W5: the title is derived client-side (first 60 characters of the first

@@ -6,6 +6,7 @@ import { SidePanel } from "@/components/layout/SidePanel";
 import { TopBar } from "@/components/layout/TopBar";
 import { AppSettingsWindow } from "@/components/settings/AppSettingsWindow";
 import { ProjectSettingsWindow } from "@/components/settings/ProjectSettingsWindow";
+import { ImportProjectDialog } from "@/components/projects/ImportProjectDialog";
 import {
   ResizableGroup,
   ResizableHandle,
@@ -36,6 +37,7 @@ export function AppShell() {
 
   const railCollapsed = useLayoutStore((s) => s.railCollapsed);
   const panelOpen = useLayoutStore((s) => s.panelOpen);
+  const inspectorExpanded = useLayoutStore((s) => s.inspectorExpanded);
   const railWidth = useLayoutStore((s) => s.railWidth);
   const panelWidth = useLayoutStore((s) => s.panelWidth);
   const setWidths = useLayoutStore((s) => s.setWidths);
@@ -51,7 +53,7 @@ export function AppShell() {
       <div className="bg-background text-foreground flex h-full flex-col">
         <TopBar />
 
-        <div className="flex min-h-0 flex-1">
+        <div className="relative flex min-h-0 flex-1">
           {railCollapsed && (
             <div
               className="border-border shrink-0 border-r"
@@ -89,8 +91,8 @@ export function AppShell() {
               <CentreColumn />
             </ResizablePanel>
 
-            {panelOpen && <ResizableHandle />}
-            {panelOpen && (
+            {panelOpen && !inspectorExpanded && <ResizableHandle />}
+            {panelOpen && !inspectorExpanded && (
               <ResizablePanel
                 id="panel"
                 defaultSize={panelWidth}
@@ -104,12 +106,19 @@ export function AppShell() {
               </ResizablePanel>
             )}
           </ResizableGroup>
+
+          {panelOpen && inspectorExpanded && (
+            <div className="bg-background border-border absolute inset-y-0 right-0 z-20 w-[min(78vw,64rem)] border-l">
+              <SidePanel />
+            </div>
+          )}
         </div>
 
         {/* The two settings windows (UX change U1) read their open state
             from the layout store, so nothing here re-renders when they open. */}
         <AppSettingsWindow />
         <ProjectSettingsWindow />
+        <ImportProjectDialog />
       </div>
     </TooltipProvider>
   );

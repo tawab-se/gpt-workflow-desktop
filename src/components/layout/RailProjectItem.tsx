@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FolderOpen, MoreHorizontal, Settings2, Trash2 } from "lucide-react";
+import { Archive, FolderOpen, MoreHorizontal, Settings2 } from "lucide-react";
 
 import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
 import { RailRowCheckbox } from "@/components/layout/RailRowCheckbox";
@@ -152,7 +152,7 @@ export function RailProjectItem({
       <DropdownMenu>
         <DropdownMenuTrigger
           aria-label={`${project.name} actions`}
-          className="text-muted-foreground hover:text-foreground grid size-6 shrink-0 cursor-pointer place-items-center self-start rounded-sm opacity-0 transition-opacity group-hover:opacity-100 data-[state=open]:opacity-100"
+          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring grid size-6 shrink-0 cursor-pointer place-items-center self-start rounded-sm opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 data-[state=open]:opacity-100"
         >
           <MoreHorizontal className="size-4" strokeWidth={1.5} />
         </DropdownMenuTrigger>
@@ -170,8 +170,8 @@ export function RailProjectItem({
             className="text-destructive focus:text-destructive"
             onSelect={() => setConfirmingDelete(true)}
           >
-            <Trash2 strokeWidth={1.5} />
-            Delete
+            <Archive strokeWidth={1.5} />
+            Archive
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -179,8 +179,8 @@ export function RailProjectItem({
 
       <ConfirmDeleteDialog
         open={confirmingDelete}
-        title="Delete this project?"
-        description="It will be removed from the rail. This won't delete anything on disk."
+        title={`Archive “${project.name}”?`}
+        description="It will leave the rail and can be restored. Nothing on disk is deleted."
         busy={deleting}
         onCancel={() => setConfirmingDelete(false)}
         onConfirm={() => void handleDelete()}

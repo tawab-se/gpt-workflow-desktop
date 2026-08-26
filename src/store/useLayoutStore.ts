@@ -18,12 +18,21 @@ import { useAppStore } from "@/store/useAppStore";
  * are not persisted: a window that reopened itself on launch would be a bug.
  */
 
-/** Section 20 fixes these four, in this order. Ctrl+1–4 indexes into it. */
-export const PANEL_TABS = ["files", "diff", "runs", "logs"] as const;
+/** Persistable inspector destinations, including development-only diagnostics. */
+export const PANEL_TABS = ["activity", "diff", "runs", "logs"] as const;
 export type PanelTab = (typeof PANEL_TABS)[number];
+
+/** Destinations rendered by this build. Shipped builds keep the user surface focused. */
+export const AVAILABLE_PANEL_TABS: readonly PanelTab[] = import.meta.env.DEV
+  ? PANEL_TABS
+  : ["activity", "diff"];
 
 export function isPanelTab(value: string): value is PanelTab {
   return (PANEL_TABS as readonly string[]).includes(value);
+}
+
+export function isAvailablePanelTab(value: string): value is PanelTab {
+  return (AVAILABLE_PANEL_TABS as readonly string[]).includes(value);
 }
 
 /** App Settings window sections (UX change U1). */
@@ -44,6 +53,8 @@ export interface ProjectSettingsTarget {
 interface LayoutState {
   railCollapsed: boolean;
   panelOpen: boolean;
+  /** Transient wide inspector; deliberately not persisted across restarts. */
+  inspectorExpanded: boolean;
   panelTab: PanelTab;
   railWidth: number;
   panelWidth: number;
@@ -55,7 +66,11 @@ interface LayoutState {
   hydrate: (ui: UiSettings) => void;
   toggleRail: () => void;
   togglePanel: () => void;
+  toggleInspectorExpanded: () => void;
+  closeInspector: () => void;
   setPanelTab: (tab: PanelTab) => void;
+  /** Select a tool and guarantee that the inspector is visible. */
+  openInspector: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
   openAppSettings: (section?: AppSettingsSection) => void;
   closeAppSettings: () => void;
@@ -103,6 +118,7 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
   return {
     railCollapsed: false,
     panelOpen: true,
+    inspectorExpanded: false,
     panelTab: PANEL_TABS[0],
     railWidth: RAIL_WIDTH_DEFAULT,
     panelWidth: PANEL_WIDTH_DEFAULT,
@@ -115,14 +131,34 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
       set({
         railCollapsed: ui.railCollapsed,
         panelOpen: ui.panelOpen,
-        panelTab: isPanelTab(ui.panelTab) ? ui.panelTab : PANEL_TABS[0],
+        panelTab: isAvailablePanelTab(ui.panelTab) ? ui.panelTab : PANEL_TABS[0],
         railWidth: ui.railWidth,
         panelWidth: ui.panelWidth,
       }),
 
     toggleRail: () => update({ railCollapsed: !get().railCollapsed }),
-    togglePanel: () => update({ panelOpen: !get().panelOpen }),
-    setPanelTab: (panelTab) => update({ panelTab }),
+    togglePanel: () => {
+      const panelOpen = !get().panelOpen;
+      set({ inspectorExpanded: false });
+      update({ panelOpen });
+    },
+    toggleInspectorExpanded: () => {
+      if (!get().panelOpen) update({ panelOpen: true });
+      set({ inspectorExpanded: !get().inspectorExpanded });
+    },
+    closeInspector: () => {
+      set({ inspectorExpanded: false });
+      update({ panelOpen: false });
+    },
+    setPanelTab: (panelTab) =>
+      update({ panelTab: isAvailablePanelTab(panelTab) ? panelTab : PANEL_TABS[0] }),
+    openInspector: (panelTab) => {
+      set({ inspectorExpanded: false });
+      update({
+        panelTab: isAvailablePanelTab(panelTab) ? panelTab : PANEL_TABS[0],
+        panelOpen: true,
+      });
+    },
 
     setWidths: (railWidth, panelWidth) => {
       if (railWidth === get().railWidth && panelWidth === get().panelWidth) return;

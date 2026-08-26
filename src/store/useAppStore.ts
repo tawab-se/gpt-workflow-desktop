@@ -16,8 +16,9 @@ interface AppState {
 
   load: () => Promise<void>;
   saveSettings: (settings: ipc.Settings) => Promise<boolean>;
-  saveApiKey: (key: string) => Promise<boolean>;
-  clearApiKey: () => Promise<boolean>;
+  refreshKeyStatus: (provider: ipc.ProviderId) => Promise<boolean>;
+  saveApiKey: (provider: ipc.ProviderId, key: string) => Promise<boolean>;
+  clearApiKey: (provider: ipc.ProviderId) => Promise<boolean>;
   dismissError: () => void;
 }
 
@@ -32,12 +33,12 @@ export const useAppStore = create<AppState>()((set) => ({
   load: async () => {
     set({ phase: "loading", error: null });
     try {
-      const [appInfo, launchCount, settings, keyStored] = await Promise.all([
+      const [appInfo, launchCount, settings] = await Promise.all([
         ipc.getAppInfo(),
         ipc.getLaunchCount(),
         ipc.getSettings(),
-        ipc.hasApiKey(),
       ]);
+      const keyStored = await ipc.hasApiKey(settings.provider);
       set({ phase: "ready", appInfo, launchCount, settings, keyStored });
     } catch (e) {
       set({ phase: "error", error: ipc.describeError(e) });
@@ -55,9 +56,20 @@ export const useAppStore = create<AppState>()((set) => ({
     }
   },
 
-  saveApiKey: async (key) => {
+  refreshKeyStatus: async (provider) => {
     try {
-      await ipc.setApiKey(key);
+      const keyStored = await ipc.hasApiKey(provider);
+      set({ keyStored, error: null });
+      return keyStored;
+    } catch (e) {
+      set({ keyStored: false, error: ipc.describeError(e) });
+      return false;
+    }
+  },
+
+  saveApiKey: async (provider, key) => {
+    try {
+      await ipc.setApiKey(provider, key);
       // Deliberately not stored in client state — only whether one exists.
       set({ keyStored: true, error: null });
       return true;
@@ -67,9 +79,9 @@ export const useAppStore = create<AppState>()((set) => ({
     }
   },
 
-  clearApiKey: async () => {
+  clearApiKey: async (provider) => {
     try {
-      await ipc.clearApiKey();
+      await ipc.clearApiKey(provider);
       set({ keyStored: false, error: null });
       return true;
     } catch (e) {

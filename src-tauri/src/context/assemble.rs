@@ -46,7 +46,12 @@ pub struct Limits {
 
 pub enum Mode<'a> {
     Chat,
+    AgentChat,
     Repair {
+        excerpt: &'a str,
+        touched: &'a [String],
+    },
+    AgentRepair {
         excerpt: &'a str,
         touched: &'a [String],
     },
@@ -58,6 +63,7 @@ pub struct ResolveRequest<'a> {
     pub mode: Mode<'a>,
     pub pins: &'a [String],
     pub excludes: &'a [String],
+    pub custom_denies: &'a [String],
     pub discovery_enabled: bool,
     pub include_symbol_map: bool,
     pub sidecar: Option<Sidecar>,
@@ -168,7 +174,7 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
     // 2. Error-trace hits (repair only) — whole enclosing blocks, or the
     //    whole file when the engine is unavailable.
     let mut trace_paths: Vec<String> = Vec::new();
-    if let Mode::Repair { excerpt, .. } = req.mode {
+    if let Mode::Repair { excerpt, .. } | Mode::AgentRepair { excerpt, .. } = req.mode {
         let parsed = error_trace::parse(excerpt, req.root);
         out.dropped_trace_paths = parsed.dropped;
         trace_paths = parsed.hits.iter().map(|h| h.path.clone()).collect();
@@ -218,7 +224,7 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
     }
 
     // 3. Files touched by the changeset under repair — whole files.
-    if let Mode::Repair { touched, .. } = req.mode {
+    if let Mode::Repair { touched, .. } | Mode::AgentRepair { touched, .. } = req.mode {
         for path in touched {
             candidates.push(Candidate {
                 path: path.clone(),
@@ -232,53 +238,58 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
 
     // 4. Search results, rank order (ties: path, then start line).
     let mut search_hit_paths: Vec<String> = Vec::new();
-    if let (Some(sidecar), None) = (sidecar, &sidecar_failed) {
-        let terms = match req.mode {
-            Mode::Chat => query::build(req.message),
-            Mode::Repair { excerpt, .. } => query::for_repair(excerpt, &trace_paths, req.message),
-        };
-        if !terms.is_empty() {
-            let q = query::join(&terms);
-            match sidecar
-                .search(
-                    req.root,
-                    &q,
-                    req.limits.max_search_results,
-                    req.limits.timeout,
-                )
-                .await
-            {
-                Ok(mut hits) => {
-                    hits.sort_by(|a, b| {
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| a.file.cmp(&b.file))
-                            .then_with(|| a.start.cmp(&b.start))
-                    });
-                    for (index, hit) in hits.into_iter().enumerate() {
-                        let Some(relative) = relative_to(req.root, &hit.file) else {
-                            continue;
-                        };
-                        if !search_hit_paths.contains(&relative) {
-                            search_hit_paths.push(relative.clone());
-                        }
-                        candidates.push(Candidate {
-                            path: relative,
-                            source: SelectionSource::Search,
-                            // Rank position is what the UI shows; the raw
-                            // score is kept for the log.
-                            rank_score: Some(if hit.score > 0.0 {
-                                hit.score
-                            } else {
-                                -(index as f64)
-                            }),
-                            lines: Some((hit.start, hit.end)),
-                            text: Some(hit.code),
-                        });
-                    }
+    if !matches!(req.mode, Mode::AgentChat | Mode::AgentRepair { .. }) {
+        if let (Some(sidecar), None) = (sidecar, &sidecar_failed) {
+            let terms = match req.mode {
+                Mode::Chat => query::build(req.message),
+                Mode::Repair { excerpt, .. } => {
+                    query::for_repair(excerpt, &trace_paths, req.message)
                 }
-                Err(err) => sidecar_failed = Some(err),
+                Mode::AgentChat | Mode::AgentRepair { .. } => Vec::new(),
+            };
+            if !terms.is_empty() {
+                let q = query::join(&terms);
+                match sidecar
+                    .search(
+                        req.root,
+                        &q,
+                        req.limits.max_search_results,
+                        req.limits.timeout,
+                    )
+                    .await
+                {
+                    Ok(mut hits) => {
+                        hits.sort_by(|a, b| {
+                            b.score
+                                .partial_cmp(&a.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.file.cmp(&b.file))
+                                .then_with(|| a.start.cmp(&b.start))
+                        });
+                        for (index, hit) in hits.into_iter().enumerate() {
+                            let Some(relative) = relative_to(req.root, &hit.file) else {
+                                continue;
+                            };
+                            if !search_hit_paths.contains(&relative) {
+                                search_hit_paths.push(relative.clone());
+                            }
+                            candidates.push(Candidate {
+                                path: relative,
+                                source: SelectionSource::Search,
+                                // Rank position is what the UI shows; the raw
+                                // score is kept for the log.
+                                rank_score: Some(if hit.score > 0.0 {
+                                    hit.score
+                                } else {
+                                    -(index as f64)
+                                }),
+                                lines: Some((hit.start, hit.end)),
+                                text: Some(hit.code),
+                            });
+                        }
+                    }
+                    Err(err) => sidecar_failed = Some(err),
+                }
             }
         }
     }
@@ -319,22 +330,6 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
             lines: candidate.lines,
         };
 
-        if is_excluded(&candidate.path, req.excludes) {
-            row.excluded_reason = Some(ExcludedReason::UserExcluded);
-            out.rows.push(row);
-            continue;
-        }
-        if let Some(pattern) = denylist::matching_pattern(&candidate.path) {
-            row.excluded_reason = Some(ExcludedReason::Denylisted);
-            row.denylist_pattern = Some(pattern.to_owned());
-            out.withheld.push(Withheld {
-                path: candidate.path.clone(),
-                pattern: pattern.to_owned(),
-            });
-            out.rows.push(row);
-            continue;
-        }
-
         let resolved = match paths::resolve(req.root, &candidate.path) {
             Ok(r) if r.absolute.is_file() => r,
             _ => {
@@ -357,16 +352,23 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
             },
         };
 
-        // F8: the heuristic gate, on every candidate including pins.
-        if let Some(pattern) = denylist::heuristic_withhold(&resolved.relative, &text) {
-            row.excluded_reason = Some(ExcludedReason::Denylisted);
-            row.denylist_pattern = Some(pattern.to_owned());
-            out.withheld.push(Withheld {
-                path: resolved.relative.clone(),
-                pattern: pattern.to_owned(),
-            });
-            out.rows.push(row);
-            continue;
+        match denylist::prompt_denial(&resolved.relative, &text, req.excludes, req.custom_denies) {
+            Some(denylist::PromptDenial::UserExcluded) => {
+                row.excluded_reason = Some(ExcludedReason::UserExcluded);
+                out.rows.push(row);
+                continue;
+            }
+            Some(denylist::PromptDenial::Secret(pattern)) => {
+                row.excluded_reason = Some(ExcludedReason::Denylisted);
+                row.denylist_pattern = Some(pattern.clone());
+                out.withheld.push(Withheld {
+                    path: resolved.relative.clone(),
+                    pattern,
+                });
+                out.rows.push(row);
+                continue;
+            }
+            None => {}
         }
 
         let tokens = estimate_tokens(&text);
@@ -446,14 +448,6 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
     out
 }
 
-/// A user exclusion matches the path exactly or as a directory prefix.
-fn is_excluded(path: &str, excludes: &[String]) -> bool {
-    excludes.iter().any(|ex| {
-        let ex = ex.trim_end_matches('/');
-        path == ex || path.starts_with(&format!("{ex}/"))
-    })
-}
-
 fn relative_to(root: &Path, absolute: &str) -> Option<String> {
     let path = PathBuf::from(absolute);
     let canonical_root = root.canonicalize().ok()?;
@@ -473,6 +467,7 @@ fn relative_to(root: &Path, absolute: &str) -> Option<String> {
 pub fn selection_rows<'a>(
     conversation_id: i64,
     message_id: i64,
+    run_id: Option<i64>,
     attempt: i64,
     resolved: &'a ResolvedContext,
 ) -> Vec<NewSelection<'a>> {
@@ -482,6 +477,7 @@ pub fn selection_rows<'a>(
         .map(|row| NewSelection {
             conversation_id,
             message_id,
+            run_id,
             attempt,
             path: &row.path,
             source: row.source,

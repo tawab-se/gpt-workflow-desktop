@@ -3,6 +3,7 @@
 //! Layer boundaries are AGENTS.md section 4. Modules arrive with the phase that
 //! needs them; `ARCHITECTURE.md` records which is which.
 
+pub mod agent;
 pub mod changeset;
 pub mod constants;
 pub mod context;
@@ -145,6 +146,8 @@ pub fn run() {
             ipc::secrets::clear_api_key,
             ipc::projects::pick_project_folder,
             ipc::projects::list_projects,
+            ipc::projects::list_archived_projects,
+            ipc::projects::restore_project,
             ipc::projects::get_project,
             ipc::projects::create_project,
             ipc::projects::update_project,
@@ -156,9 +159,11 @@ pub fn run() {
             ipc::projects::update_project_commands,
             ipc::projects::open_project_folder,
             ipc::chat::list_conversations,
+            ipc::chat::list_archived_conversations,
             ipc::chat::get_conversation,
             ipc::chat::create_conversation,
             ipc::chat::archive_conversation,
+            ipc::chat::restore_conversation,
             ipc::chat::rename_conversation,
             ipc::chat::send_message,
             ipc::chat::cancel_message,
@@ -166,6 +171,7 @@ pub fn run() {
             ipc::chat::list_models,
             ipc::chat::get_usage_summary,
             ipc::chat::get_message,
+            ipc::chat::get_agent_tool_calls,
             ipc::changesets::get_changeset,
             ipc::changesets::get_changeset_diff,
             ipc::changesets::reject_changeset,

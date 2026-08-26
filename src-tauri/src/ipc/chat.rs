@@ -15,10 +15,12 @@ use crate::context::assemble::{Mode, ResolvedContext};
 use crate::context::discover::{self, DiscoveryInputs};
 use crate::ipc::inflight::InflightMessages;
 use crate::logging;
+use crate::model::anthropic::AnthropicProvider;
 use crate::model::openai::OpenAiProvider;
 use crate::model::prompt::ContextFile;
 use crate::model::{Provider, ToolChoice};
 use crate::runner::turn::{self, TurnSpec};
+use crate::store::agent_tools::{self, AgentToolCall};
 use crate::store::changesets::Origin;
 use crate::store::logs::Level;
 use crate::store::messages::{self, Message, Role};
@@ -33,6 +35,14 @@ pub fn list_conversations(
     project_id: i64,
 ) -> Result<Vec<conversations::Conversation>, IpcError> {
     Ok(db.with(|conn| conversations::list(conn, project_id))?)
+}
+
+#[tauri::command]
+pub fn list_archived_conversations(
+    db: tauri::State<'_, Db>,
+    project_id: i64,
+) -> Result<Vec<conversations::Conversation>, IpcError> {
+    Ok(db.with(|conn| conversations::list_archived(conn, project_id))?)
 }
 
 #[tauri::command]
@@ -54,6 +64,14 @@ pub fn get_message(db: tauri::State<'_, Db>, id: i64) -> Result<Message, IpcErro
         .ok_or_else(|| IpcError::NotFound(format!("message {id}")))
 }
 
+#[tauri::command]
+pub fn get_agent_tool_calls(
+    db: tauri::State<'_, Db>,
+    message_id: i64,
+) -> Result<Vec<AgentToolCall>, IpcError> {
+    Ok(db.with(|conn| agent_tools::list_for_message(conn, message_id))?)
+}
+
 /// Title starts as "New conversation"; the frontend renames it to the
 /// first 60 characters of the first user message (W5) via
 /// `rename_conversation`.
@@ -62,6 +80,14 @@ pub fn create_conversation(
     db: tauri::State<'_, Db>,
     project_id: i64,
 ) -> Result<conversations::Conversation, IpcError> {
+    let project = db
+        .with(|conn| projects::get(conn, project_id))?
+        .ok_or_else(|| IpcError::NotFound(format!("project {project_id}")))?;
+    if project.archived {
+        return Err(IpcError::InvalidInput(
+            "Restore the project before creating a conversation.".into(),
+        ));
+    }
     let conversation =
         db.with(|conn| conversations::create(conn, project_id, "New conversation"))?;
     logging::audit(
@@ -78,6 +104,22 @@ pub fn create_conversation(
 pub fn archive_conversation(db: tauri::State<'_, Db>, id: i64) -> Result<(), IpcError> {
     db.with(|conn| conversations::archive(conn, id))?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn restore_conversation(
+    db: tauri::State<'_, Db>,
+    id: i64,
+    project_id: i64,
+) -> Result<conversations::Conversation, IpcError> {
+    let restored = db.with(|conn| conversations::restore(conn, id, project_id))?;
+    if !restored {
+        return Err(IpcError::InvalidInput(
+            "The archived conversation does not belong to the active project.".into(),
+        ));
+    }
+    db.with(|conn| conversations::get(conn, id))?
+        .ok_or_else(|| IpcError::NotFound(format!("conversation {id}")))
 }
 
 #[tauri::command]
@@ -99,17 +141,27 @@ pub async fn preview_context(
     project_id: i64,
     conversation_id: Option<i64>,
     draft: String,
-    attached_paths: Vec<String>,
+    context_paths: Vec<String>,
 ) -> Result<ResolvedContext, IpcError> {
     let db = app.state::<Db>();
     let project = db
         .with(|conn| projects::get(conn, project_id))?
         .ok_or_else(|| IpcError::NotFound(format!("project {project_id}")))?;
+    if let Some(conversation_id) = conversation_id {
+        let conversation = db
+            .with(|conn| conversations::get(conn, conversation_id))?
+            .ok_or_else(|| IpcError::NotFound(format!("conversation {conversation_id}")))?;
+        if conversation.project_id != project.id || conversation.archived {
+            return Err(IpcError::InvalidInput(
+                "The selected conversation does not belong to the active project.".into(),
+            ));
+        }
+    }
     let guards = db.with(settings::get)?.guards;
     let (include_map, _) = discover::symbol_map_due(&db, &project, conversation_id)?;
     let inputs = DiscoveryInputs::load(&db, &project, &guards)?;
     Ok(inputs
-        .resolve(&project, &draft, Mode::Chat, include_map, &attached_paths)
+        .resolve(&project, &draft, Mode::Chat, include_map, &context_paths)
         .await)
 }
 
@@ -119,10 +171,10 @@ pub struct SendMessageInput {
     pub conversation_id: i64,
     pub project_id: i64,
     pub content: String,
-    /// Files attached to this message only (UX change U5/U6) — resolved at
-    /// section 15's precedence-1 slot, recorded as `pinned`.
+    /// Project files explicitly selected for this message — resolved at
+    /// section 15's precedence-1 slot and recorded as `pinned`.
     #[serde(default)]
-    pub attached_paths: Vec<String>,
+    pub context_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,11 +184,10 @@ pub struct SendMessageResult {
     pub assistant_message_id: i64,
 }
 
-/// Persists the user message, resolves and records context (discovery +
-/// pins — section 16: "resolved and persisted before the request is
-/// assembled"), creates a placeholder assistant row, spawns the turn on
-/// tokio, and returns. Streamed text arrives via `message:delta` events;
-/// completion via `message:complete` or `message:error`.
+/// Validates and prices the request before persistence, then records the user
+/// message and its resolved context, creates a placeholder assistant row,
+/// spawns the turn on tokio, and returns. A rejected preflight therefore
+/// cannot leave an orphaned user row behind.
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
@@ -155,6 +206,14 @@ pub async fn send_message(
     let project = db
         .with(|conn| projects::get(conn, input.project_id))?
         .ok_or_else(|| IpcError::NotFound(format!("project {}", input.project_id)))?;
+    let conversation = db
+        .with(|conn| conversations::get(conn, input.conversation_id))?
+        .ok_or_else(|| IpcError::NotFound(format!("conversation {}", input.conversation_id)))?;
+    if conversation.project_id != project.id || conversation.archived {
+        return Err(IpcError::InvalidInput(
+            "The selected conversation does not belong to the active project.".into(),
+        ));
+    }
 
     let settings = db.with(settings::get)?;
     if settings.model.trim().is_empty() {
@@ -162,24 +221,12 @@ pub async fn send_message(
             "Choose a model in Settings before sending a message.".into(),
         ));
     }
-
-    let user_message =
-        db.with(|conn| messages::create(conn, input.conversation_id, Role::User, &content))?;
-    logging::audit(
-        &db,
-        Level::Info,
-        "chat",
-        "message sent",
-        Some(
-            &serde_json::json!({
-                "conversationId": input.conversation_id,
-                "projectId": project.id,
-                "messageId": user_message.id,
-                "chars": content.len(),
-            })
-            .to_string(),
-        ),
-    );
+    if settings.agentic_retrieval_enabled && !settings.agent_enabled() {
+        app.emit("agent:fallback", &serde_json::json!({
+            "conversationId": input.conversation_id,
+            "message": "Agentic retrieval and hosted web search are unavailable for this provider transport; proactive local discovery is being used."
+        })).ok();
+    }
 
     app.emit("context:resolving", &input.conversation_id).ok();
 
@@ -190,26 +237,15 @@ pub async fn send_message(
         .resolve(
             &project,
             &content,
-            Mode::Chat,
+            if settings.agent_enabled() {
+                Mode::AgentChat
+            } else {
+                Mode::Chat
+            },
             include_map,
-            &input.attached_paths,
+            &input.context_paths,
         )
         .await;
-
-    discover::record_resolution(
-        &app,
-        &db,
-        &project,
-        input.conversation_id,
-        user_message.id,
-        0,
-        &resolved,
-    )?;
-    if resolved.symbol_map_included {
-        db.with(|conn| {
-            conversations::set_symbol_map_hash(conn, input.conversation_id, &fingerprint)
-        })?;
-    }
 
     let labels: Vec<String> = resolved.blocks.iter().map(|b| b.label()).collect();
     let context_files: Vec<ContextFile<'_>> = resolved
@@ -222,14 +258,14 @@ pub async fn send_message(
         })
         .collect();
 
-    // The user row just written is `req.user_message`, not part of history —
-    // section 16's "history... and the current user message" are distinct.
+    // The current user message is supplied explicitly and has not been
+    // persisted yet, so there is no row to exclude from history.
     let req = turn::build_request(
         &db,
         &project,
         &settings,
         input.conversation_id,
-        Some(user_message.id),
+        None,
         &content,
         resolved.symbol_map.as_deref(),
         &context_files,
@@ -264,7 +300,7 @@ pub async fn send_message(
                 ),
             );
             return Err(IpcError::BudgetExceeded(format!(
-                "{} Raise the daily budget in Settings → Limits, or wait for tomorrow.",
+                "{} Raise the daily budget in Settings → Safety & budgets, or wait for tomorrow.",
                 guard.message()
             )));
         }
@@ -286,8 +322,55 @@ pub async fn send_message(
         crate::cost::budget::Verdict::Ok { .. } => {}
     }
 
+    // All synchronous preflight work has passed. Persist the truthful
+    // transcript and its exact context selection immediately before dispatch.
+    let user_message =
+        db.with(|conn| messages::create(conn, input.conversation_id, Role::User, &content))?;
+    if let Err(error) = discover::record_resolution(
+        &app,
+        &db,
+        &project,
+        input.conversation_id,
+        user_message.id,
+        None,
+        0,
+        &resolved,
+    ) {
+        let _ = db.with(|conn| messages::delete(conn, user_message.id));
+        return Err(error.into());
+    }
+    if resolved.symbol_map_included {
+        if let Err(error) = db.with(|conn| {
+            conversations::set_symbol_map_hash(conn, input.conversation_id, &fingerprint)
+        }) {
+            let _ = db.with(|conn| messages::delete(conn, user_message.id));
+            return Err(error.into());
+        }
+    }
+    logging::audit(
+        &db,
+        Level::Info,
+        "chat",
+        "message sent",
+        Some(
+            &serde_json::json!({
+                "conversationId": input.conversation_id,
+                "projectId": project.id,
+                "messageId": user_message.id,
+                "chars": content.len(),
+            })
+            .to_string(),
+        ),
+    );
+
     let assistant_message =
-        db.with(|conn| messages::create(conn, input.conversation_id, Role::Assistant, ""))?;
+        match db.with(|conn| messages::create(conn, input.conversation_id, Role::Assistant, "")) {
+            Ok(message) => message,
+            Err(error) => {
+                let _ = db.with(|conn| messages::delete(conn, user_message.id));
+                return Err(error.into());
+            }
+        };
 
     let token = inflight.register(assistant_message.id);
     let spec = TurnSpec {
@@ -322,9 +405,21 @@ pub fn cancel_message(
 }
 
 #[tauri::command]
-pub async fn list_models(base_url: String) -> Result<Vec<String>, IpcError> {
-    let provider = OpenAiProvider::new(crate::constants::DEFAULT_PROVIDER_ACCOUNT);
-    Ok(provider.list_models(&base_url).await?)
+pub async fn list_models(provider: String, base_url: String) -> Result<Vec<String>, IpcError> {
+    if !crate::constants::PROVIDERS.contains(&provider.as_str()) {
+        return Err(IpcError::InvalidInput(format!(
+            "`{provider}` is not a supported provider."
+        )));
+    }
+    if provider == "anthropic" {
+        Ok(AnthropicProvider::new(&provider)
+            .list_models(&base_url)
+            .await?)
+    } else {
+        Ok(OpenAiProvider::new(&provider)
+            .list_models(&base_url)
+            .await?)
+    }
 }
 
 #[tauri::command]

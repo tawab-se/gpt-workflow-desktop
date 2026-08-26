@@ -272,6 +272,10 @@ async fn repair_until_applied(
                 );
                 return false;
             }
+            RepairOutcome::BudgetMessage { code, message } => {
+                finish_run(ctx, RunStatus::BudgetExceeded, message, &code);
+                return false;
+            }
             RepairOutcome::Cancelled => {
                 finish_run(
                     ctx,

@@ -15,7 +15,8 @@ directory is a schedule, not a mystery.
 | `logging/` | `tracing` sinks and the `logs`-table writer | 0 ✅ |
 | `ipc/` | Thin command handlers: validate, dispatch, return | 0 ✅ |
 | `projects/` | Path validation, Git detection, command suggestion (business logic, not `store/` or `ipc/`) | 1 ✅ |
-| `model/` | Provider clients, prompt assembly, streaming, usage | 2 ✅ |
+| `model/` | Native OpenAI Responses/Chat Completions and Anthropic Messages clients, Custom OpenAI-compatible transport, prompt assembly, streaming, usage | 2 ✅ / Enhancement ✅ |
+| `agent/` | Bounded provider-neutral loop over OpenAI Responses or Anthropic Messages, serial read-only tool dispatch, per-round budgets, cancellation, and metadata-only audit | Enhancement ✅ |
 | `context/` | `denylist` (globs + the entropy/connection-string heuristic), `pins` (file listing, token estimate), `sidecar` (the Probe client: search/extract/symbols, timeout + tree kill), `query` (deterministic term extraction), `error_trace` (one table of `path:line` shapes), `symbol_map` (outline + file-set fingerprint), `assemble` (section 15 precedence, limits, every candidate recorded), `discover` (store/settings glue shared by chat and the Runner) | 2 ✅ / 6 ✅ |
 | `changeset/` | `schema` (the section 9 shape and the provider JSON schema), `paths` (escape/symlink/`.git` rejection), `validate` (against disk, in order, with an overlay), `diff` (`similar` line counts, language), `apply` (all-or-nothing, temp-and-rename, pre-image rollback) | 3 ✅ |
 | `git/` | `checkpoint` — commit / `HEAD` / initial commit, the non-Git snapshot with its `manifest.json`, and the pre-image readers the Diff tab uses for an applied changeset (Phase 3); `revert` — hard reset to the checkpoint plus removal of the run's created files, or snapshot restore from the manifest (Phase 4). Status and diff are not needed yet | 3–4 ✅ |
@@ -38,13 +39,13 @@ would be over-building against section 1.
 | `components/layout/` | The section 20 frame: `AppShell`, `TopBar`, `Rail`, `CentreColumn`, `SidePanel`, and their parts |
 | `components/projects/` | `AddProjectDialog`, `ProjectSettingsSheet` (Phase 1) |
 | `store/useProjectStore.ts` | The project registry: list, active project, its commands (Phase 1) |
-| `components/chat/` | `Transcript`, `MessageBubble`, `StreamingMessage`, `ToolResultMessage`, `Composer` (Phase 2); `ChangesetCard` — summary, file list, Apply / Reject / View diff, run progress (Phase 3) |
+| `components/chat/` | `Transcript`, `MessageBubble`, `StreamingMessage`, `ToolResultMessage`, `Composer`, and `ContextFilesDialog` for per-message project context (Phase 2); `ChangesetCard` — summary, file list, Apply / Reject / View diff, run progress (Phase 3) |
 | `store/useChatStore.ts` | Conversations, messages, streaming state; registers the `message:*`/`context:resolved` event listeners once, at module scope (Phase 2). Phase 3 adds `message:created` and attaches `changesetId` from the `changeset:*` events |
 | `store/useChangesetStore.ts` | Changeset views per card, the active diff, run stage/outcome; the only caller of `applyChangeset` and `rejectChangeset` (Phase 3) |
 | `store/useRunStore.ts` | Runs, steps, the bounded output tail per step (`run:step` / `run:output`), `revert` and `cancel` — the only callers of `revertRun` / `cancelRun`; exports the `canRevert` rule the card and the tab share (Phases 4–5) |
 | `components/runs/` | `RunsTab` (status, stage strip, checkpoint, attempts, Revert/Reverted per run), `RevertDialog` (the section 11 confirmation), `StageTracker` (the section 20 live tracker: per-attempt stage rows, output tail, Cancel, Open App) (Phases 4–5) |
-| `components/context/FilesTab.tsx` | The Files side-panel tab: the resolved set for the draft (source, rank, tokens, pin/exclude), dropped candidates, withheld files, the pin search, exclusions and deny patterns, the last-sent selection (Phases 2, 6) |
-| `store/useContextStore.ts` | The draft's context preview (debounced `preview_context`), the discovery-unavailable notice (Phase 6) |
+| `components/context/FilesTab.tsx` | The Files side-panel tab: the resolved set for the draft (source, rank, tokens, selected/excluded), dropped candidates, withheld files, exclusions and deny patterns, and the last-sent selection (Phases 2, 6) |
+| `store/useContextStore.ts` | The draft's context preview, per-message selected context files, and discovery-unavailable notice (Phase 6) |
 | `lib/cost.ts` | Cost formatting: a total that includes an unpriced call is labelled, never summed silently (Phase 7) |
 | `components/logs/LogsTab.tsx` | The Logs tab: level/project/run filters, keyset "Load older", live tail on `log:appended`, `.jsonl` export (Phase 7) |
 | `components/SettingsDialog.tsx` | Provider (Phase 0/2) and the tiered Limits tab — Basic and Advanced, defaults and per-field reset, validation mirrored from the backend (Phase 7) |
@@ -56,6 +57,9 @@ would be over-building against section 1.
 
 - The UI never touches the filesystem, spawns a process, or calls a provider.
 - The Store is the single source of truth for anything surviving a restart.
+- Agent may call Model, Context, Cost, and Store. It cannot call Changeset
+  application, Git, or Exec. Its only local tools are `search_project` and
+  `read_project_files`; every result passes the Context safety gates.
 - Nothing is written to a user's project without a checkpoint, and nothing is
   applied without a click. Sections 10 and 11.
 - The API key lives only in the OS credential store. There is no `get_api_key`
@@ -93,6 +97,18 @@ compiled in. Events beyond section 19: `budget:warning` (once per local day);
 `log:appended` now fires from every audit row. `get_logs` takes a filter
 object; `export_logs` writes the current filter to a `.jsonl` through the
 save dialog with the redaction pass applied.
+
+Migration 0010 adds `agent_tool_calls` (metadata only), durable citation
+annotations on messages, and the `agent_search` / `agent_read` context sources.
+The official OpenAI endpoint uses `/responses` in automatic transport mode;
+custom compatible endpoints retain `/chat/completions` unless Responses is
+explicitly selected. Hosted web search is opt-in.
+
+Migration 0011 adds `messages.delivery_status`. Assistant placeholders begin
+as `streaming`; terminal paths persist `completed`, `failed`, or `cancelled`.
+Only completed assistant rows are replayed into provider history. Provider
+streams must emit their protocol terminal event, and usage/cost persistence is
+committed before another paid agent round can begin.
 
 The Probe sidecar is declared in `tauri.conf.json` (`bundle.externalBin`),
 pinned in `scripts/sidecar.json`, fetched by `pnpm fetch:sidecar`, and checked

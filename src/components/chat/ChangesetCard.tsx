@@ -74,6 +74,7 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
   const view = useChangesetStore((s) => s.views[changesetId]);
   const loading = useChangesetStore((s) => s.loading[changesetId] ?? false);
   const error = useChangesetStore((s) => s.errors[changesetId]);
+  const pendingAction = useChangesetStore((s) => s.pendingActions[changesetId]);
   const runStage = useChangesetStore((s) => s.runStage[changesetId]);
   const runOutcome = useChangesetStore((s) => s.runOutcome[changesetId]);
   const load = useChangesetStore((s) => s.load);
@@ -104,15 +105,31 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
   const proposed = changeset.status === "proposed";
   const isRepair = changeset.origin === "repair" && changeset.runId !== null;
   const invalidFiles = files.filter((f) => f.validationStatus !== "valid");
+  const additions = files.reduce((total, file) => total + file.additions, 0);
+  const deletions = files.reduce((total, file) => total + file.deletions, 0);
 
   return (
-    <div className="border-border bg-card rounded-lg border">
-      <div className="border-border flex items-center gap-2 border-b px-3.5 py-2.5">
-        <FileDiff className="text-muted-foreground size-4 shrink-0" strokeWidth={1.5} />
-        <p className="text-foreground min-w-0 flex-1 truncate text-ui font-medium">
-          {parseFailed ? "The model's changeset could not be read" : changeset.summary}
-        </p>
-        <Badge variant={status.badge}>{status.label}</Badge>
+    <div className="border-border bg-card overflow-hidden rounded-lg border">
+      <div className="border-border flex items-start gap-3 border-b px-4 py-3">
+        <span className="bg-primary/10 text-primary grid size-7 shrink-0 place-items-center rounded-md">
+          <FileDiff className="size-4" strokeWidth={1.5} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <p className="text-foreground text-ui font-semibold">
+              {changeset.status === "proposed" ? "Proposed changes" : changeset.status === "invalid" ? "Invalid proposal" : `${status.label} changes`}
+            </p>
+            <Badge variant={status.badge}>{status.label}</Badge>
+          </div>
+          <p className="text-muted-foreground mt-0.5 truncate text-xs">
+            {parseFailed ? "The model's changeset could not be read" : changeset.summary}
+          </p>
+        </div>
+        {files.length > 0 && (
+          <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+            {files.length} file{files.length === 1 ? "" : "s"} · <span className="text-success">+{additions}</span> <span className="text-destructive">-{deletions}</span>
+          </span>
+        )}
       </div>
 
       {files.length > 0 && (
@@ -154,27 +171,31 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
         {proposed && !running && (
           <>
             <div className="flex items-center gap-2">
-              <Button size="sm" onClick={() => void apply(changeset.id)}>
-                <Check className="size-4" strokeWidth={1.5} />
-                Apply
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => void reject(changeset.id)}>
-                <X className="size-4" strokeWidth={1.5} />
-                Reject
-              </Button>
               <Button
                 size="sm"
-                variant="ghost"
-                className="ml-auto"
+                variant="outline"
+                disabled={pendingAction !== undefined}
                 onClick={() => void viewDiff(changeset.id)}
               >
                 <FileDiff className="size-4" strokeWidth={1.5} />
-                View diff
+                Review changes
+              </Button>
+              <Button size="sm" disabled={pendingAction !== undefined} onClick={() => void apply(changeset.id)}>
+                <Check className="size-4" strokeWidth={1.5} />
+                {pendingAction === "apply" ? "Starting run…" : "Apply"}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={pendingAction !== undefined} onClick={() => void reject(changeset.id)}>
+                <X className="size-4" strokeWidth={1.5} />
+                {pendingAction === "reject"
+                  ? "Rejecting…"
+                  : isRepair
+                    ? "Reject and stop run"
+                    : "Reject"}
               </Button>
             </div>
-            <p className="text-muted-foreground mt-2 text-[11px]">
+            <p className="text-muted-foreground mt-2 text-xs">
               {isRepair
-                ? `Apply continues run #${changeset.runId} from the failed stage — the run's original checkpoint stays the rollback target.`
+                ? `Apply continues run #${changeset.runId} from the failed stage. Rejecting stops the run; its original checkpoint remains available.`
                 : project?.isGit
                   ? "Apply creates a Git checkpoint commit first."
                   : "Apply snapshots the touched files first."}

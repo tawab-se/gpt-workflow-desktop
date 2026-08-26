@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Paperclip } from "lucide-react";
+import { Check, FileCode2, Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -24,41 +24,46 @@ import { cn } from "@/lib/utils";
 const SEARCH_DEBOUNCE_MS = 200;
 
 /**
- * The attachment picker (UX change U5): a searchable multi-select over the
+ * The context file picker: a searchable multi-select over the
  * project's files. Denylisted files are shown greyed and cannot be chosen —
- * section 15's rule holds for attachments exactly as it did for pins.
+ * section 15's rule holds for explicit context exactly as it does for pins.
  */
-interface AttachFilesDialogProps {
+interface ContextFilesDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projectId: number;
-  /** Already attached — shown ticked and not offered again. */
-  attached: string[];
-  onAttach: (paths: string[]) => void;
+  /** Already selected — shown ticked and not offered again. */
+  selectedPaths: string[];
+  onAdd: (paths: string[]) => void;
 }
 
-export function AttachFilesDialog({
+export function ContextFilesDialog({
   open,
   onOpenChange,
   projectId,
-  attached,
-  onAttach,
-}: AttachFilesDialogProps) {
+  selectedPaths,
+  onAdd,
+}: ContextFilesDialogProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<ipc.ProjectFileEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [retryVersion, setRetryVersion] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setSelected([]);
     setError(null);
+    setResults([]);
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    setLoading(true);
+    setError(null);
     const timer = setTimeout(() => {
       void ipc
         .listProjectFiles(projectId, query)
@@ -66,19 +71,23 @@ export function AttachFilesDialog({
           if (!cancelled) {
             setResults(entries);
             setError(null);
+            setLoading(false);
           }
         })
         .catch((e) => {
-          if (!cancelled) setError(ipc.describeError(e));
+          if (!cancelled) {
+            setError(ipc.describeError(e));
+            setLoading(false);
+          }
         });
     }, SEARCH_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, projectId, query]);
+  }, [open, projectId, query, retryVersion]);
 
-  const attachedSet = useMemo(() => new Set(attached), [attached]);
+  const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
 
   function toggle(path: string) {
     setSelected((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]));
@@ -88,23 +97,28 @@ export function AttachFilesDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg gap-3">
         <DialogHeader>
-          <DialogTitle>Attach files</DialogTitle>
+          <DialogTitle>Add files to context</DialogTitle>
           <DialogDescription>
-            Chosen files are sent with this message only. Files on the secret denylist cannot be
-            attached.
+            Selected project files are included as context for your next message only. Files blocked
+            by Secret protection cannot be sent.
           </DialogDescription>
         </DialogHeader>
 
         <Command shouldFilter={false} className="border-border rounded-md border">
           <CommandInput placeholder="Search project files…" value={query} onValueChange={setQuery} autoFocus />
           <CommandList className="max-h-72">
-            {error ? (
-              <CommandEmpty>{error}</CommandEmpty>
+            {loading ? (
+              <div className="text-muted-foreground flex items-center justify-center gap-2 py-8 text-sm"><Loader2 className="size-4 animate-spin" /> Searching project files…</div>
+            ) : error ? (
+              <div role="alert" className="space-y-2 px-4 py-6 text-center text-sm">
+                <p className="text-destructive">{error}</p>
+                <Button size="sm" variant="outline" onClick={() => setRetryVersion((value) => value + 1)}>Try again</Button>
+              </div>
             ) : results.length === 0 ? (
               <CommandEmpty>No matching files</CommandEmpty>
             ) : (
               results.map((entry) => {
-                const already = attachedSet.has(entry.path);
+                const already = selectedSet.has(entry.path);
                 const picked = selected.includes(entry.path);
                 const disabled = entry.denylisted || already;
                 return (
@@ -132,7 +146,7 @@ export function AttachFilesDialog({
                         protected — cannot be sent
                       </span>
                     ) : already ? (
-                      <span className="text-muted-foreground shrink-0 text-[11px]">attached</span>
+                      <span className="text-muted-foreground shrink-0 text-[11px]">selected</span>
                     ) : null}
                   </CommandItem>
                 );
@@ -149,12 +163,12 @@ export function AttachFilesDialog({
             size="sm"
             disabled={selected.length === 0}
             onClick={() => {
-              onAttach(selected);
+              onAdd(selected);
               onOpenChange(false);
             }}
           >
-            <Paperclip className="size-3.5" strokeWidth={1.5} />
-            Attach {selected.length > 0 ? selected.length : ""}
+            <FileCode2 className="size-3.5" strokeWidth={1.5} />
+            Add {selected.length > 0 ? selected.length : ""} to context
           </Button>
         </DialogFooter>
       </DialogContent>

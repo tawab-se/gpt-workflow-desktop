@@ -25,6 +25,7 @@ interface ChangesetState {
   views: Record<number, ChangesetView>;
   loading: Record<number, boolean>;
   errors: Record<number, string>;
+  pendingActions: Record<number, "apply" | "reject">;
   /** Current stage name while a run is in flight, keyed by changeset id. */
   runStage: Record<number, string>;
   /** The last `run:complete` for a changeset, until the view reloads. */
@@ -40,8 +41,8 @@ interface ChangesetState {
   viewDiff: (id: number) => Promise<void>;
   /** Loads the diff without changing the panel (auto-select on proposal). */
   selectDiff: (id: number) => Promise<void>;
-  apply: (id: number) => Promise<void>;
-  reject: (id: number) => Promise<void>;
+  apply: (id: number) => Promise<boolean>;
+  reject: (id: number) => Promise<boolean>;
   clear: () => void;
 }
 
@@ -67,7 +68,7 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
 
   void ipc.onChangesetProposed(({ changesetId }) => {
     void get().load(changesetId);
-    void get().selectDiff(changesetId);
+    void get().viewDiff(changesetId);
   });
 
   void ipc.onChangesetInvalid(({ changesetId }) => {
@@ -98,6 +99,7 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
     views: {},
     loading: {},
     errors: {},
+    pendingActions: {},
     runStage: {},
     runOutcome: {},
     activeDiffId: null,
@@ -122,30 +124,49 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
     },
 
     viewDiff: async (id) => {
-      const layout = useLayoutStore.getState();
-      layout.setPanelTab("diff");
-      if (!layout.panelOpen) layout.togglePanel();
+      useLayoutStore.getState().openInspector("diff");
       await loadDiff(id);
     },
 
     selectDiff: loadDiff,
 
     apply: async (id) => {
-      set((s) => ({ errors: without(s.errors, id), runOutcome: without(s.runOutcome, id) }));
+      if (get().pendingActions[id]) return false;
+      set((s) => ({
+        errors: without(s.errors, id),
+        runOutcome: without(s.runOutcome, id),
+        pendingActions: { ...s.pendingActions, [id]: "apply" },
+      }));
       try {
         await ipc.applyChangeset(id);
+        set((s) => ({ pendingActions: without(s.pendingActions, id) }));
+        return true;
       } catch (e) {
-        set((s) => ({ errors: { ...s.errors, [id]: ipc.describeError(e) } }));
+        set((s) => ({
+          errors: { ...s.errors, [id]: ipc.describeError(e) },
+          pendingActions: without(s.pendingActions, id),
+        }));
+        return false;
       }
     },
 
     reject: async (id) => {
-      set((s) => ({ errors: without(s.errors, id) }));
+      if (get().pendingActions[id]) return false;
+      set((s) => ({
+        errors: without(s.errors, id),
+        pendingActions: { ...s.pendingActions, [id]: "reject" },
+      }));
       try {
         await ipc.rejectChangeset(id);
         await get().load(id);
+        set((s) => ({ pendingActions: without(s.pendingActions, id) }));
+        return true;
       } catch (e) {
-        set((s) => ({ errors: { ...s.errors, [id]: ipc.describeError(e) } }));
+        set((s) => ({
+          errors: { ...s.errors, [id]: ipc.describeError(e) },
+          pendingActions: without(s.pendingActions, id),
+        }));
+        return false;
       }
     },
 
@@ -154,6 +175,7 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
         views: {},
         loading: {},
         errors: {},
+        pendingActions: {},
         runStage: {},
         runOutcome: {},
         activeDiffId: null,

@@ -95,7 +95,9 @@ Do not build, and do not accept scope creep toward:
 - container or VM orchestration
 - browser automation, screenshotting, or DOM inspection
 - embeddings, vector databases, or any semantic index (discovery is lexical and AST-based — see section 15)
-- model-driven retrieval, where the model calls search tools itself across multiple turns
+- unrestricted model-driven retrieval. The only permitted agent tools are the bounded,
+  read-only project search/read tools and optional hosted web search defined in the
+  approved agentic-retrieval implementation prompt
 
 If a request implies out-of-scope work, say so and ask before proceeding.
 
@@ -110,6 +112,7 @@ Keep these layers separate. Each is a Rust module or a frontend directory; no la
 - **Store** (`src-tauri/src/store/`): SQLite reads and writes. The only module that talks to the database.
 - **Model** (`src-tauri/src/model/`): provider clients, prompt assembly, streaming, structured output parsing, usage extraction.
 - **Context** (`src-tauri/src/context/`): file discovery, the sidecar client, ranking, the secret denylist, context-set assembly.
+- **Agent** (`src-tauri/src/agent/`): bounded provider/tool loop, tool-call guards, cancellation, and audit coordination.
 - **Changeset** (`src-tauri/src/changeset/`): edit parsing, validation against disk, diff generation, application to disk.
 - **Git** (`src-tauri/src/git/`): checkpoint, revert, status, diff.
 - **Exec** (`src-tauri/src/exec/`): command spawning, streaming capture, process lifecycle, readiness probing.
@@ -122,7 +125,8 @@ Rules:
 - The Runner is the only module that calls Exec and Changeset in sequence.
 - The Model layer never writes to disk. It returns a proposed changeset; Changeset validates it; Runner applies it.
 - The Store is the single source of truth for anything that survives a restart.
-- Context is called by the Runner before a request is dispatched, never by the Model layer mid-request. The Model layer receives a resolved file set and does not know how it was chosen.
+- Context prepares mandatory seed context and executes every local retrieval tool call. The Model layer is transport-only and never reads the filesystem.
+- Agent may call Model, Context, Cost, and Store. It may not call Changeset application, Git, or Exec.
 
 ---
 
@@ -212,7 +216,7 @@ One row per project per stage. Stages are exactly `build`, `start`, `test`.
 ### `conversations` / `messages`
 
 - `conversations`: `id`, `project_id`, `title`, `created_at`, `archived`
-- `messages`: `id`, `conversation_id`, `role` (`system` | `user` | `assistant` | `tool_result`), `content`, `changeset_id` (nullable), `created_at`
+- `messages`: `id`, `conversation_id`, `role` (`system` | `user` | `assistant` | `tool_result`), `content`, `changeset_id` (nullable), `delivery_status` (`streaming` | `completed` | `failed` | `cancelled`), `created_at`
 
 Repair feedback is stored as a `tool_result` message so the transcript reads truthfully and the user can see exactly what was sent back to the model.
 
@@ -571,9 +575,8 @@ If the sidecar is missing, crashes, times out, or returns unparseable output: lo
 - PageRank or graph-based importance ranking over the symbol graph
 - a language server, or any use of LSP
 - cross-repository or remote search
-- letting the model call discovery itself as a tool over multiple turns
 
-The last one matters most. Discovery is resolved by the Runner **before** the request is dispatched, and its result is recorded. The model receives context; it does not go looking for it. This is what keeps the token cost of a request predictable and knowable in advance, which is what section 14 depends on.
+Every request starts with deterministic seed context that is resolved and recorded before dispatch. On supported providers, the bounded Agent may then call only the read-only `search_project` and `read_project_files` tools within the configured round, call, token, and budget ceilings. Optional provider-hosted web search is separately opt-in. The Agent has no shell, Git, Exec, Changeset Apply, or filesystem-write authority; all retrieved local content passes the same exclusion, denylist, heuristic, and path-safety gates as seed context.
 
 ---
 
@@ -581,10 +584,11 @@ The last one matters most. Discovery is resolved by the Runner **before** the re
 
 DevLoop calls model provider HTTP APIs directly. It does not shell out to any coding-agent CLI.
 
-- The primary provider is OpenAI. The provider abstraction must be a Rust trait with one implementation at launch, so a second provider is an addition rather than a refactor.
-- Any OpenAI-API-compatible endpoint is supported by letting the user set a custom base URL, so Azure OpenAI, OpenRouter, and local servers work without new code.
-- The model name is user-selected from a list fetched from the provider where possible, with free-text entry as a fallback. Never hardcode a single model name.
+- OpenAI and Anthropic are first-class providers. OpenAI uses the Responses API; Anthropic uses the native Messages API.
+- A Custom provider supports OpenAI-compatible endpoints through a user-set base URL, covering Azure OpenAI, OpenRouter, Mistral, and local servers.
+- The model is selected from a dropdown. OpenAI and Anthropic have short bundled defaults merged with provider discovery; Custom requires successful model discovery and never guesses an identifier.
 - Requests stream. Streamed assistant text renders token by token; the changeset is parsed from the completed structured output, not from the stream.
+- A stream is successful only after its provider-specific terminal event. Interrupted output remains visible as failed or cancelled locally and is excluded from future model history.
 - On a provider error, surface the provider's own message. Do not swallow it into a generic failure.
 - Retry only on `429` and `5xx`, with exponential backoff, at most 3 times. Never retry a `400`; a malformed request is a bug to be surfaced.
 
@@ -696,7 +700,7 @@ The structure on that palette is Vercel-style (decision D17): Geist Sans and Gei
 
 # 21. Settings and secrets
 
-- The API key is stored **only** in the OS credential store via the `keyring` crate, under service `DevLoop` and an account name identifying the provider. The crate resolves to Windows Credential Manager on the delivery target and to Secret Service on the Linux development machine (decision D9). There is no plaintext fallback: if no credential store is reachable, key storage fails loudly and the user is told why.
+- API keys are stored **only** in the OS credential store via the `keyring` crate, under service `DevLoop` and isolated fixed accounts `openai`, `anthropic`, and `custom`. The crate resolves to Windows Credential Manager on the delivery target and to Secret Service on the Linux development machine (decision D9). There is no plaintext fallback: if no credential store is reachable, key storage fails loudly and the user is told why.
 - The key is user-editable through the Settings Provider tab. Editability and storage are independent concerns — the key is written via `set_api_key` and read back only as a boolean.
 - The key is never written to SQLite, never written to a config file, never logged, never included in an exported log, and never sent to the frontend. `has_api_key` returns a boolean; there is no `get_api_key` command.
 - All other settings live in the `settings` table in SQLite.

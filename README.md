@@ -72,6 +72,32 @@ their SHA-256 are in `scripts/sidecar.json`.
 pnpm tauri dev
 ```
 
+## Providers and agentic retrieval
+
+DevLoop supports OpenAI and Anthropic directly, plus one Custom
+OpenAI-compatible endpoint. Each provider keeps its API key in a separate OS
+credential-store account, and models are selected from a dropdown populated by
+bundled defaults and provider discovery.
+
+On OpenAI Responses, Anthropic Messages, or a Responses-capable Custom
+provider, DevLoop lets the model search the current project and read a bounded set of files before answering or proposing
+a changeset. These tools are read-only: they cannot execute commands, use Git,
+write files, or bypass the review-and-Apply gate. Project exclusions and both
+the built-in and user-added secret deny rules apply to every result.
+
+Custom provider settings offer Auto, Responses API, and Chat Completions transports.
+OpenAI uses Responses and Anthropic uses Messages. Custom endpoints that do not
+support agent tools retain the proactive-discovery fallback. Hosted
+web search is disabled by default because it sends queries to the provider and
+may incur separate tool charges; when enabled, supported answers display
+durable clickable source citations.
+
+Agent rounds are bounded by calls, tokens, cost, and round limits. Interrupted
+provider streams fail explicitly instead of being accepted as complete;
+partial text remains visible, but failed or stopped assistant rows are not sent
+back as valid history. Usage and run cost are committed before any paid
+follow-up round.
+
 ## Build
 
 ```sh
@@ -111,7 +137,7 @@ linked, never fetched at runtime. The pin lives in `scripts/sidecar.json`:
   `src-tauri/src/context/sidecar.rs` against the new tag's `--help` before
   shipping.
 - **Missing or wrong binary:** the app still runs; discovery reports itself
-  unavailable and messages go out with pinned files only. `pnpm tauri build`
+  unavailable and messages use explicitly selected context files only. `pnpm tauri build`
   refuses to build until `verify:sidecar` passes.
 
 Probe is Apache-2.0; see `NOTICE`.

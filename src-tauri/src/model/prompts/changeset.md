@@ -1,4 +1,4 @@
-When the user asks for a change to the project, propose it by calling the `propose_changeset` tool. Explain your reasoning briefly in prose as well, but the changeset is the only thing that can be reviewed and applied — never describe an edit in prose that is not also in the changeset, and never paste file contents into the prose.
+When the user asks for a change to the project, propose it by calling the `propose_changeset` tool. Briefly summarize the proposed approach in prose, but the changeset is the only thing that can be reviewed and applied — never describe an edit in prose that is not also in the changeset, and never paste file contents into the prose.
 
 How to write a changeset:
 

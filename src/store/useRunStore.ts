@@ -52,12 +52,14 @@ interface RunState {
   /** Streamed output tail per step, kept live by `run:output`. */
   outputByStep: Record<number, OutputLine[]>;
   cancelling: number | null;
+  selectedRunId: number | null;
 
   loadRuns: (projectId: number) => Promise<void>;
   loadRun: (runId: number) => Promise<void>;
   /** Resolves true on success; the error is left in `revertError` otherwise. */
   revert: (runId: number) => Promise<boolean>;
   cancel: (runId: number) => Promise<void>;
+  selectRun: (runId: number | null) => void;
   clearRevertError: () => void;
   clear: () => void;
 }
@@ -104,6 +106,7 @@ export const useRunStore = create<RunState>()((set, get) => {
     stepsByRun: {},
     outputByStep: {},
     cancelling: null,
+    selectedRunId: null,
 
     loadRuns: async (projectId) => {
       set({ projectId, loading: true, error: null });
@@ -155,6 +158,8 @@ export const useRunStore = create<RunState>()((set, get) => {
       }
     },
 
+    selectRun: (selectedRunId) => set({ selectedRunId }),
+
     clearRevertError: () => set({ revertError: null }),
 
     clear: () =>
@@ -168,6 +173,7 @@ export const useRunStore = create<RunState>()((set, get) => {
         stepsByRun: {},
         outputByStep: {},
         cancelling: null,
+        selectedRunId: null,
       }),
   };
 });

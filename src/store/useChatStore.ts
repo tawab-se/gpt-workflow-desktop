@@ -18,30 +18,43 @@ import type { BudgetWarningEvent, ChatMessage, Conversation, UsageSummary } from
  */
 
 interface ChatState {
+  projectId: number | null;
   conversations: Conversation[];
+  archivedConversations: Conversation[];
+  lastArchivedConversation: Conversation | null;
   activeConversationId: number | null;
   messages: ChatMessage[];
   /** The assistant message id currently streaming, or null. */
   streamingMessageId: number | null;
+  /** Active provider work survives navigation away from its conversation. */
+  activeStreams: Record<number, { projectId: number; messageId: number }>;
+  sending: boolean;
+  stopping: boolean;
   loadingConversations: boolean;
   loadingMessages: boolean;
-  error: string | null;
+  conversationError: string | null;
+  messageError: string | null;
+  streamError: string | null;
   /** §17 figures for the active conversation (Phase 7 G7). */
   usage: UsageSummary | null;
   /** The 80 % daily-budget notice, until dismissed (Phase 7 G4). */
   budgetWarning: BudgetWarningEvent | null;
+  providerNotice: string | null;
 
   loadConversations: (projectId: number) => Promise<void>;
   loadUsage: () => Promise<void>;
   dismissBudgetWarning: () => void;
   dismissError: () => void;
+  dismissProviderNotice: () => void;
   selectConversation: (id: number) => Promise<void>;
   newConversation: (projectId: number) => Promise<Conversation | null>;
   renameConversation: (id: number, title: string) => Promise<boolean>;
   deleteConversation: (id: number) => Promise<boolean>;
   deleteManyConversations: (ids: number[]) => Promise<boolean>;
-  send: (projectId: number, content: string, attachedPaths?: string[]) => Promise<void>;
-  cancel: () => Promise<void>;
+  restoreConversation: (id: number) => Promise<boolean>;
+  send: (projectId: number, content: string, contextPaths?: string[]) => Promise<boolean>;
+  cancel: () => Promise<boolean>;
+  resetForProject: (projectId: number | null) => void;
   clear: () => void;
 }
 
@@ -58,6 +71,8 @@ function upsertMessage(messages: ChatMessage[], message: ChatMessage): ChatMessa
   next[index] = message;
   return next;
 }
+
+let fallbackNoticeSeen = false;
 
 export const useChatStore = create<ChatState>()((set, get) => {
   // Registered once at module load (spec: not per component). Every handler
@@ -76,26 +91,48 @@ export const useChatStore = create<ChatState>()((set, get) => {
     });
   });
 
-  void ipc.onMessageComplete(({ messageId }) => {
+  void ipc.onMessageComplete(({ messageId, stopped }) => {
     set((state) => ({
+      messages: state.messages.map((message) =>
+        message.id === messageId
+          ? { ...message, deliveryStatus: stopped ? "cancelled" as const : "completed" as const }
+          : message,
+      ),
       streamingMessageId:
         state.streamingMessageId === messageId ? null : state.streamingMessageId,
+      activeStreams: Object.fromEntries(
+        Object.entries(state.activeStreams).filter(([, stream]) => stream.messageId !== messageId),
+      ),
+      stopping: false,
     }));
+    void ipc.getMessage(messageId).then((message) => {
+      const state = get();
+      if (state.activeConversationId === message.conversationId) {
+        set({ messages: upsertMessage(state.messages, message) });
+      }
+    }).catch(() => {});
   });
 
   void ipc.onMessageError(({ messageId, message }) => {
     const state = get();
     const existing = state.messages.find((m) => m.id === messageId);
+    const stream = Object.values(state.activeStreams).find((item) => item.messageId === messageId);
+    const errorIsVisible = !stream || stream.projectId === state.projectId;
     set({
       messages: existing
         ? upsertMessage(state.messages, {
             ...existing,
             content: existing.content || message,
+            deliveryStatus: "failed",
           })
         : state.messages,
       streamingMessageId:
         state.streamingMessageId === messageId ? null : state.streamingMessageId,
-      error: message,
+      activeStreams: Object.fromEntries(
+        Object.entries(state.activeStreams).filter(([, stream]) => stream.messageId !== messageId),
+      ),
+      stopping: false,
+      streamError: errorIsVisible ? message : state.streamError,
     });
   });
 
@@ -132,17 +169,32 @@ export const useChatStore = create<ChatState>()((set, get) => {
     if (get().activeConversationId === conversationId) void get().loadUsage();
   });
   void ipc.onBudgetWarning((event) => set({ budgetWarning: event }));
+  void ipc.onAgentFallback((event) => {
+    if (!fallbackNoticeSeen && get().activeConversationId === event.conversationId) {
+      fallbackNoticeSeen = true;
+      set({ providerNotice: event.message });
+    }
+  });
 
   return {
+    projectId: null,
     conversations: [],
+    archivedConversations: [],
+    lastArchivedConversation: null,
     activeConversationId: null,
     messages: [],
     streamingMessageId: null,
+    activeStreams: {},
+    sending: false,
+    stopping: false,
     loadingConversations: false,
     loadingMessages: false,
-    error: null,
+    conversationError: null,
+    messageError: null,
+    streamError: null,
     usage: null,
     budgetWarning: null,
+    providerNotice: null,
 
     loadUsage: async () => {
       const conversationId = get().activeConversationId;
@@ -159,22 +211,28 @@ export const useChatStore = create<ChatState>()((set, get) => {
     },
 
     dismissBudgetWarning: () => set({ budgetWarning: null }),
-    dismissError: () => set({ error: null }),
+    dismissError: () => set({ conversationError: null, messageError: null, streamError: null }),
+    dismissProviderNotice: () => set({ providerNotice: null }),
 
     loadConversations: async (projectId) => {
-      set({ loadingConversations: true, error: null });
+      set({ projectId, loadingConversations: true, conversationError: null });
       try {
-        const conversations = await ipc.listConversations(projectId);
-        set({ conversations, loadingConversations: false });
+        const [conversations, archivedConversations] = await Promise.all([
+          ipc.listConversations(projectId),
+          ipc.listArchivedConversations(projectId),
+        ]);
+        if (get().projectId !== projectId) return;
+        set({ conversations, archivedConversations, loadingConversations: false });
       } catch (e) {
-        set({ loadingConversations: false, error: ipc.describeError(e) });
+        if (get().projectId !== projectId) return;
+        set({ loadingConversations: false, conversationError: ipc.describeError(e) });
       }
     },
 
     selectConversation: async (id) => {
       set({
         loadingMessages: true,
-        error: null,
+        conversationError: null,
         activeConversationId: id,
         messages: [],
         streamingMessageId: null,
@@ -183,17 +241,28 @@ export const useChatStore = create<ChatState>()((set, get) => {
         const [, messages] = await ipc.getConversation(id);
         // The selection could have moved on while this was in flight.
         if (get().activeConversationId !== id) return;
-        set({ messages, loadingMessages: false });
+        const stream = get().activeStreams[id];
+        set({
+          messages,
+          loadingMessages: false,
+          streamingMessageId: stream?.messageId ?? null,
+        });
         void get().loadUsage();
       } catch (e) {
-        set({ loadingMessages: false, error: ipc.describeError(e) });
+        if (get().activeConversationId !== id) return;
+        set({ loadingMessages: false, conversationError: ipc.describeError(e) });
       }
     },
 
     newConversation: async (projectId) => {
-      set({ error: null });
+      const state = get();
+      if (state.projectId !== projectId) return null;
+      const current = state.conversations.find((item) => item.id === state.activeConversationId);
+      if (current && state.messages.length === 0 && !state.streamingMessageId) return current;
+      set({ conversationError: null });
       try {
         const conversation = await ipc.createConversation(projectId);
+        if (get().projectId !== projectId) return conversation;
         set((s) => ({
           conversations: [conversation, ...s.conversations],
           activeConversationId: conversation.id,
@@ -203,7 +272,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
         }));
         return conversation;
       } catch (e) {
-        set({ error: ipc.describeError(e) });
+        set({ conversationError: ipc.describeError(e) });
         return null;
       }
     },
@@ -211,7 +280,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
     renameConversation: async (id, title) => {
       const trimmed = title.trim();
       if (!trimmed) return false;
-      set({ error: null });
+      set({ conversationError: null });
       try {
         await ipc.renameConversation(id, trimmed);
         set((s) => ({
@@ -221,7 +290,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
         }));
         return true;
       } catch (e) {
-        set({ error: ipc.describeError(e) });
+        set({ conversationError: ipc.describeError(e) });
         return false;
       }
     },
@@ -230,10 +299,17 @@ export const useChatStore = create<ChatState>()((set, get) => {
     // other destructive action in this app — reversible by design, never a
     // hard delete a user cannot walk back.
     deleteConversation: async (id) => {
-      set({ error: null });
+      set({ conversationError: null });
       try {
         await ipc.archiveConversation(id);
         set((s) => ({
+          archivedConversations: [
+            ...(s.conversations.find((c) => c.id === id)
+              ? [{ ...s.conversations.find((c) => c.id === id)!, archived: true }]
+              : []),
+            ...s.archivedConversations,
+          ],
+          lastArchivedConversation: s.conversations.find((c) => c.id === id) ?? null,
           conversations: s.conversations.filter((c) => c.id !== id),
           ...(s.activeConversationId === id
             ? { activeConversationId: null, messages: [], streamingMessageId: null, usage: null }
@@ -241,7 +317,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
         }));
         return true;
       } catch (e) {
-        set({ error: ipc.describeError(e) });
+        set({ conversationError: ipc.describeError(e) });
         return false;
       }
     },
@@ -251,55 +327,88 @@ export const useChatStore = create<ChatState>()((set, get) => {
     // rolling everything back, since a bulk delete is a set of independent
     // actions, not a transaction.
     deleteManyConversations: async (ids) => {
-      set({ error: null });
+      set({ conversationError: null });
       const results = await Promise.allSettled(ids.map((id) => ipc.archiveConversation(id)));
       const deletedIds = new Set(
         ids.filter((_, i) => results[i]?.status === "fulfilled"),
       );
       set((s) => {
+        const newlyArchived = s.conversations
+          .filter((conversation) => deletedIds.has(conversation.id))
+          .map((conversation) => ({ ...conversation, archived: true }));
         const conversations = s.conversations.filter((c) => !deletedIds.has(c.id));
         const activeConversationId =
           s.activeConversationId !== null && deletedIds.has(s.activeConversationId)
             ? null
             : s.activeConversationId;
         return activeConversationId === s.activeConversationId
-          ? { conversations }
-          : { conversations, activeConversationId, messages: [], streamingMessageId: null, usage: null };
+          ? { conversations, archivedConversations: [...newlyArchived, ...s.archivedConversations] }
+          : { conversations, archivedConversations: [...newlyArchived, ...s.archivedConversations], activeConversationId, messages: [], streamingMessageId: null, usage: null };
       });
       const failed = results.find((r) => r.status === "rejected");
       if (failed && failed.status === "rejected") {
-        set({ error: ipc.describeError(failed.reason) });
+        set({ conversationError: ipc.describeError(failed.reason) });
         return false;
       }
       return true;
     },
 
-    send: async (projectId, content, attachedPaths = []) => {
+    restoreConversation: async (id) => {
+      const projectId = get().projectId;
+      if (projectId === null) return false;
+      set({ conversationError: null });
+      try {
+        const conversation = await ipc.restoreConversation(id, projectId);
+        if (get().projectId !== projectId) return true;
+        set((s) => ({
+          conversations: [conversation, ...s.conversations],
+          archivedConversations: s.archivedConversations.filter((item) => item.id !== id),
+          lastArchivedConversation: s.lastArchivedConversation?.id === id ? null : s.lastArchivedConversation,
+        }));
+        return true;
+      } catch (e) {
+        set({ conversationError: ipc.describeError(e) });
+        return false;
+      }
+    },
+
+    send: async (projectId, content, contextPaths = []) => {
       const conversationId = get().activeConversationId;
-      if (conversationId === null) return;
-      set({ error: null });
+      if (conversationId === null || get().sending || get().activeStreams[conversationId]) return false;
+      set({ messageError: null, streamError: null, sending: true });
       try {
         const result = await ipc.sendMessage({
           conversationId,
           projectId,
           content,
-          attachedPaths,
+          contextPaths,
         });
-        const isFirstMessage = get().messages.length === 0;
+        const isFirstMessage = get().activeConversationId === conversationId && get().messages.length === 0;
         set((s) => ({
-          messages: [
-            ...s.messages,
-            result.userMessage,
-            {
-              id: result.assistantMessageId,
-              conversationId,
-              role: "assistant",
-              content: "",
-              changesetId: null,
-              createdAt: new Date().toISOString(),
-            },
-          ],
-          streamingMessageId: result.assistantMessageId,
+          ...(s.activeConversationId === conversationId
+            ? {
+                messages: [
+                  ...s.messages,
+                  result.userMessage,
+                  {
+                    id: result.assistantMessageId,
+                    conversationId,
+                    role: "assistant" as const,
+                    content: "",
+                    changesetId: null,
+                    annotationsJson: "[]",
+                    deliveryStatus: "streaming",
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+                streamingMessageId: result.assistantMessageId,
+              }
+            : {}),
+          activeStreams: {
+            ...s.activeStreams,
+            [conversationId]: { projectId, messageId: result.assistantMessageId },
+          },
+          sending: false,
         }));
 
         // The title is derived client-side from the first user message and
@@ -315,30 +424,64 @@ export const useChatStore = create<ChatState>()((set, get) => {
                 ),
               }));
             })
-            .catch((e) => set({ error: ipc.describeError(e) }));
+            .catch((e) => set({ conversationError: ipc.describeError(e) }));
         }
+        return true;
       } catch (e) {
-        set({ error: ipc.describeError(e) });
+        set({ messageError: ipc.describeError(e), sending: false });
+        return false;
       }
     },
 
     cancel: async () => {
       const messageId = get().streamingMessageId;
-      if (messageId === null) return;
+      if (messageId === null || get().stopping) return false;
+      set({ stopping: true, streamError: null });
       try {
         await ipc.cancelMessage(messageId);
+        return true;
       } catch (e) {
-        set({ error: ipc.describeError(e) });
+        set({ streamError: ipc.describeError(e), stopping: false });
+        return false;
       }
     },
 
-    clear: () =>
+    resetForProject: (projectId) =>
       set({
+        projectId,
         conversations: [],
+        archivedConversations: [],
+        lastArchivedConversation: null,
         activeConversationId: null,
         messages: [],
         streamingMessageId: null,
-        error: null,
+        loadingConversations: projectId !== null,
+        loadingMessages: false,
+        conversationError: null,
+        messageError: null,
+        streamError: null,
+        sending: false,
+        stopping: false,
+        usage: null,
+        providerNotice: null,
+      }),
+
+    clear: () =>
+      set({
+        projectId: null,
+        conversations: [],
+        archivedConversations: [],
+        lastArchivedConversation: null,
+        activeConversationId: null,
+        messages: [],
+        streamingMessageId: null,
+        activeStreams: {},
+        sending: false,
+        stopping: false,
+        conversationError: null,
+        messageError: null,
+        streamError: null,
+        usage: null,
       }),
   };
 });

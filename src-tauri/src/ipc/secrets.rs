@@ -6,18 +6,26 @@
 use tauri::State;
 
 use super::error::IpcError;
-use crate::constants::DEFAULT_PROVIDER_ACCOUNT;
+use crate::constants::PROVIDERS;
 use crate::logging;
 use crate::secrets;
 use crate::store::logs::Level;
 use crate::store::Db;
 
-fn account_details() -> String {
-    serde_json::json!({ "account": DEFAULT_PROVIDER_ACCOUNT }).to_string()
+fn account(provider: &str) -> Result<&str, IpcError> {
+    PROVIDERS
+        .contains(&provider)
+        .then_some(provider)
+        .ok_or_else(|| IpcError::InvalidInput(format!("`{provider}` is not a supported provider.")))
+}
+
+fn account_details(provider: &str) -> String {
+    serde_json::json!({ "account": provider }).to_string()
 }
 
 #[tauri::command]
-pub fn set_api_key(db: State<'_, Db>, key: String) -> Result<(), IpcError> {
+pub fn set_api_key(db: State<'_, Db>, provider: String, key: String) -> Result<(), IpcError> {
+    let provider = account(&provider)?;
     let key = key.trim();
     if key.is_empty() {
         return Err(IpcError::InvalidInput(
@@ -25,7 +33,7 @@ pub fn set_api_key(db: State<'_, Db>, key: String) -> Result<(), IpcError> {
         ));
     }
 
-    secrets::set_api_key(DEFAULT_PROVIDER_ACCOUNT, key)?;
+    secrets::set_api_key(provider, key)?;
 
     // The event is logged. The value is not, and could not be even by accident:
     // `store::logs::append` redacts every registered secret on the way in.
@@ -34,25 +42,26 @@ pub fn set_api_key(db: State<'_, Db>, key: String) -> Result<(), IpcError> {
         Level::Info,
         "secrets",
         "API key stored in the OS credential store",
-        Some(&account_details()),
+        Some(&account_details(provider)),
     );
     Ok(())
 }
 
 #[tauri::command]
-pub fn has_api_key() -> Result<bool, IpcError> {
-    Ok(secrets::has_api_key(DEFAULT_PROVIDER_ACCOUNT)?)
+pub fn has_api_key(provider: String) -> Result<bool, IpcError> {
+    Ok(secrets::has_api_key(account(&provider)?)?)
 }
 
 #[tauri::command]
-pub fn clear_api_key(db: State<'_, Db>) -> Result<(), IpcError> {
-    secrets::clear_api_key(DEFAULT_PROVIDER_ACCOUNT)?;
+pub fn clear_api_key(db: State<'_, Db>, provider: String) -> Result<(), IpcError> {
+    let provider = account(&provider)?;
+    secrets::clear_api_key(provider)?;
     logging::audit(
         &db,
         Level::Info,
         "secrets",
         "API key cleared from the OS credential store",
-        Some(&account_details()),
+        Some(&account_details(provider)),
     );
     Ok(())
 }

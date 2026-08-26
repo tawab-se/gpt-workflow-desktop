@@ -1,11 +1,22 @@
 import { create } from "zustand";
 
 import * as ipc from "@/lib/ipc";
-import type { Project, ProjectCommand } from "@/lib/ipc";
+import type { FolderInspection, Project, ProjectCommand } from "@/lib/ipc";
 import { useAppStore } from "@/store/useAppStore";
+import { useAgentActivityStore } from "@/store/useAgentActivityStore";
+import { useChangesetStore } from "@/store/useChangesetStore";
+import { useChatStore } from "@/store/useChatStore";
+import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
+import { useRunStore } from "@/store/useRunStore";
 
 export type { Project };
+
+export interface PendingProjectImport {
+  rootPath: string;
+  name: string;
+  inspection: FolderInspection;
+}
 
 /** The folder's own name, for the project's default name (U2). */
 function basename(path: string): string {
@@ -16,10 +27,16 @@ function basename(path: string): string {
 
 interface ProjectState {
   projects: Project[];
+  archivedProjects: Project[];
   activeProjectId: number | null;
   /** Commands for the active project only — the rail never needs anyone else's. */
   commands: ProjectCommand[];
   loading: boolean;
+  workspaceSwitching: boolean;
+  importing: boolean;
+  pendingImport: PendingProjectImport | null;
+  importStatus: string | null;
+  lastArchivedProject: Project | null;
   error: string | null;
 
   load: () => Promise<void>;
@@ -37,6 +54,7 @@ interface ProjectState {
   }) => Promise<boolean>;
   archive: (id: number) => Promise<boolean>;
   archiveMany: (ids: number[]) => Promise<boolean>;
+  restoreArchived: (id: number) => Promise<boolean>;
   setActiveProjectId: (id: number | null) => void;
   saveCommands: (id: number, commands: ProjectCommand[]) => Promise<boolean>;
   /**
@@ -46,6 +64,8 @@ interface ProjectState {
    * Save (AGENTS.md §7). A cancelled picker is a no-op.
    */
   importProject: () => Promise<Project | null>;
+  confirmImport: () => Promise<Project | null>;
+  cancelImport: () => void;
   /** §7's `git init` with consent, after import (U3). */
   initGit: (id: number) => Promise<boolean>;
 }
@@ -58,16 +78,23 @@ interface ProjectState {
  */
 export const useProjectStore = create<ProjectState>()((set, get) => ({
   projects: [],
+  archivedProjects: [],
   activeProjectId: null,
   commands: [],
   loading: false,
+  workspaceSwitching: false,
+  importing: false,
+  pendingImport: null,
+  importStatus: null,
+  lastArchivedProject: null,
   error: null,
 
   load: async () => {
     set({ loading: true, error: null });
     try {
-      const [projects, settings] = await Promise.all([
+      const [projects, archivedProjects, settings] = await Promise.all([
         ipc.listProjects(),
+        ipc.listArchivedProjects(),
         ipc.getSettings(),
       ]);
 
@@ -84,9 +111,14 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         ? await ipc.getProjectCommands(activeProjectId)
         : [];
 
-      set({ projects, activeProjectId, commands, loading: false });
+      useChatStore.getState().resetForProject(activeProjectId);
+      useContextStore.getState().clear();
+      useChangesetStore.getState().clear();
+      useRunStore.getState().clear();
+      useAgentActivityStore.getState().clear();
+      set({ projects, archivedProjects, activeProjectId, commands, loading: false, workspaceSwitching: false });
     } catch (e) {
-      set({ loading: false, error: ipc.describeError(e) });
+      set({ loading: false, workspaceSwitching: false, error: ipc.describeError(e) });
     }
   },
 
@@ -104,31 +136,58 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
   },
 
   importProject: async () => {
-    set({ error: null });
+    if (get().importing) return null;
+    set({ error: null, importStatus: null, importing: true });
     try {
       const picked = await ipc.pickProjectFolder();
-      if (!picked) return null;
+      if (!picked) {
+        set({ importing: false });
+        return null;
+      }
       const inspection = await ipc.inspectProjectFolder(picked);
+      set({
+        importing: false,
+        pendingImport: { rootPath: picked, name: basename(picked), inspection },
+      });
+      return null;
+    } catch (e) {
+      set({ error: ipc.describeError(e), importing: false });
+      return null;
+    }
+  },
+
+  confirmImport: async () => {
+    const pending = get().pendingImport;
+    if (!pending || get().importing) return null;
+    set({ error: null, importing: true });
+    try {
       const project = await ipc.createProject({
-        rootPath: picked,
-        name: basename(picked),
+        rootPath: pending.rootPath,
+        name: pending.name,
         initGit: false,
       });
-      set((s) => ({ projects: [project, ...s.projects] }));
+      set((s) => ({
+        projects: [project, ...s.projects],
+        pendingImport: null,
+        importing: false,
+        importStatus: `Project “${project.name}” added.`,
+      }));
       get().setActiveProjectId(project.id);
       useLayoutStore
         .getState()
         .openProjectSettings(
           project.id,
-          inspection.isGit ? "commands" : "general",
-          inspection.commands,
+          pending.inspection.isGit ? "commands" : "general",
+          pending.inspection.commands,
         );
       return project;
     } catch (e) {
-      set({ error: ipc.describeError(e) });
+      set({ error: ipc.describeError(e), importing: false });
       return null;
     }
   },
+
+  cancelImport: () => set({ pendingImport: null, importing: false }),
 
   initGit: async (id) => {
     set({ error: null });
@@ -162,12 +221,23 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     set({ error: null });
     try {
       await ipc.archiveProject(id);
+      const switching = get().activeProjectId === id;
+      const nextId = get().projects.find((project) => project.id !== id)?.id ?? null;
       set((s) => {
+        const archived = s.projects.find((p) => p.id === id);
         const projects = s.projects.filter((p) => p.id !== id);
-        const activeProjectId =
-          s.activeProjectId === id ? (projects[0]?.id ?? null) : s.activeProjectId;
-        return { projects, activeProjectId };
+        const activeProjectId = switching ? null : s.activeProjectId;
+        return {
+          projects,
+          activeProjectId,
+          archivedProjects: archived
+            ? [{ ...archived, archived: true }, ...s.archivedProjects]
+            : s.archivedProjects,
+          importStatus: archived ? `Project “${archived.name}” archived.` : s.importStatus,
+          lastArchivedProject: archived ?? null,
+        };
       });
+      if (switching) get().setActiveProjectId(nextId);
       return true;
     } catch (e) {
       set({ error: ipc.describeError(e) });
@@ -201,11 +271,37 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     return true;
   },
 
+  restoreArchived: async (id) => {
+    set({ error: null });
+    try {
+      const project = await ipc.restoreProject(id);
+      set((s) => ({
+        projects: [project, ...s.projects],
+        archivedProjects: s.archivedProjects.filter((item) => item.id !== id),
+        importStatus: `Project “${project.name}” restored.`,
+        lastArchivedProject: null,
+      }));
+      return true;
+    } catch (e) {
+      set({ error: ipc.describeError(e) });
+      return false;
+    }
+  },
+
   // Fire-and-forget by design: switching projects must feel instant, and a
   // failed "which project was last open" write is not worth blocking on.
   setActiveProjectId: (id) => {
-    set({ activeProjectId: id, commands: [] });
-    if (id === null) return;
+    if (get().activeProjectId === id) return;
+    set({ activeProjectId: id, commands: [], workspaceSwitching: id !== null, error: null });
+    useChatStore.getState().resetForProject(id);
+    useContextStore.getState().clear();
+    useChangesetStore.getState().clear();
+    useRunStore.getState().clear();
+    useAgentActivityStore.getState().clear();
+    if (id === null) {
+      set({ workspaceSwitching: false });
+      return;
+    }
 
     const settings = useAppStore.getState().settings;
     if (settings) {
@@ -217,9 +313,13 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     void ipc
       .getProjectCommands(id)
       .then((commands) => {
-        if (get().activeProjectId === id) set({ commands });
+        if (get().activeProjectId === id) set({ commands, workspaceSwitching: false });
       })
-      .catch((e) => set({ error: ipc.describeError(e) }));
+      .catch((e) => {
+        if (get().activeProjectId === id) {
+          set({ error: ipc.describeError(e), workspaceSwitching: false });
+        }
+      });
   },
 
   saveCommands: async (id, commands) => {

@@ -4,7 +4,7 @@ use tauri::State;
 
 use super::error::IpcError;
 use crate::constants::{
-    PANEL_TABS, PANEL_WIDTH_MAX, PANEL_WIDTH_MIN, RAIL_WIDTH_MAX, RAIL_WIDTH_MIN,
+    PANEL_TABS, PANEL_WIDTH_MAX, PANEL_WIDTH_MIN, PROVIDERS, RAIL_WIDTH_MAX, RAIL_WIDTH_MIN,
 };
 use crate::logging;
 use crate::store::logs::Level;
@@ -24,6 +24,7 @@ pub fn update_settings(db: State<'_, Db>, settings: Settings) -> Result<Settings
     // The base URL is recorded; it is configuration, not a credential. The key
     // is never touched here.
     let details = serde_json::json!({
+        "provider": settings.provider,
         "providerBaseUrl": settings.provider_base_url,
         "model": settings.model,
     })
@@ -52,6 +53,12 @@ pub fn get_launch_count(db: State<'_, Db>) -> Result<i64, IpcError> {
 /// drag, so a bad value would be persisted silently and reappear on the next
 /// launch as a broken window.
 fn validate(settings: &Settings) -> Result<(), IpcError> {
+    if !PROVIDERS.contains(&settings.provider.as_str()) {
+        return Err(IpcError::InvalidInput(format!(
+            "`{}` is not a supported provider.",
+            settings.provider
+        )));
+    }
     let url = settings.provider_base_url.trim();
 
     if url.is_empty() {
@@ -62,6 +69,14 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(IpcError::InvalidInput(
             "The provider base URL must start with http:// or https://.".into(),
+        ));
+    }
+    if !matches!(
+        settings.provider_transport.as_str(),
+        "auto" | "responses" | "chat_completions"
+    ) {
+        return Err(IpcError::InvalidInput(
+            "Provider transport must be auto, responses, or chat_completions.".into(),
         ));
     }
 
@@ -151,6 +166,19 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
         return Err(IpcError::InvalidInput(
             "Log retention must be between 0 and 3650 days.".into(),
         ));
+    }
+    for (name, value, min, max) in [
+        ("agent rounds", g.max_agent_rounds, 1, 20),
+        ("local tool calls", g.max_local_tool_calls, 1, 50),
+        ("web search calls", g.max_web_search_calls, 0, 20),
+        ("agent tool tokens", g.max_agent_tool_tokens, 1_000, 100_000),
+        ("files per tool call", g.max_files_per_tool_call, 1, 10),
+    ] {
+        if !(min..=max).contains(&value) {
+            return Err(IpcError::InvalidInput(format!(
+                "Maximum {name} must be between {min} and {max}."
+            )));
+        }
     }
     Ok(())
 }

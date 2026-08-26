@@ -19,8 +19,7 @@ const MAX_RETRIES: u32 = 3;
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
-    /// The keyring account name (`constants::DEFAULT_PROVIDER_ACCOUNT` today;
-    /// a second provider would pass its own).
+    /// Fixed validated keyring account (`openai` or `custom`).
     account: String,
 }
 
@@ -110,6 +109,7 @@ async fn consume_stream(
 ) -> Result<Completion, ModelError> {
     let mut usage = Usage::default();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut done = false;
     let mut stream = resp.bytes_stream().eventsource();
 
     while let Some(event) = stream.next().await {
@@ -119,6 +119,7 @@ async fn consume_stream(
             continue;
         }
         if data == "[DONE]" {
+            done = true;
             break;
         }
 
@@ -135,6 +136,7 @@ async fn consume_stream(
                 let index = delta.index.unwrap_or(0);
                 while tool_calls.len() <= index {
                     tool_calls.push(ToolCall {
+                        call_id: String::new(),
                         name: String::new(),
                         arguments: String::new(),
                     });
@@ -167,6 +169,9 @@ async fn consume_stream(
         }
     }
 
+    if !done {
+        return Err(ModelError::IncompleteStream);
+    }
     Ok(Completion { usage, tool_calls })
 }
 
@@ -256,7 +261,7 @@ fn provider_error(status: reqwest::StatusCode, body: &str) -> ModelError {
             body.to_owned()
         }
     });
-    ModelError::Provider(message)
+    ModelError::Provider(crate::model::bounded_error(message))
 }
 
 fn extract_error_message(body: &str) -> Option<String> {

@@ -67,6 +67,18 @@ pub fn list_projects(db: State<'_, Db>) -> Result<Vec<Project>, IpcError> {
 }
 
 #[tauri::command]
+pub fn list_archived_projects(db: State<'_, Db>) -> Result<Vec<Project>, IpcError> {
+    Ok(db.with(projects::list_archived)?)
+}
+
+#[tauri::command]
+pub fn restore_project(db: State<'_, Db>, id: i64) -> Result<Project, IpcError> {
+    db.with(|conn| projects::restore(conn, id))?;
+    db.with(|conn| projects::get(conn, id))?
+        .ok_or_else(|| IpcError::NotFound(format!("project {id}")))
+}
+
+#[tauri::command]
 pub fn get_project(db: State<'_, Db>, id: i64) -> Result<Project, IpcError> {
     db.with(|conn| projects::get(conn, id))?
         .ok_or_else(|| IpcError::NotFound(format!("project {id}")))
@@ -99,6 +111,15 @@ pub fn create_project(
 
     let data_dir = platform::data_dir(&app)?;
     let root = detect::validate_root(&input.root_path, &data_dir).map_err(detect_error_to_ipc)?;
+    let root_display = root.display().to_string();
+    if let Some(existing) = db.with(|conn| projects::get_by_root(conn, &root_display))? {
+        return Err(IpcError::InvalidInput(if existing.archived {
+            "This folder is already in Archived projects. Restore it from the project switcher."
+                .into()
+        } else {
+            "This project folder has already been added to DevLoop.".into()
+        }));
+    }
 
     let is_git = if input.init_git {
         detect::git_init(&root).map_err(|e| {
@@ -111,7 +132,7 @@ pub fn create_project(
 
     let new = NewProject {
         name,
-        root_path: &root.display().to_string(),
+        root_path: &root_display,
         is_git,
     };
 

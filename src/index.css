@@ -46,6 +46,17 @@
   --border: #2a3039;
   --input: #2a3039;
   --ring: #7c5cff;
+
+  /* Semantic UI surfaces used by the Codex-style application shell. */
+  --sidebar: #101318;
+  --nav-rail: #0b0d10;
+  --composer: #15191f;
+  --hover-surface: #1a1f26;
+  --selected-surface: #222731;
+  --tool-surface: #111419;
+  --inspector-toolbar: #0f1216;
+  --activity-line: #343b46;
+  --transcript-width: 50rem;
 }
 
 @theme inline {
@@ -91,6 +102,14 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-nav-rail: var(--nav-rail);
+  --color-composer: var(--composer);
+  --color-hover-surface: var(--hover-surface);
+  --color-selected-surface: var(--selected-surface);
+  --color-tool-surface: var(--tool-surface);
+  --color-inspector-toolbar: var(--inspector-toolbar);
+  --color-activity-line: var(--activity-line);
 }
 
 @layer base {

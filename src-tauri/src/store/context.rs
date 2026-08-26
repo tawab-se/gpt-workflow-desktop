@@ -142,6 +142,8 @@ pub enum SelectionSource {
     Changeset,
     Search,
     SymbolMap,
+    AgentSearch,
+    AgentRead,
 }
 
 impl SelectionSource {
@@ -152,6 +154,8 @@ impl SelectionSource {
             SelectionSource::Changeset => "changeset",
             SelectionSource::Search => "search",
             SelectionSource::SymbolMap => "symbol_map",
+            SelectionSource::AgentSearch => "agent_search",
+            SelectionSource::AgentRead => "agent_read",
         }
     }
 
@@ -162,6 +166,8 @@ impl SelectionSource {
             "changeset" => Ok(SelectionSource::Changeset),
             "search" => Ok(SelectionSource::Search),
             "symbol_map" => Ok(SelectionSource::SymbolMap),
+            "agent_search" => Ok(SelectionSource::AgentSearch),
+            "agent_read" => Ok(SelectionSource::AgentRead),
             _ => Err(StoreError::MalformedSetting {
                 key: "context_selections.source".to_owned(),
                 value: raw.to_owned(),
@@ -231,6 +237,7 @@ pub struct NewSelection<'a> {
     pub conversation_id: i64,
     pub message_id: i64,
     pub attempt: i64,
+    pub run_id: Option<i64>,
     pub path: &'a str,
     pub source: SelectionSource,
     pub rank_score: Option<f64>,
@@ -243,12 +250,13 @@ pub struct NewSelection<'a> {
 pub fn record_selection(conn: &Connection, sel: &NewSelection<'_>) -> Result<i64, StoreError> {
     conn.execute(
         "INSERT INTO context_selections
-            (conversation_id, message_id, attempt, path, source, rank_score,
+            (conversation_id, message_id, run_id, attempt, path, source, rank_score,
              token_count, included, excluded_reason, denylist_pattern)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             sel.conversation_id,
             sel.message_id,
+            sel.run_id,
             sel.attempt,
             sel.path,
             sel.source.as_str(),

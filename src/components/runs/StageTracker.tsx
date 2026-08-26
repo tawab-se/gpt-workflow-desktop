@@ -74,12 +74,12 @@ export function StageTracker({ run, project }: StageTrackerProps) {
 
       {attempts.map(([attempt, list]) => (
         <div key={attempt}>
-          <p className="text-muted-foreground bg-muted/50 px-3.5 py-1 font-mono text-[11px]">
+          <p className="text-muted-foreground bg-muted/50 px-3.5 py-1 font-mono text-xs">
             {attempt === 0
               ? "Initial apply"
               : `Repair attempt ${attempt} of ${run.attemptsLimit}`}
           </p>
-          <ul className="divide-border divide-y">
+          <ul className="px-3.5 py-1">
             {list.map((step) => (
               <StepRow key={step.id} step={step} />
             ))}
@@ -88,10 +88,10 @@ export function StageTracker({ run, project }: StageTrackerProps) {
       ))}
 
       <div className="border-border flex items-center gap-2 border-t px-3.5 py-2">
-        <span className="text-muted-foreground font-mono text-[11px]">
+        <span className="text-muted-foreground font-mono text-xs">
           attempts {run.attemptsUsed}/{run.attemptsLimit}
         </span>
-        <span className="text-muted-foreground font-mono text-[11px]" title="This run's model spend (§17)">
+        <span className="text-muted-foreground font-mono text-xs" title="This run's model spend (§17)">
           · {formatRunCost(run.costUsdTotal)}
         </span>
         <span className="ml-auto" />
@@ -133,7 +133,15 @@ function StepRow({ step }: { step: RunStep }) {
   const expanded = open ?? (step.status === "running" || step.status === "failed");
 
   return (
-    <li className="px-3.5 py-1.5">
+    <li className="border-activity-line relative border-l py-1.5 pl-4">
+      <span
+        className={cn(
+          "bg-background border-border absolute top-3 -left-[5px] size-2.5 rounded-full border",
+          step.status === "running" && "bg-primary border-primary animate-pulse",
+          step.status === "passed" && "bg-success border-success",
+          step.status === "failed" && "bg-destructive border-destructive",
+        )}
+      />
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -148,12 +156,12 @@ function StepRow({ step }: { step: RunStep }) {
             strokeWidth={1.5}
           />
         </button>
-        <span className="text-foreground w-20 text-ui">{STAGE_WORDS[step.stage]}</span>
+        <span className="text-foreground w-20 text-ui font-medium">{STAGE_WORDS[step.stage]}</span>
         <Badge variant={STATUS_BADGE[step.status]}>{step.status}</Badge>
         {step.status === "running" && (
           <Loader2 className="text-muted-foreground size-3.5 animate-spin" strokeWidth={1.5} />
         )}
-        <span className="text-muted-foreground ml-auto font-mono text-[11px]">
+        <span className="text-muted-foreground ml-auto font-mono text-xs">
           {step.exitCode !== null && step.exitCode !== undefined ? `exit ${step.exitCode} · ` : ""}
           {step.durationMs !== null && step.durationMs !== undefined
             ? formatDuration(step.durationMs)
@@ -172,12 +180,12 @@ function StepRow({ step }: { step: RunStep }) {
         )}
       </div>
       {step.command && (
-        <p className="text-muted-foreground truncate pl-6 font-mono text-[11px]" title={step.command}>
+        <p className="text-muted-foreground truncate pl-6 font-mono text-xs" title={step.command}>
           {step.command}
         </p>
       )}
       {expanded && hasOutput && (
-        <pre className="border-border bg-muted text-muted-foreground mt-1.5 ml-6 max-h-56 overflow-auto rounded-md border p-2 font-mono text-[11px] whitespace-pre-wrap">
+        <pre className="border-border bg-muted text-muted-foreground mt-1.5 ml-6 max-h-56 overflow-auto rounded-md border p-2 font-mono text-xs whitespace-pre-wrap">
           {output && output.length > 0
             ? output.map((line, i) => (
                 <span key={i} className={cn(line.source === "err" && "text-destructive")}>

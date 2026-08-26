@@ -198,6 +198,7 @@ pub fn selection_rows<'a>(
         .map(|row| NewSelection {
             conversation_id,
             message_id,
+            run_id: None,
             attempt: 0,
             path: &row.path,
             source: SelectionSource::Pinned,

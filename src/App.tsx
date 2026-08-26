@@ -20,6 +20,7 @@ function App() {
   const settings = useAppStore((s) => s.settings);
   const load = useAppStore((s) => s.load);
   const loadProjects = useProjectStore((s) => s.load);
+  const projectsLoading = useProjectStore((s) => s.loading);
   const hydrate = useLayoutStore((s) => s.hydrate);
 
   const hydrated = useRef(false);
@@ -37,7 +38,7 @@ function App() {
     hydrate(settings.ui);
   }, [settings, hydrate]);
 
-  if (phase === "loading") {
+  if (phase === "loading" || projectsLoading) {
     return (
       <div className="bg-background text-muted-foreground grid h-full place-items-center text-ui">
         Loading…

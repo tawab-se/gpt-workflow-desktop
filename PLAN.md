@@ -34,10 +34,10 @@ These were open. They are now closed, and the plan is costed against them. Each 
 | 1 | What "smoke test" means | A user-configured command that must exit 0, plus an optional HTTP readiness probe on `readiness_url` that must return < 400. **No browser automation, no DOM assertions, no screenshotting.** |
 | 2 | Does every repair need its own Apply click | No. One Apply authorises the whole run — checkpoint, apply, build, start, test, and repairs up to the attempt limit. A per-project **Confirm each repair attempt** setting (default off) provides the stricter mode. |
 | 3 | Staging model | Changesets are held in memory and in SQLite as `proposed`. Nothing is written to the working tree until Apply. The Git checkpoint is created immediately before the first write. |
-| 4 | Providers at launch | OpenAI, plus any OpenAI-compatible endpoint via a user-set base URL. This covers Azure OpenAI, OpenRouter, and local servers with no new code. |
+| 4 | Providers at launch | OpenAI and Anthropic are native providers. Custom supports OpenAI-compatible endpoints such as Azure OpenAI, OpenRouter, Mistral, and local servers. Keys are isolated per provider and models are dropdown-only. |
 | 5 | Code signing | The client supplies the certificate. 4 h is budgeted to integrate it. Without one, SmartScreen warns on every install and this is documented rather than solved. |
 | 6 | Non-Git projects | Supported. `git init` is offered with consent; if declined, a file-snapshot checkpoint is used instead. |
-| 7 | Automatic file discovery | **In scope.** Lexical and AST-based, using a bundled engine. No embeddings, no vector database, no model-driven retrieval. See section 4. Confirmed with the client 24 Aug 2026. |
+| 7 | Automatic file discovery | **In scope.** Lexical and AST-based, using a bundled engine. No embeddings or vector database. Requests receive deterministic seed context; supported providers may additionally use bounded read-only project search/read tools. See section 4. Confirmed with the client 24 Aug 2026. |
 | 8 | Product name | **DevLoop.** Fixed in the bundle identifier `com.tawab.devloop`, the data directory, the keyring service, and the installer. The client's concept HTML used "DevAssist" and the repository directory remains `gpt-workflow-desktop`; neither is authoritative. |
 | 9 | API key storage | The OS credential store via `keyring`, never SQLite. Cross-platform by crate: Credential Manager on Windows, Secret Service on Linux. Made user-editable through the Settings Provider tab — a plaintext settings row was considered and rejected. |
 | 10 | Development platform | OS-touching layers (`exec`, paths, secrets) sit behind a `cfg` boundary: Linux for local development, Windows for delivery. Permitted by `AGENTS.md` section 3. A Windows machine is available for build, runtime test, and the section 11 acceptance demonstration. |
@@ -48,6 +48,7 @@ These were open. They are now closed, and the plan is costed against them. Each 
 | 15 | UI packages | Diff rendering taken from `react-diff-viewer-continued` (MIT, past 1.0, stable API); `streamdown` (Apache-2.0) for streaming markdown, chosen partly because it sanitises model output; `shiki` (MIT) for highlighting. The chat surface is **hand-built on shadcn** rather than adopting `assistant-ui` — the saving was ~5–8 h against an unfamiliar runtime abstraction and an `assistant-cloud` transitive dependency that sits badly against decision-3 scope. Net ~8 h off Phases 2 and 3. |
 | 14 | Visual identity | Dark theme only, from the client's concept HTML — `#0d0f12` ground, `#7c5cff` accent — as Tailwind v4 theme tokens. The concept is a visual reference only; its multi-service status strip and three-tab panel are not functional requirements, per the client's own note. |
 | 17 | Visual structure | **Vercel-style**, on the decision-14 palette. Geist Sans and Geist Mono bundled offline via `@fontsource-variable` (OFL-1.1) — no Google Fonts, no CDN. Flat surfaces separated by 1 px hairline borders rather than by background changes; no drop shadows except the dialog. Radii 6 px controls / 8 px cards / 10 px dialog. The accent is used only for primary actions and active indicators — everything else is grayscale. Rail rows 32 px, panel tab strip 36 px, top bar 44 px. Defined once as tokens in `index.css`; no component carries a literal colour. Palette per decision 14. |
+| 18 | Manual context language | Project files chosen for one message are **selected context**, not attachments. The composer uses **Add context**, `@` opens the same project-file picker, and selected context clears only after an accepted send. Internally the IPC contract calls these `contextPaths`; stored selection source remains `pinned` to avoid a cosmetic schema migration. |
 
 ---
 
@@ -131,7 +132,7 @@ Probe answers "what code matches this query." It does not answer "what should be
 | --- | --- |
 | Embeddings + `sqlite-vec` | Adds a recurring embedding cost, a cold-start index, and ships chunks of the client's proprietary code to a third party. Lexical + AST is sufficient at single-project scale. |
 | Aider's PageRank repo map | Excellent algorithm, but it is Python and the port is the expensive part. Probe's BM25 ranking plus error-trace priority covers the same need for this product. |
-| Model-driven retrieval (search as a tool) | Makes request cost unknowable in advance, which breaks the client's budget-ceiling requirement. |
+| Unbounded model-driven retrieval | Request cost is unpredictable without controls. DevLoop permits only the post-Phase-8 bounded read-only tool loop, with per-round budget checks and hard round/call/token ceilings. |
 | Linking `probe-code` as a crate | Unconditional dependency bloat, and a panic in the engine becomes a panic in the app. |
 | `code2prompt_core` | MIT, Rust, good gitignore-aware traversal and token counting — but it packs a whole codebase into a prompt rather than ranking within it. Kept as a fallback reference, not a dependency. |
 
@@ -180,7 +181,7 @@ The edit-format work is a **port of the approach**, not the code — Aider is Py
         (API key only)          (db, run logs, sidecar)
 ```
 
-The Context layer resolves the file set **before** a request is dispatched and records it. The Model layer receives a resolved set and never goes looking for files itself.
+The Context layer resolves and records deterministic seed context **before** dispatch. On supported providers, the Agent may request additional bounded read-only search/read results through Context; the Model transport never reads the filesystem itself.
 
 ---
 
@@ -241,6 +242,13 @@ Empty/loading/error states everywhere, WiX MSI with sidecar bundling, WebView2 e
 **Exit:** clean-machine install and uninstall; every view has an empty, loading, and error state.
 
 **Revised from 14 h** by decision 11 — the accessibility pass and the keyboard-only walkthrough are out of scope.
+
+### Enhancement — Agentic retrieval and hosted web search · 30–38 h
+OpenAI Responses transport, bounded read-only `search_project` / `read_project_files`
+tool loop backed by Probe and the existing denylist, optional hosted web search with
+durable citations, per-round cost enforcement, tool audit rows, and Chat Completions
+fallback for compatible endpoints. No shell, Git, direct-write, generic MCP, or agent
+CLI capability is added.
 
 ### QA and buffer · 18 h
 Manual verification across at least two real repositories and toolchains, plus the adversarial cases — malformed edits, oscillating repairs, orphaned dev servers, denylisted pins, sidecar failure, symlink escapes.
@@ -327,7 +335,7 @@ Run on a clean Windows machine, from the signed installer, against a real projec
 2. Enter an API key. Verify it appears in Windows Credential Manager, and appears in no file under `%APPDATA%/DevLoop` and no database row.
 3. Register two projects with different toolchains. Configure build, start, and test commands for each.
 4. Ask for a change **without naming any file**. Confirm the Files tab shows the discovered set with sources, ranks, and token counts before send.
-5. Place a `.env` containing a fake secret in the project. Confirm it never appears in any prompt, is reported as withheld in the UI, and is logged as denied. Attempt to pin it; confirm the pin is refused.
+5. Place a `.env` containing a fake secret in the project. Confirm it never appears in any prompt, is reported as withheld in the UI, and is logged as denied. Attempt to add it as context; confirm selection is refused.
 6. Review the proposed diff. Click **Reject**. Confirm the working tree is byte-identical.
 7. Ask again. Click **Apply**. Confirm a Git checkpoint commit is created before any file is written.
 8. Watch build → start → test stream live with per-stage status and duration.
@@ -336,7 +344,7 @@ Run on a clean Windows machine, from the signed installer, against a real projec
 11. Set a low run budget. Confirm the run stops `budget_exceeded` **before** the call that would exceed it.
 12. Click **Revert**. Confirm the working tree returns to its exact pre-Apply state and the dev server process is gone.
 13. Click **Open App**. Confirm the configured URL opens in the default browser.
-14. Delete the Probe sidecar binary. Confirm the app still runs, reports discovery unavailable, and works with manually pinned files.
+14. Delete the Probe sidecar binary. Confirm the app still runs, reports discovery unavailable, and works with manually selected context files.
 15. Open the activity log. Confirm every step is present with token counts and costs, that totals reconcile against the provider dashboard, and that the API key appears nowhere in the export.
 16. Uninstall. Confirm clean removal with `%APPDATA%/DevLoop` retained unless removal is chosen.
 

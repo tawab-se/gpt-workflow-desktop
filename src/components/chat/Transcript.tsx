@@ -1,27 +1,40 @@
-import { useEffect, useRef } from "react";
-import { MessageSquare } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDown, MessageSquare } from "lucide-react";
 
-import { EmptyState } from "@/components/layout/EmptyState";
 import { MessageBubble } from "@/components/chat/MessageBubble";
-import { ScrollArea } from "@/components/ui/scroll-area";
+import { EmptyState } from "@/components/layout/EmptyState";
+import { Button } from "@/components/ui/button";
 import type { ChatMessage } from "@/lib/ipc";
 
-/**
- * The message list. Auto-scrolls to the newest message on every change,
- * including streaming deltas, so the caret stays in view without the user
- * having to scroll manually mid-stream.
- */
 interface TranscriptProps {
   messages: ChatMessage[];
   streamingMessageId: number | null;
   loading: boolean;
 }
 
+/** Transcript that follows a stream only while the reader stays near the bottom. */
 export function Transcript({ messages, streamingMessageId, loading }: TranscriptProps) {
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
+  const [showJump, setShowJump] = useState(false);
+
+  const scrollToLatest = (behavior: ScrollBehavior = "smooth") => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    followRef.current = true;
+    setShowJump(false);
+    viewport.scrollTo({ top: viewport.scrollHeight, behavior });
+  };
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    if (followRef.current) {
+      viewport.scrollTo({ top: viewport.scrollHeight, behavior: "auto" });
+      setShowJump(false);
+    } else if (streamingMessageId !== null) {
+      setShowJump(true);
+    }
   }, [messages, streamingMessageId]);
 
   if (loading) {
@@ -36,24 +49,46 @@ export function Transcript({ messages, streamingMessageId, loading }: Transcript
     return (
       <EmptyState
         icon={MessageSquare}
-        title="Say what you want changed"
-        description="Ask for a change and DevLoop proposes it as a reviewable diff. Nothing is written to disk until you click Apply."
+        title="What do you want to change?"
+        description="Describe the task. DevLoop explores the project and returns a reviewable proposal before writing anything."
       />
     );
   }
 
   return (
-    <ScrollArea className="h-full">
-      <div className="mx-auto max-w-3xl space-y-4 px-4 py-6">
-        {messages.map((message) => (
-          <MessageBubble
-            key={message.id}
-            message={message}
-            isStreaming={message.id === streamingMessageId}
-          />
-        ))}
-        <div ref={bottomRef} />
+    <div className="relative h-full min-h-0">
+      <div
+        ref={viewportRef}
+        className="h-full overflow-y-auto overscroll-contain"
+        onScroll={(event) => {
+          const viewport = event.currentTarget;
+          const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+          followRef.current = distance < 96;
+          if (followRef.current) setShowJump(false);
+        }}
+      >
+        <div className="mx-auto w-full max-w-[var(--transcript-width)] space-y-6 px-5 pt-7 pb-32">
+          {messages.map((message) => (
+            <MessageBubble
+              key={message.id}
+              message={message}
+              isStreaming={message.id === streamingMessageId}
+            />
+          ))}
+        </div>
       </div>
-    </ScrollArea>
+
+      {showJump && (
+        <Button
+          size="sm"
+          variant="secondary"
+          className="border-border absolute bottom-4 left-1/2 h-8 -translate-x-1/2 border"
+          onClick={() => scrollToLatest()}
+        >
+          <ArrowDown className="size-3.5" strokeWidth={1.5} />
+          Jump to latest
+        </Button>
+      )}
+    </div>
   );
 }

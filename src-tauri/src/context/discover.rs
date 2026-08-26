@@ -24,6 +24,7 @@ use crate::store::{Db, StoreError};
 pub struct DiscoveryInputs {
     pub pins: Vec<String>,
     pub excludes: Vec<String>,
+    pub custom_denies: Vec<String>,
     pub limits: Limits,
     pub sidecar: Option<Sidecar>,
     pub sidecar_error: Option<String>,
@@ -41,6 +42,11 @@ impl DiscoveryInputs {
             .into_iter()
             .map(|r| r.pattern)
             .collect();
+        let custom_denies = db
+            .with(|conn| store_context::list_rules_by_kind(conn, project.id, RuleKind::Deny))?
+            .into_iter()
+            .map(|r| r.pattern)
+            .collect();
         let (sidecar, sidecar_error) = if project.discovery_enabled {
             match Sidecar::locate() {
                 Ok(s) => (Some(s), None),
@@ -52,14 +58,15 @@ impl DiscoveryInputs {
         Ok(Self {
             pins,
             excludes,
+            custom_denies,
             limits: limits_from(guards),
             sidecar,
             sidecar_error,
         })
     }
 
-    /// `attachments` are the files the user attached to this message (UX
-    /// change U6): they take section 15's precedence-1 slot ahead of any
+    /// `context_paths` are the files the user explicitly selected for this
+    /// message: they take section 15's precedence-1 slot ahead of any
     /// persistent pin, deduplicated, and go through the same denylist and
     /// path gates as everything else.
     pub async fn resolve(
@@ -68,10 +75,10 @@ impl DiscoveryInputs {
         message: &str,
         mode: Mode<'_>,
         include_symbol_map: bool,
-        attachments: &[String],
+        context_paths: &[String],
     ) -> ResolvedContext {
-        let mut pins: Vec<String> = Vec::with_capacity(attachments.len() + self.pins.len());
-        for path in attachments.iter().chain(self.pins.iter()) {
+        let mut pins: Vec<String> = Vec::with_capacity(context_paths.len() + self.pins.len());
+        for path in context_paths.iter().chain(self.pins.iter()) {
             let cleaned = path.trim().replace('\\', "/");
             if !cleaned.is_empty() && !pins.contains(&cleaned) {
                 pins.push(cleaned);
@@ -83,6 +90,7 @@ impl DiscoveryInputs {
             mode,
             pins: &pins,
             excludes: &self.excludes,
+            custom_denies: &self.custom_denies,
             discovery_enabled: project.discovery_enabled,
             include_symbol_map,
             sidecar: self.sidecar.clone(),
@@ -130,16 +138,18 @@ pub fn symbol_map_due(
 /// Writes the `context_selections` rows, logs withheld files and discovery
 /// failures (section 15: never silent), and emits `context:resolved` /
 /// `context:unavailable`.
+#[allow(clippy::too_many_arguments)]
 pub fn record_resolution(
     app: &AppHandle,
     db: &Db,
     project: &Project,
     conversation_id: i64,
     message_id: i64,
+    run_id: Option<i64>,
     attempt: i64,
     resolved: &ResolvedContext,
 ) -> Result<(), StoreError> {
-    for row in assemble::selection_rows(conversation_id, message_id, attempt, resolved) {
+    for row in assemble::selection_rows(conversation_id, message_id, run_id, attempt, resolved) {
         db.with(|conn| store_context::record_selection(conn, &row))?;
     }
     for withheld in &resolved.withheld {
@@ -147,7 +157,7 @@ pub fn record_resolution(
             db,
             Level::Warn,
             "context",
-            "file withheld by the secret denylist",
+            "file withheld by Secret protection",
             Some(
                 &serde_json::json!({
                     "projectId": project.id,

@@ -54,7 +54,7 @@ export function SettingsShell<K extends string>({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex h-[82vh] w-[92vw] max-w-5xl gap-0 overflow-hidden p-0 sm:max-w-5xl">
-        <aside className="border-border bg-background flex w-56 shrink-0 flex-col border-r">
+        <aside className="border-border bg-sidebar flex w-56 shrink-0 flex-col border-r">
           <div className="border-border border-b px-4 py-3">
             <DialogTitle className="text-foreground text-sm font-medium">{title}</DialogTitle>
             <DialogDescription className="text-muted-foreground truncate text-[11px]">
@@ -75,7 +75,7 @@ export function SettingsShell<K extends string>({
                     "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-ui",
                     isActive
                       ? "bg-accent text-foreground"
-                      : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      : "text-muted-foreground hover:bg-hover-surface hover:text-foreground",
                     section.danger && !isActive && "text-destructive/80 hover:text-destructive",
                   )}
                 >

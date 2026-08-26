@@ -2,7 +2,7 @@ import { useEffect } from "react";
 
 import { useChatStore } from "@/store/useChatStore";
 import { useProjectStore } from "@/store/useProjectStore";
-import { PANEL_TABS, useLayoutStore } from "@/store/useLayoutStore";
+import { AVAILABLE_PANEL_TABS, useLayoutStore } from "@/store/useLayoutStore";
 
 /**
  * The one keyboard table. Section 20's shortcuts live here and nowhere else,
@@ -25,14 +25,10 @@ function shortcuts(): Shortcut[] {
   return [
     { key: "b", description: "Toggle the rail", run: layout.toggleRail },
     { key: ".", description: "Toggle the side panel", run: layout.togglePanel },
-    ...PANEL_TABS.map((tab, index) => ({
+    ...AVAILABLE_PANEL_TABS.map((tab, index) => ({
       key: String(index + 1),
       description: `Show the ${tab} tab`,
-      run: () => {
-        // A tab shortcut that left the panel hidden would look like a no-op.
-        if (!useLayoutStore.getState().panelOpen) layout.togglePanel();
-        layout.setPanelTab(tab);
-      },
+      run: () => layout.openInspector(tab),
     })),
     {
       key: "n",

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GitCompare, Rows3, WrapText } from "lucide-react";
+import { ChevronLeft, ChevronRight, GitCompare, WrapText } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
@@ -8,6 +8,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import type { ChangesetDiff, ChangesetStatus, EditOp, FileDiff } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChangesetStore } from "@/store/useChangesetStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
 
 import { FileDiffView } from "./FileDiffView";
 import { SAMPLE_CHANGESET_DIFF } from "./sampleDiff";
@@ -70,6 +71,7 @@ function useDiffPreviewSample(): ChangesetDiff | null {
  * so the component stays verifiable with no backend.
  */
 export function DiffPanel() {
+  const inspectorExpanded = useLayoutStore((s) => s.inspectorExpanded);
   const sample = useDiffPreviewSample();
   const diff = useChangesetStore((s) => s.diff);
   const diffLoading = useChangesetStore((s) => s.diffLoading);
@@ -137,6 +139,7 @@ export function DiffPanel() {
   }
 
   const selectedFile = flatFiles.find((f) => f.path === selectedPath) ?? null;
+  const selectedIndex = flatFiles.findIndex((file) => file.path === selectedPath);
 
   return (
     <div className="flex h-full min-w-0">
@@ -144,6 +147,7 @@ export function DiffPanel() {
         groups={groups}
         selectedPath={selectedPath}
         onSelect={setSelectedPath}
+        expanded={inspectorExpanded}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -156,16 +160,17 @@ export function DiffPanel() {
               {activeView.changeset.status}
             </Badge>
           )}
-          <Button
-            variant={splitView ? "secondary" : "ghost"}
-            size="sm"
-            className="h-7 gap-1.5 px-2"
-            onClick={() => setSplitView((v) => !v)}
-            aria-pressed={splitView}
-          >
-            <Rows3 className="size-3.5" strokeWidth={1.5} />
-            {splitView ? "Split" : "Unified"}
-          </Button>
+          {flatFiles.length > 0 && (
+            <div className="text-muted-foreground flex items-center gap-1 text-xs">
+              <Button variant="ghost" size="icon" className="size-7" aria-label="Previous changed file" disabled={selectedIndex <= 0} onClick={() => setSelectedPath(flatFiles[selectedIndex - 1]?.path ?? null)}><ChevronLeft className="size-3.5" /></Button>
+              <span>{selectedIndex + 1} of {flatFiles.length}</span>
+              <Button variant="ghost" size="icon" className="size-7" aria-label="Next changed file" disabled={selectedIndex < 0 || selectedIndex >= flatFiles.length - 1} onClick={() => setSelectedPath(flatFiles[selectedIndex + 1]?.path ?? null)}><ChevronRight className="size-3.5" /></Button>
+            </div>
+          )}
+          <div role="group" aria-label="Diff layout" className="border-border flex rounded-md border p-0.5">
+            <Button variant={!splitView ? "secondary" : "ghost"} size="sm" className="h-6 px-2" aria-pressed={!splitView} onClick={() => setSplitView(false)}>Unified</Button>
+            <Button variant={splitView ? "secondary" : "ghost"} size="sm" className="h-6 px-2" aria-pressed={splitView} onClick={() => setSplitView(true)}>Split</Button>
+          </div>
           <Button
             variant={wrap ? "secondary" : "ghost"}
             size="sm"
@@ -199,10 +204,12 @@ function FileList({
   groups,
   selectedPath,
   onSelect,
+  expanded,
 }: {
   groups: DirGroup[];
   selectedPath: string | null;
   onSelect: (path: string) => void;
+  expanded: boolean;
 }) {
   const flatFiles = useMemo(() => groups.flatMap((g) => g.files), [groups]);
   const listRef = useRef<HTMLDivElement>(null);
@@ -229,7 +236,7 @@ function FileList({
   };
 
   return (
-    <div className="border-border w-64 shrink-0 border-r">
+    <div className={cn("border-border shrink-0 border-r", expanded ? "w-64" : "w-44")}>
       <ScrollArea className="h-full">
         <div
           ref={listRef}

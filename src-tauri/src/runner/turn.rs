@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,7 @@ use crate::changeset::schema::TOOL_NAME;
 use crate::changeset::{self, validate};
 use crate::ipc::inflight::InflightMessages;
 use crate::logging;
+use crate::model::anthropic::AnthropicProvider;
 use crate::model::openai::OpenAiProvider;
 use crate::model::prompt::{self, ChangesetSummary, ContextFile};
 use crate::model::{
@@ -24,7 +26,7 @@ use crate::model::{
 };
 use crate::store::changesets::{self as cs_store, ChangesetStatus, NewChangeset, Origin};
 use crate::store::logs::Level;
-use crate::store::messages::{self, Message, Role};
+use crate::store::messages::{self, DeliveryStatus, Message, Role};
 use crate::store::projects::Project;
 use crate::store::settings::Settings;
 use crate::store::usage::{self, Usage as StoreUsage};
@@ -55,7 +57,14 @@ pub enum TurnResult {
     NoChangeset,
     Cancelled,
     /// The provider call failed; `message:error` was emitted.
-    Failed,
+    Failed(TurnFailure),
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnFailure {
+    pub code: String,
+    pub message: String,
+    pub budget: bool,
 }
 
 /// Section 16's request, assembled from store rows: base + instructions +
@@ -80,6 +89,7 @@ pub fn build_request(
         .collect();
     let summaries = changeset_summaries(db, conversation_id)?;
     Ok(ChatRequest {
+        provider: settings.provider.clone(),
         base_url: settings.provider_base_url.clone(),
         model: settings.model.clone(),
         system_prompt: prompt::system_prompt(&project.instructions, symbol_map, context),
@@ -87,6 +97,17 @@ pub fn build_request(
         user_message: user_message.to_owned(),
         tools: vec![prompt::changeset_tool()],
         tool_choice,
+        agent: crate::agent::AgentConfig {
+            enabled: settings.agent_enabled(),
+            web_search_enabled: settings.web_search_enabled,
+            max_rounds: settings.guards.max_agent_rounds,
+            max_local_tool_calls: settings.guards.max_local_tool_calls,
+            max_web_search_calls: settings.guards.max_web_search_calls,
+            max_tool_tokens: settings.guards.max_agent_tool_tokens,
+            max_files_per_call: settings.guards.max_files_per_tool_call,
+            max_search_results: settings.guards.max_search_results,
+            timeout_seconds: settings.guards.discovery_timeout_seconds,
+        },
     })
 }
 
@@ -110,8 +131,86 @@ impl Sink for EventSink {
 
 enum CallOutcome {
     Cancelled,
-    Failed,
+    Failed(TurnFailure),
     Completed(Completion),
+}
+
+async fn stream_agent(
+    app: &AppHandle,
+    spec: &TurnSpec,
+    message_id: i64,
+    req: &ChatRequest,
+    token: &CancellationToken,
+) -> (CallOutcome, String) {
+    let db = app.state::<Db>();
+    let mut sink = EventSink {
+        app: app.clone(),
+        message_id,
+        buffer: String::new(),
+    };
+    let result = crate::agent::orchestrator::run(
+        app,
+        crate::agent::orchestrator::AgentRunContext {
+            provider: &req.provider,
+            conversation_id: spec.conversation_id,
+            project_id: spec.project_id,
+            message_id,
+            run_id: spec.run_id,
+            attempt: spec.repair_attempt,
+            root: Path::new(&spec.root),
+            model: &spec.model_name,
+        },
+        req,
+        &mut sink,
+        token,
+    )
+    .await;
+    let final_text = sink.buffer;
+    if let Err(error) = db.with(|conn| messages::set_content(conn, message_id, &final_text)) {
+        let failure = persistence_failure(app, message_id, &error.to_string());
+        return (CallOutcome::Failed(failure), final_text);
+    }
+    match result {
+        Ok(done) => {
+            if let Ok(json) = serde_json::to_string(&done.citations) {
+                if let Err(error) =
+                    db.with(|conn| messages::set_annotations(conn, message_id, &json))
+                {
+                    let failure = persistence_failure(app, message_id, &error.to_string());
+                    return (CallOutcome::Failed(failure), final_text);
+                }
+            }
+            (CallOutcome::Completed(done.completion), final_text)
+        }
+        Err(ModelError::Cancelled) => {
+            let _ = db.with(|conn| {
+                messages::set_delivery_status(conn, message_id, DeliveryStatus::Cancelled)
+            });
+            app.emit(
+                "message:complete",
+                &serde_json::json!({"messageId":message_id,"usage":null,"stopped":true}),
+            )
+            .ok();
+            (CallOutcome::Cancelled, final_text)
+        }
+        Err(err) => {
+            let (code, message) = model_error_parts(&err);
+            let failure = TurnFailure {
+                budget: matches!(err, ModelError::Budget { .. }),
+                code: code.to_owned(),
+                message: message.clone(),
+            };
+            let _ = db.with(|conn| {
+                messages::set_delivery_status(conn, message_id, DeliveryStatus::Failed)
+            });
+            app.emit(
+                "message:error",
+                &serde_json::json!({"messageId":message_id,"code":code,"message":message}),
+            )
+            .ok();
+            (CallOutcome::Failed(failure), final_text)
+        }
+    }
 }
 
 /// The full turn: first call, then — if the changeset failed validation —
@@ -128,20 +227,28 @@ pub async fn run_turn(
     let inflight = app.state::<InflightMessages>();
     inflight.register_alias(message_id, &token);
 
-    let (outcome, prose) = stream_one(&app, &spec, message_id, &req, &token).await;
+    let (outcome, prose) = if req.agent.enabled {
+        stream_agent(&app, &spec, message_id, &req, &token).await
+    } else {
+        stream_one(&app, &spec, message_id, &req, &token).await
+    };
     let completion = match outcome {
         CallOutcome::Completed(c) => c,
         CallOutcome::Cancelled => {
             inflight.finish(message_id);
             return TurnResult::Cancelled;
         }
-        CallOutcome::Failed => {
+        CallOutcome::Failed(failure) => {
             inflight.finish(message_id);
-            return TurnResult::Failed;
+            return TurnResult::Failed(failure);
         }
     };
 
     let Some(call) = completion.tool_calls.iter().find(|c| c.name == TOOL_NAME) else {
+        if let Err(failure) = finish_completed(&app, message_id) {
+            inflight.finish(message_id);
+            return TurnResult::Failed(failure);
+        }
         inflight.finish(message_id);
         return TurnResult::NoChangeset;
     };
@@ -149,6 +256,10 @@ pub async fn run_turn(
     // First attempt: parse and validate.
     let (reasons, first_id) = match evaluate(&app, &spec, message_id, &call.arguments) {
         Evaluated::Proposed { changeset_id } => {
+            if let Err(failure) = finish_completed(&app, message_id) {
+                inflight.finish(message_id);
+                return TurnResult::Failed(failure);
+            }
             inflight.finish(message_id);
             return TurnResult::Proposed { changeset_id };
         }
@@ -156,6 +267,11 @@ pub async fn run_turn(
             changeset_id,
             reasons,
         } => (reasons, changeset_id),
+        Evaluated::Persistence(message) => {
+            let failure = persistence_failure(&app, message_id, &message);
+            inflight.finish(message_id);
+            return TurnResult::Failed(failure);
+        }
     };
     emit_invalid(&app, first_id, message_id, &reasons, true);
 
@@ -163,11 +279,15 @@ pub async fn run_turn(
     // `tool_result` row so the transcript shows exactly what was sent.
     let db = app.state::<Db>();
     let feedback = reformat_feedback(&reasons);
-    let Ok(feedback_row) =
-        db.with(|conn| messages::create(conn, spec.conversation_id, Role::ToolResult, &feedback))
-    else {
-        inflight.finish(message_id);
-        return TurnResult::Invalid;
+    let feedback_row = match db
+        .with(|conn| messages::create(conn, spec.conversation_id, Role::ToolResult, &feedback))
+    {
+        Ok(row) => row,
+        Err(error) => {
+            let failure = persistence_failure(&app, message_id, &error.to_string());
+            inflight.finish(message_id);
+            return TurnResult::Failed(failure);
+        }
     };
     app.emit(
         "message:created",
@@ -175,17 +295,25 @@ pub async fn run_turn(
     )
     .ok();
 
-    let Ok(second_row) =
-        db.with(|conn| messages::create(conn, spec.conversation_id, Role::Assistant, ""))
-    else {
-        inflight.finish(message_id);
-        return TurnResult::Invalid;
-    };
+    let second_row =
+        match db.with(|conn| messages::create(conn, spec.conversation_id, Role::Assistant, "")) {
+            Ok(row) => row,
+            Err(error) => {
+                let failure = persistence_failure(&app, message_id, &error.to_string());
+                inflight.finish(message_id);
+                return TurnResult::Failed(failure);
+            }
+        };
     app.emit(
         "message:created",
         &serde_json::json!({ "message": second_row }),
     )
     .ok();
+    if let Err(failure) = finish_completed(&app, message_id) {
+        persistence_failure(&app, second_row.id, &failure.message);
+        inflight.finish(message_id);
+        return TurnResult::Failed(failure);
+    }
     inflight.register_alias(second_row.id, &token);
 
     let mut retry = req.clone();
@@ -206,11 +334,12 @@ pub async fn run_turn(
     });
     retry.user_message = feedback;
     retry.tool_choice = ToolChoice::Required(TOOL_NAME.to_owned());
+    retry.agent.enabled = false;
 
     let (outcome, _) = stream_one(&app, &spec, second_row.id, &retry, &token).await;
     let result = match outcome {
         CallOutcome::Cancelled => TurnResult::Cancelled,
-        CallOutcome::Failed => TurnResult::Failed,
+        CallOutcome::Failed(failure) => TurnResult::Failed(failure),
         CallOutcome::Completed(completion) => {
             match completion.tool_calls.iter().find(|c| c.name == TOOL_NAME) {
                 Some(call) => match evaluate(&app, &spec, second_row.id, &call.arguments) {
@@ -221,6 +350,14 @@ pub async fn run_turn(
                     } => {
                         emit_invalid(&app, changeset_id, second_row.id, &reasons, false);
                         TurnResult::Invalid
+                    }
+                    Evaluated::Persistence(message) => {
+                        persistence_failure(&app, second_row.id, &message);
+                        TurnResult::Failed(TurnFailure {
+                            code: "persistence_error".to_owned(),
+                            message,
+                            budget: false,
+                        })
                     }
                 },
                 None => {
@@ -237,6 +374,13 @@ pub async fn run_turn(
                 }
             }
         }
+    };
+    let result = if matches!(&result, TurnResult::Failed(_) | TurnResult::Cancelled) {
+        result
+    } else if let Err(failure) = finish_completed(&app, second_row.id) {
+        TurnResult::Failed(failure)
+    } else {
+        result
     };
 
     inflight.finish(second_row.id);
@@ -255,8 +399,7 @@ async fn stream_one(
     token: &CancellationToken,
 ) -> (CallOutcome, String) {
     let db = app.state::<Db>();
-    let provider = OpenAiProvider::new(crate::constants::DEFAULT_PROVIDER_ACCOUNT);
-
+    let started = Instant::now();
     logging::audit(
         &db,
         Level::Info,
@@ -266,6 +409,7 @@ async fn stream_one(
             &serde_json::json!({
                 "conversationId": spec.conversation_id,
                 "runId": spec.run_id,
+                "provider": req.provider,
                 "model": spec.model_name,
                 "historyMessages": req.history.len(),
             })
@@ -279,22 +423,55 @@ async fn stream_one(
         buffer: String::new(),
     };
 
-    let result = tokio::select! {
-        biased;
-        _ = token.cancelled() => None,
-        result = provider.stream_chat(req, &mut sink) => Some(result),
+    let result = if req.provider == "anthropic" {
+        let provider = AnthropicProvider::new(&req.provider);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = provider.stream_chat(req, &mut sink) => Some(result),
+        }
+    } else {
+        let provider = OpenAiProvider::new(&req.provider);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = provider.stream_chat(req, &mut sink) => Some(result),
+        }
     };
 
     let final_text = sink.buffer;
-    let _ = db.with(|conn| messages::set_content(conn, message_id, &final_text));
+    if let Err(error) = db.with(|conn| messages::set_content(conn, message_id, &final_text)) {
+        let failure = persistence_failure(app, message_id, &error.to_string());
+        return (CallOutcome::Failed(failure), final_text);
+    }
 
     match result {
         None => {
+            let _ = db.with(|conn| {
+                messages::set_delivery_status(conn, message_id, DeliveryStatus::Cancelled)
+            });
             app.emit(
                 "message:complete",
                 &serde_json::json!({ "messageId": message_id, "usage": null, "stopped": true }),
             )
             .ok();
+            logging::audit(
+                &db,
+                Level::Info,
+                "chat",
+                "model call cancelled",
+                Some(
+                    &serde_json::json!({
+                        "conversationId": spec.conversation_id,
+                        "runId": spec.run_id,
+                        "provider": req.provider,
+                        "model": spec.model_name,
+                        "durationMs": started.elapsed().as_millis(),
+                        "usageAvailable": false,
+                    })
+                    .to_string(),
+                ),
+            );
             (CallOutcome::Cancelled, final_text)
         }
         Some(Ok(completion)) => {
@@ -311,19 +488,26 @@ async fn stream_one(
             let cost_usd = prices
                 .price_for(&spec.model_name)
                 .map(|price| crate::cost::cost_usd(&store_usage, &price));
-            let _ = db.with(|conn| {
+            let persisted = db.with_mut(|conn| {
+                let transaction = conn.transaction()?;
                 usage::record(
-                    conn,
+                    &transaction,
                     spec.conversation_id,
                     spec.run_id,
-                    "openai",
+                    &req.provider,
                     &spec.model_name,
                     &store_usage,
                     cost_usd,
-                )
+                )?;
+                if let (Some(run_id), Some(cost)) = (spec.run_id, cost_usd) {
+                    crate::store::runs::add_cost(&transaction, run_id, cost)?;
+                }
+                transaction.commit()?;
+                Ok(())
             });
-            if let (Some(run_id), Some(cost)) = (spec.run_id, cost_usd) {
-                let _ = db.with(|conn| crate::store::runs::add_cost(conn, run_id, cost));
+            if let Err(error) = persisted {
+                let failure = persistence_failure(app, message_id, &error.to_string());
+                return (CallOutcome::Failed(failure), final_text);
             }
             // G4: the 80 % daily warning, once per local day.
             if let Ok(settings) = db.with(crate::store::settings::get) {
@@ -356,28 +540,30 @@ async fn stream_one(
                     &serde_json::json!({
                         "conversationId": spec.conversation_id,
                         "runId": spec.run_id,
+                        "provider": req.provider,
                         "model": spec.model_name,
                         "promptTokens": usage.prompt_tokens,
                         "completionTokens": usage.completion_tokens,
                         "toolCalls": completion.tool_calls.len(),
+                        "durationMs": started.elapsed().as_millis(),
+                        "costUsd": cost_usd,
                     })
                     .to_string(),
                 ),
             );
-            app.emit(
-                "message:complete",
-                &serde_json::json!({
-                    "messageId": message_id,
-                    "usage": store_usage,
-                    "stopped": false,
-                }),
-            )
-            .ok();
             app.emit("usage:updated", &spec.conversation_id).ok();
             (CallOutcome::Completed(completion), final_text)
         }
         Some(Err(err)) => {
             let (code, message) = model_error_parts(&err);
+            let failure = TurnFailure {
+                budget: matches!(err, ModelError::Budget { .. }),
+                code: code.to_owned(),
+                message: message.clone(),
+            };
+            let _ = db.with(|conn| {
+                messages::set_delivery_status(conn, message_id, DeliveryStatus::Failed)
+            });
             logging::audit(
                 &db,
                 Level::Error,
@@ -388,6 +574,8 @@ async fn stream_one(
                         "conversationId": spec.conversation_id,
                         "runId": spec.run_id,
                         "code": code,
+                        "durationMs": started.elapsed().as_millis(),
+                        "usageAvailable": false,
                     })
                     .to_string(),
                 ),
@@ -397,7 +585,7 @@ async fn stream_one(
                 &serde_json::json!({ "messageId": message_id, "code": code, "message": message }),
             )
             .ok();
-            (CallOutcome::Failed, final_text)
+            (CallOutcome::Failed(failure), final_text)
         }
     }
 }
@@ -410,6 +598,7 @@ enum Evaluated {
         changeset_id: i64,
         reasons: Vec<String>,
     },
+    Persistence(String),
 }
 
 /// Parses the tool arguments, validates against disk, and records the
@@ -440,7 +629,10 @@ fn evaluate(app: &AppHandle, spec: &TurnSpec, message_id: i64, arguments: &str) 
         .unwrap_or_default();
 
     if all_valid {
-        let _ = db.with(|conn| cs_store::supersede_proposed(conn, spec.conversation_id));
+        if let Err(error) = db.with(|conn| cs_store::supersede_proposed(conn, spec.conversation_id))
+        {
+            return Evaluated::Persistence(error.to_string());
+        }
     }
 
     let created = db.with_mut(|conn| {
@@ -461,13 +653,12 @@ fn evaluate(app: &AppHandle, spec: &TurnSpec, message_id: i64, arguments: &str) 
     let changeset = match created {
         Ok(c) => c,
         Err(err) => {
-            return Evaluated::Invalid {
-                changeset_id: 0,
-                reasons: vec![format!("the changeset could not be recorded: {err}")],
-            }
+            return Evaluated::Persistence(err.to_string());
         }
     };
-    let _ = db.with(|conn| messages::set_changeset_id(conn, message_id, changeset.id));
+    if let Err(error) = db.with(|conn| messages::set_changeset_id(conn, message_id, changeset.id)) {
+        return Evaluated::Persistence(error.to_string());
+    }
 
     let reasons: Vec<String> = match (&validation, parse_error) {
         (_, Some(err)) => vec![err],
@@ -586,12 +777,62 @@ pub fn changeset_summaries(
     Ok(map)
 }
 
-pub fn model_error_parts(err: &ModelError) -> (&'static str, String) {
+pub fn model_error_parts(err: &ModelError) -> (String, String) {
     match err {
-        ModelError::MissingApiKey => ("missing_api_key", err.to_string()),
-        ModelError::Provider(_) => ("provider_error", err.to_string()),
-        ModelError::Transport(_) => ("transport_error", err.to_string()),
-        ModelError::Parse(_) => ("parse_error", err.to_string()),
-        ModelError::InvalidBaseUrl(_) => ("invalid_base_url", err.to_string()),
+        ModelError::MissingApiKey => ("missing_api_key".to_owned(), err.to_string()),
+        ModelError::Provider(_) => ("provider_error".to_owned(), err.to_string()),
+        ModelError::IncompleteStream => ("incomplete_stream".to_owned(), err.to_string()),
+        ModelError::Cancelled => ("cancelled".to_owned(), err.to_string()),
+        ModelError::Budget { code, message } | ModelError::AgentLimit { code, message } => {
+            (code.clone(), message.clone())
+        }
+        ModelError::Persistence(_) => ("persistence_error".to_owned(), err.to_string()),
+        ModelError::Transport(_) => ("transport_error".to_owned(), err.to_string()),
+        ModelError::Parse(_) => ("parse_error".to_owned(), err.to_string()),
+        ModelError::InvalidBaseUrl(_) => ("invalid_base_url".to_owned(), err.to_string()),
+    }
+}
+
+fn finish_completed(app: &AppHandle, message_id: i64) -> Result<(), TurnFailure> {
+    let db = app.state::<Db>();
+    if let Err(error) =
+        db.with(|conn| messages::set_delivery_status(conn, message_id, DeliveryStatus::Completed))
+    {
+        return Err(persistence_failure(app, message_id, &error.to_string()));
+    }
+    app.emit(
+        "message:complete",
+        &serde_json::json!({"messageId":message_id,"usage":null,"stopped":false}),
+    )
+    .ok();
+    Ok(())
+}
+
+fn persistence_failure(app: &AppHandle, message_id: i64, message: &str) -> TurnFailure {
+    let db = app.state::<Db>();
+    let _ = db.with(|conn| messages::set_delivery_status(conn, message_id, DeliveryStatus::Failed));
+    logging::audit(
+        &db,
+        Level::Error,
+        "chat",
+        "assistant turn persistence failed",
+        Some(
+            &serde_json::json!({
+                "messageId": message_id,
+                "code": "persistence_error",
+                "error": message,
+            })
+            .to_string(),
+        ),
+    );
+    app.emit(
+        "message:error",
+        &serde_json::json!({"messageId":message_id,"code":"persistence_error","message":message}),
+    )
+    .ok();
+    TurnFailure {
+        code: "persistence_error".to_owned(),
+        message: message.to_owned(),
+        budget: false,
     }
 }

@@ -64,6 +64,28 @@ pub fn is_denylisted(project_relative_path: &str) -> bool {
     matching_pattern(project_relative_path).is_some()
 }
 
+/// User-added deny patterns. Patterns containing `/` match the normalized
+/// project-relative path; filename-only patterns match the basename.
+pub fn matching_custom_pattern<'a>(
+    project_relative_path: &str,
+    patterns: &'a [String],
+) -> Option<&'a str> {
+    let path = project_relative_path.replace('\\', "/");
+    let filename = path.rsplit('/').next().unwrap_or(&path);
+    patterns.iter().find_map(|original| {
+        let pattern = original.trim().replace('\\', "/");
+        let target = if pattern.contains('/') {
+            path.as_str()
+        } else {
+            filename
+        };
+        (glob_match(&pattern, target)
+            || path == pattern.trim_end_matches('/')
+            || path.starts_with(&format!("{}/", pattern.trim_end_matches('/'))))
+        .then_some(original.as_str())
+    })
+}
+
 /// Config-like files whose string values get the entropy test (Phase 6 F8).
 /// Source files carry hashes and fixtures legitimately; config files carry
 /// keys, so the entropy rule is scoped to them. The connection-string and
@@ -98,6 +120,36 @@ const SECRET_MARKERS: &[(&str, bool)] = &[
 
 const ENTROPY_MIN_CHARS: usize = 20;
 const ENTROPY_THRESHOLD_BITS: f64 = 4.5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptDenial {
+    UserExcluded,
+    Secret(String),
+}
+
+/// The single security decision for any file content about to enter a model
+/// prompt, regardless of whether it came from discovery, an agent tool, an
+/// explicit selection, or repair context.
+pub fn prompt_denial(
+    path: &str,
+    content: &str,
+    excludes: &[String],
+    custom_denies: &[String],
+) -> Option<PromptDenial> {
+    if excludes.iter().any(|pattern| {
+        path == pattern.trim_end_matches('/')
+            || path.starts_with(&format!("{}/", pattern.trim_end_matches('/')))
+    }) {
+        return Some(PromptDenial::UserExcluded);
+    }
+    if let Some(pattern) = matching_pattern(path) {
+        return Some(PromptDenial::Secret(pattern.to_owned()));
+    }
+    if let Some(pattern) = matching_custom_pattern(path, custom_denies) {
+        return Some(PromptDenial::Secret(pattern.to_owned()));
+    }
+    heuristic_withhold(path, content).map(|pattern| PromptDenial::Secret(pattern.to_owned()))
+}
 
 /// The heuristic second gate (section 15: `appsettings.*.json` with a
 /// high-entropy or connection-string value). Returns the rule name.
