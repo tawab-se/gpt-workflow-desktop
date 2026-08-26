@@ -36,6 +36,7 @@ interface ProjectState {
     discoveryEnabled: boolean;
   }) => Promise<boolean>;
   archive: (id: number) => Promise<boolean>;
+  archiveMany: (ids: number[]) => Promise<boolean>;
   setActiveProjectId: (id: number | null) => void;
   saveCommands: (id: number, commands: ProjectCommand[]) => Promise<boolean>;
   /**
@@ -172,6 +173,32 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
       set({ error: ipc.describeError(e) });
       return false;
     }
+  },
+
+  // Same reversible archive as `archive`, run over every selected id — one
+  // failure still leaves the others removed rather than rolling everything
+  // back, since a bulk delete is a set of independent actions, not a
+  // transaction.
+  archiveMany: async (ids) => {
+    set({ error: null });
+    const results = await Promise.allSettled(ids.map((id) => ipc.archiveProject(id)));
+    const archivedIds = new Set(
+      ids.filter((_, i) => results[i]?.status === "fulfilled"),
+    );
+    set((s) => {
+      const projects = s.projects.filter((p) => !archivedIds.has(p.id));
+      const activeProjectId =
+        s.activeProjectId !== null && archivedIds.has(s.activeProjectId)
+          ? (projects[0]?.id ?? null)
+          : s.activeProjectId;
+      return { projects, activeProjectId };
+    });
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed && failed.status === "rejected") {
+      set({ error: ipc.describeError(failed.reason) });
+      return false;
+    }
+    return true;
   },
 
   // Fire-and-forget by design: switching projects must feel instant, and a

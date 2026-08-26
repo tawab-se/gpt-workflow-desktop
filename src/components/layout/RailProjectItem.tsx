@@ -1,5 +1,8 @@
-import { FolderOpen, MoreHorizontal, Settings2, Archive } from "lucide-react";
+import { useState } from "react";
+import { FolderOpen, MoreHorizontal, Settings2, Trash2 } from "lucide-react";
 
+import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
+import { RailRowCheckbox } from "@/components/layout/RailRowCheckbox";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -12,18 +15,27 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useIsTruncated } from "@/hooks/useIsTruncated";
 import * as ipc from "@/lib/ipc";
 import type { Project } from "@/store/useProjectStore";
 import { useProjectStore } from "@/store/useProjectStore";
 import { cn } from "@/lib/utils";
 
 /**
- * One project row: name, and the root path in mono truncated from the left so
- * the leaf directory — the part that identifies the project — stays visible.
+ * One project row: name, and the root path in mono, truncated with a single
+ * trailing ellipsis as the rail narrows — plain, predictable, and never
+ * ambiguous about where text was cut.
  *
  * The `…` menu's three items are Phase 1's: Settings opens the settings
- * sheet, Open folder calls the Rust-side opener, Archive confirms then
- * removes the project from the rail.
+ * sheet, Open folder calls the Rust-side opener, Delete confirms then
+ * removes the project from the rail. "Delete" archives the project rather
+ * than dropping its row — reversible by design, like every destructive
+ * action in this app — but reads to the user as the delete it visibly is.
+ *
+ * Bulk selection (checkbox on hover, or always once any row in the section
+ * is checked) layers on top without touching the click-to-open behavior:
+ * checking a row never fires `onSelect`, and the checkbox itself stops its
+ * click from bubbling to the row.
  */
 interface RailProjectItemProps {
   project: Project;
@@ -31,7 +43,11 @@ interface RailProjectItemProps {
   collapsed: boolean;
   onSelect: (id: number) => void;
   onOpenSettings: (project: Project) => void;
+  selectionMode: boolean;
+  checked: boolean;
+  onToggleChecked: (id: number, checked: boolean) => void;
 }
+
 
 export function RailProjectItem({
   project,
@@ -39,15 +55,20 @@ export function RailProjectItem({
   collapsed,
   onSelect,
   onOpenSettings,
+  selectionMode,
+  checked,
+  onToggleChecked,
 }: RailProjectItemProps) {
   const initial = project.name.trim().charAt(0).toUpperCase() || "?";
+  const { ref: nameRef, isTruncated: nameTruncated } = useIsTruncated<HTMLSpanElement>();
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
-  async function handleArchive() {
-    const confirmed = window.confirm(
-      `Archive "${project.name}"? It will be hidden from the rail.`,
-    );
-    if (!confirmed) return;
+  async function handleDelete() {
+    setDeleting(true);
     await useProjectStore.getState().archive(project.id);
+    setDeleting(false);
+    setConfirmingDelete(false);
   }
 
   if (collapsed) {
@@ -75,38 +96,63 @@ export function RailProjectItem({
   return (
     <div
       className={cn(
-        "group relative flex h-8 items-center gap-2 rounded-md pr-1 pl-2 transition-colors duration-100",
-        active ? "bg-muted" : "hover:bg-muted",
+        "group relative flex w-full min-w-0 items-center gap-2 rounded-md border py-2 pr-1 pl-3 transition-colors duration-100",
+        active
+          ? "bg-primary/10 border-primary/30"
+          : "border-border/60 hover:bg-muted hover:border-border",
       )}
     >
       {active && (
-        <span className="bg-primary absolute top-1 bottom-1 -left-1 w-0.5 rounded-full" />
+        <span className="bg-primary absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full" />
+      )}
+      {selectionMode && (
+        <RailRowCheckbox
+          checked={checked}
+          onChange={(next) => onToggleChecked(project.id, next)}
+          label={`Select ${project.name}`}
+        />
       )}
       <button
         type="button"
         onClick={() => onSelect(project.id)}
-        className="min-w-0 flex-1 text-left"
+        className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left"
       >
-        <span
-          className={cn(
-            "block truncate text-ui",
-            active ? "text-foreground" : "text-muted-foreground",
-          )}
-        >
-          {project.name}
-        </span>
-        <span
-          dir="rtl"
-          className="text-muted-foreground block truncate font-mono text-[11px]"
-        >
+        {nameTruncated ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                ref={nameRef}
+                className={cn(
+                  active ? "text-foreground" : "text-muted-foreground",
+                  "block min-w-0 truncate text-ui font-medium",
+                )}
+              >
+                {project.name}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="top">{project.name}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <span
+            ref={nameRef}
+            className={cn(
+              active ? "text-foreground" : "text-muted-foreground",
+              "block min-w-0 truncate text-ui font-medium",
+            )}
+          >
+            {project.name}
+          </span>
+        )}
+        <span className="text-muted-foreground/80 block min-w-0 truncate font-mono text-[11px]">
           {project.rootPath}
         </span>
       </button>
 
+      {!selectionMode && (
       <DropdownMenu>
         <DropdownMenuTrigger
           aria-label={`${project.name} actions`}
-          className="text-muted-foreground hover:text-foreground grid size-6 shrink-0 place-items-center rounded-sm opacity-0 transition-opacity group-hover:opacity-100 data-[state=open]:opacity-100"
+          className="text-muted-foreground hover:text-foreground grid size-6 shrink-0 cursor-pointer place-items-center self-start rounded-sm opacity-0 transition-opacity group-hover:opacity-100 data-[state=open]:opacity-100"
         >
           <MoreHorizontal className="size-4" strokeWidth={1.5} />
         </DropdownMenuTrigger>
@@ -120,12 +166,25 @@ export function RailProjectItem({
             Open folder
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => void handleArchive()}>
-            <Archive strokeWidth={1.5} />
-            Archive
+          <DropdownMenuItem
+            className="text-destructive focus:text-destructive"
+            onSelect={() => setConfirmingDelete(true)}
+          >
+            <Trash2 strokeWidth={1.5} />
+            Delete
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      )}
+
+      <ConfirmDeleteDialog
+        open={confirmingDelete}
+        title="Delete this project?"
+        description="It will be removed from the rail. This won't delete anything on disk."
+        busy={deleting}
+        onCancel={() => setConfirmingDelete(false)}
+        onConfirm={() => void handleDelete()}
+      />
     </div>
   );
 }

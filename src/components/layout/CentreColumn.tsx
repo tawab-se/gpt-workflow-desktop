@@ -97,13 +97,11 @@ export function CentreColumn() {
       </div>
 
       <Composer
-        model={settings?.model ?? ""}
         projectId={project.id}
         conversationId={activeConversationId}
         discoveryEnabled={project.discoveryEnabled}
         isStreaming={streamingMessageId !== null}
         disabledReason={disabledReason}
-        maxRepairAttempts={settings?.guards.maxRepairAttempts}
         onSend={(content, attachedPaths) => void send(project.id, content, attachedPaths)}
         onStop={() => void cancel()}
       />

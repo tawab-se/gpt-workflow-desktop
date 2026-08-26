@@ -37,6 +37,9 @@ interface ChatState {
   dismissError: () => void;
   selectConversation: (id: number) => Promise<void>;
   newConversation: (projectId: number) => Promise<Conversation | null>;
+  renameConversation: (id: number, title: string) => Promise<boolean>;
+  deleteConversation: (id: number) => Promise<boolean>;
+  deleteManyConversations: (ids: number[]) => Promise<boolean>;
   send: (projectId: number, content: string, attachedPaths?: string[]) => Promise<void>;
   cancel: () => Promise<void>;
   clear: () => void;
@@ -203,6 +206,72 @@ export const useChatStore = create<ChatState>()((set, get) => {
         set({ error: ipc.describeError(e) });
         return null;
       }
+    },
+
+    renameConversation: async (id, title) => {
+      const trimmed = title.trim();
+      if (!trimmed) return false;
+      set({ error: null });
+      try {
+        await ipc.renameConversation(id, trimmed);
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === id ? { ...c, title: trimmed } : c,
+          ),
+        }));
+        return true;
+      } catch (e) {
+        set({ error: ipc.describeError(e) });
+        return false;
+      }
+    },
+
+    // "Delete" archives the row rather than dropping it, matching every
+    // other destructive action in this app — reversible by design, never a
+    // hard delete a user cannot walk back.
+    deleteConversation: async (id) => {
+      set({ error: null });
+      try {
+        await ipc.archiveConversation(id);
+        set((s) => ({
+          conversations: s.conversations.filter((c) => c.id !== id),
+          ...(s.activeConversationId === id
+            ? { activeConversationId: null, messages: [], streamingMessageId: null, usage: null }
+            : {}),
+        }));
+        return true;
+      } catch (e) {
+        set({ error: ipc.describeError(e) });
+        return false;
+      }
+    },
+
+    // Same reversible archive as `deleteConversation`, run over every
+    // selected id — one failure still leaves the others removed rather than
+    // rolling everything back, since a bulk delete is a set of independent
+    // actions, not a transaction.
+    deleteManyConversations: async (ids) => {
+      set({ error: null });
+      const results = await Promise.allSettled(ids.map((id) => ipc.archiveConversation(id)));
+      const deletedIds = new Set(
+        ids.filter((_, i) => results[i]?.status === "fulfilled"),
+      );
+      set((s) => {
+        const conversations = s.conversations.filter((c) => !deletedIds.has(c.id));
+        const activeConversationId =
+          s.activeConversationId !== null && deletedIds.has(s.activeConversationId)
+            ? null
+            : s.activeConversationId;
+        return activeConversationId === s.activeConversationId
+          ? { conversations }
+          : { conversations, activeConversationId, messages: [], streamingMessageId: null, usage: null };
+      });
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed && failed.status === "rejected") {
+        set({ error: ipc.describeError(failed.reason) });
+        return false;
+      }
+      return true;
     },
 
     send: async (projectId, content, attachedPaths = []) => {

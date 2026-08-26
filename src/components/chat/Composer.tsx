@@ -1,63 +1,56 @@
 import { useState } from "react";
 import type { KeyboardEvent } from "react";
-import { Paperclip, Send, ShieldAlert, Square, Wallet, X } from "lucide-react";
+import { Mic, Paperclip, Plus, Send, ShieldAlert, Square, Wallet, X } from "lucide-react";
 
 import { AttachFilesDialog } from "@/components/chat/AttachFilesDialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { MAX_REPAIR_ATTEMPTS } from "@/lib/constants";
-import { formatCostTotal, formatUsd } from "@/lib/cost";
+import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
+import { formatUsd } from "@/lib/cost";
+import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/useChatStore";
 import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 
 /**
- * §20: multi-line input, send on Ctrl+Enter, an attempt-limit indicator, a
- * live cost readout (decision D13). Ctrl+Enter sends; Shift+Enter and plain
- * Enter insert a newline.
+ * §20: multi-line input. Plain Enter sends, Shift+Enter (or Ctrl/Cmd+Enter)
+ * inserts a newline — the common chat-app convention.
  *
- * Attachments (UX change U5): the paperclip and `@` open a picker; chosen
- * files show as chips and go with this message only. The draft and the
- * attachments feed `useContextStore`, so the Files tab and the token readout
- * show what will be sent before it is sent (§17).
+ * Attachments (UX change U5): the plus icon inside the input and `@` open a
+ * picker; chosen files show as chips and go with this message only. The
+ * draft and the attachments feed `useContextStore`, so the Files tab shows
+ * what will be sent before it is sent (§17). Model, repair-attempt limit,
+ * and the live file/cost readout that used to sit below the input now live
+ * only in Settings and the Files tab — this composer stays just the input.
  */
 interface ComposerProps {
-  model: string;
   projectId: number;
   conversationId: number | null;
   discoveryEnabled: boolean;
   isStreaming: boolean;
   disabledReason: string | null;
-  maxRepairAttempts?: number;
   onSend: (content: string, attachedPaths: string[]) => void;
   onStop: () => void;
 }
 
 export function Composer({
-  model,
   projectId,
   conversationId,
   discoveryEnabled,
   isStreaming,
   disabledReason,
-  maxRepairAttempts = MAX_REPAIR_ATTEMPTS,
   onSend,
   onStop,
 }: ComposerProps) {
   const [value, setValue] = useState("");
   const [attachOpen, setAttachOpen] = useState(false);
-  const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const setPanelTab = useLayoutStore((s) => s.setPanelTab);
   const setDraft = useContextStore((s) => s.setDraft);
   const attachments = useContextStore((s) => s.attachments);
   const addAttachments = useContextStore((s) => s.addAttachments);
   const removeAttachment = useContextStore((s) => s.removeAttachment);
   const clearAttachments = useContextStore((s) => s.clearAttachments);
-  const preview = useContextStore((s) => s.preview);
-  const previewing = useContextStore((s) => s.previewing);
   const unavailable = useContextStore((s) => s.unavailable);
-  const usage = useChatStore((s) => s.usage);
   const budgetWarning = useChatStore((s) => s.budgetWarning);
   const dismissBudgetWarning = useChatStore((s) => s.dismissBudgetWarning);
   const chatError = useChatStore((s) => s.error);
@@ -65,6 +58,7 @@ export function Composer({
 
   const disabled = disabledReason !== null;
   const canSend = !disabled && !isStreaming && value.trim().length > 0;
+  const speech = useSpeechRecognition();
 
   function handleChange(next: string) {
     setValue(next);
@@ -73,10 +67,19 @@ export function Composer({
 
   function handleSend() {
     if (!canSend) return;
+    if (speech.listening) speech.stop();
     onSend(value.trim(), attachments);
     setValue("");
     clearAttachments();
     setDraft(projectId, conversationId, "");
+  }
+
+  function toggleDictation() {
+    if (speech.listening) {
+      speech.stop();
+      return;
+    }
+    speech.start(value, handleChange);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -91,14 +94,10 @@ export function Composer({
       return;
     }
     if (event.key !== "Enter") return;
-    if (event.ctrlKey || event.metaKey) {
-      event.preventDefault();
-      handleSend();
-    }
-    // Shift+Enter and plain Enter fall through and insert a newline.
+    if (event.shiftKey) return; // Shift+Enter falls through and inserts a newline.
+    event.preventDefault();
+    handleSend();
   }
-
-  const includedCount = preview?.rows.filter((r) => r.included).length ?? 0;
 
   return (
     <div className="border-border shrink-0 border-t p-3">
@@ -125,6 +124,15 @@ export function Composer({
             <button type="button" onClick={dismissError} aria-label="Dismiss error" className="shrink-0">
               <X className="size-3.5" strokeWidth={1.5} />
             </button>
+          </div>
+        )}
+
+        {speech.error && (
+          <div
+            role="alert"
+            className="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui"
+          >
+            <span className="min-w-0 flex-1 break-words">{speech.error}</span>
           </div>
         )}
 
@@ -163,67 +171,58 @@ export function Composer({
           </ul>
         )}
 
-        <Textarea
-          value={value}
-          onChange={(e) => handleChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          disabled={disabled}
-          rows={3}
-          placeholder={
-            disabledReason ??
-            (discoveryEnabled
-              ? "Ask for a change… (Ctrl+Enter to send, @ to attach a file)"
-              : "Ask for a change… (@ or the paperclip to attach the files to send)")
-          }
-          aria-label="Message"
-        />
-
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-muted-foreground hover:text-foreground h-7 px-2"
-              disabled={disabled}
-              onClick={() => setAttachOpen(true)}
-              title="Attach files to this message"
-            >
-              <Paperclip className="size-3.5" strokeWidth={1.5} />
-              Attach
-            </Button>
-            <button
-              type="button"
-              onClick={() => openAppSettings("provider")}
-              className="text-muted-foreground hover:text-foreground truncate font-mono text-[11px]"
-              title="Open Settings"
-            >
-              {model || "no model set"}
-            </button>
-            <Badge variant="default" title="Maximum automatic repair attempts">
-              {maxRepairAttempts} repair max
-            </Badge>
-            {preview && (
-              <button
-                type="button"
-                onClick={() => setPanelTab("files")}
-                className="text-muted-foreground hover:text-foreground font-mono text-[11px]"
-                title="Context that will be sent — open the Files tab"
-              >
-                {previewing
-                  ? "…"
-                  : `${includedCount} file${includedCount === 1 ? "" : "s"} · ~${preview.totalTokens.toLocaleString()} tokens`}
-              </button>
+        <div className="relative">
+          <Textarea
+            value={value}
+            onChange={(e) => handleChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={disabled}
+            rows={3}
+            className="pb-9"
+            placeholder={
+              disabledReason ??
+              (discoveryEnabled
+                ? "Ask for a change… (Enter to send, Shift+Enter for a new line, @ to attach a file)"
+                : "Ask for a change… (@ or the + to attach the files to send)")
+            }
+            aria-label="Message"
+          />
+          <Button
+            size="icon"
+            variant="ghost"
+            className="text-muted-foreground hover:text-foreground absolute bottom-2 left-2 size-6 rounded-full"
+            disabled={disabled}
+            onClick={() => setAttachOpen(true)}
+            aria-label="Attach files to this message"
+            title="Attach files to this message"
+          >
+            <Plus className="size-4" strokeWidth={1.5} />
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            className={cn(
+              "absolute bottom-2 left-9 size-6 rounded-full",
+              speech.listening
+                ? "text-destructive hover:text-destructive animate-pulse"
+                : "text-muted-foreground hover:text-foreground",
             )}
-            {usage && (
-              <span
-                className="text-muted-foreground font-mono text-[11px]"
-                title={`This conversation: ${formatCostTotal(usage.conversation)} · today: ${formatCostTotal(usage.today)} · this project all time: ${formatCostTotal(usage.project)}`}
-              >
-                {formatCostTotal(usage.conversation)}
-              </span>
-            )}
-          </div>
+            disabled={disabled || !speech.supported}
+            onClick={toggleDictation}
+            aria-label={speech.listening ? "Stop voice input" : "Start voice input"}
+            title={
+              speech.supported
+                ? speech.listening
+                  ? "Stop voice input"
+                  : "Dictate — speak and it types as you talk"
+                : "Voice input isn't supported in this browser"
+            }
+          >
+            <Mic className="size-4" strokeWidth={1.5} />
+          </Button>
+        </div>
 
+        <div className="flex items-center justify-end gap-2">
           {isStreaming ? (
             <Button size="sm" variant="outline" onClick={onStop}>
               <Square className="size-3.5" strokeWidth={1.5} />
