@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Archive,
   Check,
   ChevronsUpDown,
   FolderPlus,
-  MessageSquarePlus,
+  Plus,
   Settings2,
-  Archive,
   ArchiveRestore,
   Search,
+  Trash2,
 } from "lucide-react";
 
 import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
@@ -24,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useChatStore } from "@/store/useChatStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useActiveProject, useProjectStore } from "@/store/useProjectStore";
@@ -53,6 +55,7 @@ export function Rail() {
   const loadConversations = useChatStore((s) => s.loadConversations);
   const selectConversation = useChatStore((s) => s.selectConversation);
   const newConversation = useChatStore((s) => s.newConversation);
+  const archiveManyConversations = useChatStore((s) => s.archiveManyConversations);
   const deleteManyConversations = useChatStore((s) => s.deleteManyConversations);
   const restoreConversation = useChatStore((s) => s.restoreConversation);
 
@@ -60,6 +63,7 @@ export function Rail() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState("");
 
@@ -97,6 +101,14 @@ export function Rail() {
     setSelectMode(false);
   }
 
+  async function archiveSelected() {
+    setArchiving(true);
+    await archiveManyConversations(Array.from(selectedIds));
+    setArchiving(false);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  }
+
   if (collapsed) {
     return <UtilityRail />;
   }
@@ -105,6 +117,15 @@ export function Rail() {
     <div className="bg-sidebar flex h-full min-w-0 overflow-hidden">
       <UtilityRail />
       <nav className="flex min-w-0 flex-1 flex-col overflow-hidden px-2 py-2" aria-label="Conversations">
+        <Button
+          variant="ghost"
+          className="text-muted-foreground hover:text-foreground h-8 w-full justify-start px-2 text-ui font-normal"
+          disabled={importing}
+          onClick={() => void importProject()}
+        >
+          <FolderPlus className="size-3.5" strokeWidth={1.5} /> {importing ? "Opening…" : "Add project"}
+        </Button>
+
         <ProjectSwitcher
           projects={projects}
           archivedProjects={archivedProjects}
@@ -117,18 +138,22 @@ export function Rail() {
           onSettings={() => project && openProjectSettings(project.id)}
         />
 
-        <Button
-          variant="ghost"
-          className="text-foreground hover:bg-hover-surface mt-1 h-9 w-full justify-start px-2.5 text-ui font-medium"
-          disabled={!project}
-          onClick={() => project && void newConversation(project.id)}
-        >
-          <MessageSquarePlus className="size-4" strokeWidth={1.5} />
-          New chat
-        </Button>
-
         <div className="mt-3 mb-1 flex h-7 items-center px-2">
           <span className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">Chats</span>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="New chat"
+                disabled={!project}
+                onClick={() => project && void newConversation(project.id)}
+                className="text-muted-foreground hover:text-foreground hover:bg-hover-surface ml-2 grid size-5 cursor-pointer place-items-center rounded-sm transition-colors disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Plus className="size-3.5" strokeWidth={1.5} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right">New chat</TooltipContent>
+          </Tooltip>
           {conversations.length > 0 && (
             <button
               type="button"
@@ -136,7 +161,7 @@ export function Rail() {
                 setSelectMode((value) => !value);
                 setSelectedIds(new Set());
               }}
-              className="text-muted-foreground hover:text-foreground ml-auto text-[11px]"
+              className="text-muted-foreground hover:text-foreground ml-auto cursor-pointer text-[11px]"
             >
               {selectMode ? "Done" : "Select"}
             </button>
@@ -157,9 +182,23 @@ export function Rail() {
         )}
 
         {selectMode && selectedIds.size > 0 && (
-          <button type="button" onClick={() => setConfirmingDelete(true)} className="text-destructive hover:bg-destructive/10 mb-1 flex h-8 items-center gap-2 rounded-md px-2 text-ui">
-            <Archive className="size-3.5" strokeWidth={1.5} /> Archive {selectedIds.size} selected
-          </button>
+          <div className="mb-1 flex items-center gap-1">
+            <button
+              type="button"
+              disabled={archiving}
+              onClick={() => void archiveSelected()}
+              className="text-muted-foreground hover:text-foreground hover:bg-hover-surface flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Archive className="size-3.5" strokeWidth={1.5} /> Archive {selectedIds.size}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(true)}
+              className="text-destructive hover:bg-destructive/10 flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui"
+            >
+              <Trash2 className="size-3.5" strokeWidth={1.5} /> Delete {selectedIds.size}
+            </button>
+          </div>
         )}
 
         <ScrollArea className="min-h-0 min-w-0 flex-1">
@@ -190,39 +229,54 @@ export function Rail() {
           </div>
         </ScrollArea>
 
-      {project && archivedConversations.length > 0 && (
-        <div className="border-border border-t pt-1">
-          <button
-            type="button"
-            onClick={() => setShowArchived((value) => !value)}
-            className="text-muted-foreground hover:text-foreground flex h-8 w-full items-center gap-2 px-2 text-ui"
-            aria-expanded={showArchived}
-          >
-            <ArchiveRestore className="size-3.5" /> Archived ({archivedConversations.length})
-          </button>
-          {showArchived && (
-            <ul className="max-h-32 overflow-auto pb-1">
-              {archivedConversations.map((conversation) => (
-                <li key={conversation.id} className="flex items-center gap-2 px-2 py-1 text-ui">
-                  <span className="min-w-0 flex-1 truncate">{conversation.title}</span>
-                  <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={() => void restoreConversation(conversation.id)}>Restore</Button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+        {project && archivedConversations.length > 0 && (
+          <div className="border-border border-t pt-1">
+            <button
+              type="button"
+              onClick={() => setShowArchived((value) => !value)}
+              className="text-muted-foreground hover:text-foreground flex h-8 w-full cursor-pointer items-center gap-2 px-2 text-ui"
+              aria-expanded={showArchived}
+            >
+              <ArchiveRestore className="size-3.5" strokeWidth={1.5} /> Archived ({archivedConversations.length})
+            </button>
+            {showArchived && (
+              <ul className="max-h-32 overflow-auto pb-1">
+                {archivedConversations.map((conversation) => (
+                  <li key={conversation.id} className="flex items-center gap-2 px-2 py-1 text-ui">
+                    <span className="min-w-0 flex-1 truncate">{conversation.title}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1.5"
+                      onClick={() => void restoreConversation(conversation.id)}
+                    >
+                      Restore
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {lastArchivedConversation && (
+          <div role="status" className="border-border flex items-center gap-2 border-t px-2 py-1.5 text-ui">
+            <span className="min-w-0 flex-1 truncate">Archived {lastArchivedConversation.title}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-1.5"
+              onClick={() => void restoreConversation(lastArchivedConversation.id)}
+            >
+              Undo
+            </Button>
+          </div>
+        )}
 
       {conversationError && (
         <div role="alert" className="text-destructive px-2 py-1 text-ui">
           <p>{conversationError}</p>
           {project && <button className="mt-1 underline" onClick={() => void loadConversations(project.id)}>Try again</button>}
-        </div>
-      )}
-      {lastArchivedConversation && (
-        <div role="status" className="border-border flex items-center gap-2 border-t px-2 py-1.5 text-ui">
-          <span className="min-w-0 flex-1 truncate">Archived {lastArchivedConversation.title}</span>
-          <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={() => void restoreConversation(lastArchivedConversation.id)}>Undo</Button>
         </div>
       )}
 
@@ -238,16 +292,10 @@ export function Rail() {
         </div>
       )}
 
-        <div className="border-border mt-1 flex items-center border-t pt-1">
-          <Button variant="ghost" className="text-muted-foreground hover:text-foreground h-8 flex-1 justify-start px-2 text-ui font-normal" disabled={importing} onClick={() => void importProject()}>
-            <FolderPlus className="size-3.5" strokeWidth={1.5} /> {importing ? "Opening…" : "Add project"}
-          </Button>
-        </div>
-
         <ConfirmDeleteDialog
           open={confirmingDelete}
-          title={`Archive ${selectedIds.size} conversation${selectedIds.size === 1 ? "" : "s"}?`}
-          description="They will leave the recent list and can be restored from Archived."
+          title={`Delete ${selectedIds.size} conversation${selectedIds.size === 1 ? "" : "s"}?`}
+          description="This cannot be undone — every message in the selected chats is permanently deleted."
           busy={deleting}
           onCancel={() => setConfirmingDelete(false)}
           onConfirm={() => void deleteSelected()}

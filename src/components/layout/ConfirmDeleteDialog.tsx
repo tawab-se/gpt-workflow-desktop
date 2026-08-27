@@ -1,4 +1,4 @@
-import { Archive, Loader2 } from "lucide-react";
+import { Loader2, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +22,8 @@ interface ConfirmDeleteDialogProps {
   open: boolean;
   title: string;
   description: string;
+  /** Label on the destructive confirm button. Defaults to "Delete". */
+  confirmLabel?: string;
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -31,6 +33,7 @@ export function ConfirmDeleteDialog({
   open,
   title,
   description,
+  confirmLabel = "Delete",
   busy = false,
   onCancel,
   onConfirm,
@@ -51,9 +54,9 @@ export function ConfirmDeleteDialog({
             {busy ? (
               <Loader2 className="size-4 animate-spin" strokeWidth={1.5} />
             ) : (
-              <Archive className="size-4" strokeWidth={1.5} />
+              <Trash2 className="size-4" strokeWidth={1.5} />
             )}
-            Archive
+            {confirmLabel}
           </Button>
         </DialogFooter>
       </DialogContent>

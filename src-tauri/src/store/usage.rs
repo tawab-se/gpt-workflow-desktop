@@ -178,6 +178,80 @@ pub fn local_today(conn: &Connection) -> Result<String, StoreError> {
         .map_err(Into::into)
 }
 
+/// The Usage screen's top-level figures — project-scoped, not tied to any
+/// open conversation, since Usage is a standalone rail destination (unlike
+/// `UsageSummary`, which exists to answer "what did *this chat* cost").
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUsage {
+    /// Today, local time, every project — what the daily budget guard checks.
+    pub today: CostTotal,
+    /// All time, this project.
+    pub project: CostTotal,
+}
+
+/// The two Usage-screen totals for one project: today's spend (global, the
+/// same figure the daily budget guard checks) and this project's all-time
+/// spend.
+pub fn project_usage(conn: &Connection, project_id: i64) -> Result<ProjectUsage, StoreError> {
+    Ok(ProjectUsage {
+        today: cost_total_today(conn)?,
+        project: cost_total(
+            conn,
+            "SELECT COALESCE(SUM(u.cost_usd), 0), SUM(u.cost_usd IS NULL), COUNT(*)
+             FROM usage_events u JOIN conversations c ON c.id = u.conversation_id
+             WHERE c.project_id = ?1",
+            params![project_id],
+        )?,
+    })
+}
+
+/// One model's share of a cost breakdown — the Usage screen's per-model
+/// table. `unpriced_calls` and `calls` follow the same "label, never sum
+/// silently" rule as `CostTotal` (G7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCost {
+    pub model: String,
+    pub usd: f64,
+    pub unpriced_calls: i64,
+    pub calls: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+}
+
+/// Cost grouped by model, all time, for one project — the Usage screen's
+/// breakdown table. Ordered by spend, highest first, so the model actually
+/// driving the bill is always the first row.
+pub fn cost_by_model_for_project(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Vec<ModelCost>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT u.model,
+                COALESCE(SUM(u.cost_usd), 0),
+                SUM(u.cost_usd IS NULL),
+                COUNT(*),
+                COALESCE(SUM(u.prompt_tokens), 0),
+                COALESCE(SUM(u.completion_tokens), 0)
+         FROM usage_events u JOIN conversations c ON c.id = u.conversation_id
+         WHERE c.project_id = ?1
+         GROUP BY u.model
+         ORDER BY 2 DESC",
+    )?;
+    let rows = stmt.query_map(params![project_id], |row| {
+        Ok(ModelCost {
+            model: row.get(0)?,
+            usd: row.get(1)?,
+            unpriced_calls: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            calls: row.get(3)?,
+            prompt_tokens: row.get(4)?,
+            completion_tokens: row.get(5)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 fn cost_total<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,

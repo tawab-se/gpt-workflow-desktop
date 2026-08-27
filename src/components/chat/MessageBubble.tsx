@@ -1,7 +1,7 @@
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
 
-import type { ChatMessage } from "@/lib/ipc";
+import type { AttachmentMeta, ChatMessage } from "@/lib/ipc";
 import { ChangesetCard } from "@/components/chat/ChangesetCard";
 import { StreamingMessage } from "@/components/chat/StreamingMessage";
 import { ToolResultMessage } from "@/components/chat/ToolResultMessage";
@@ -25,8 +25,14 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming 
   if (message.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="bg-muted text-foreground max-w-[82%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
-          {message.content}
+        <div className="max-w-[82%] space-y-2">
+          {message.localPreviewUrls && message.localPreviewUrls.length > 0 && (
+            <ImageThumbnails urls={message.localPreviewUrls} />
+          )}
+          {!message.localPreviewUrls && <MessageAttachments messageId={message.id} />}
+          <div className="bg-muted text-foreground rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+            {message.content}
+          </div>
         </div>
       </div>
     );
@@ -81,3 +87,70 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming 
     </p>
   );
 });
+
+function ImageThumbnails({ urls }: { urls: string[] }) {
+  return (
+    <ul className="flex flex-wrap justify-end gap-1.5" aria-label="Attached images">
+      {urls.map((url, index) => (
+        <li key={index}>
+          <img src={url} alt="Attached" className="border-border size-24 rounded-md border object-cover" />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * A message loaded from history (not just sent this session) only has
+ * attachment metadata (id, mime type, size) until asked — the bytes are
+ * fetched on demand, one call per attachment, the first time this row
+ * renders, rather than the transcript load fetching every image up front.
+ */
+function MessageAttachments({ messageId }: { messageId: number }) {
+  const [metas, setMetas] = useState<AttachmentMeta[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ipc.listMessageAttachments(messageId).then((rows) => {
+      if (!cancelled) setMetas(rows);
+    }).catch(() => {
+      if (!cancelled) setMetas([]);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [messageId]);
+
+  if (!metas || metas.length === 0) return null;
+
+  return (
+    <ul className="flex flex-wrap justify-end gap-1.5" aria-label="Attached images">
+      {metas.map((meta) => (
+        <AttachmentThumbnail key={meta.id} attachmentId={meta.id} />
+      ))}
+    </ul>
+  );
+}
+
+function AttachmentThumbnail({ attachmentId }: { attachmentId: number }) {
+  const [url, setUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ipc.getAttachmentData(attachmentId).then((data) => {
+      if (!cancelled && data) setUrl(`data:${data.mimeType};base64,${data.dataBase64}`);
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentId]);
+
+  if (!url) {
+    return <li className="border-border bg-muted size-24 animate-pulse rounded-md border" />;
+  }
+  return (
+    <li>
+      <img src={url} alt="Attached" className="border-border size-24 rounded-md border object-cover" />
+    </li>
+  );
+}

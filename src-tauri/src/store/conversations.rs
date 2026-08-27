@@ -65,6 +65,16 @@ pub fn archive(conn: &Connection, id: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// A genuine, permanent removal — unlike `archive`, this cannot be undone.
+/// Conversations are the one exception to this app's "archive, never
+/// delete" default: a project can only ever be archived, but a chat the
+/// user no longer wants can be deleted outright. Every dependent row
+/// (messages, attachments, context selections, changesets, agent tool
+/// calls) cascades away with it via `ON DELETE CASCADE`.
+pub fn delete(conn: &Connection, id: i64) -> Result<bool, StoreError> {
+    Ok(conn.execute("DELETE FROM conversations WHERE id = ?1", params![id])? > 0)
+}
+
 pub fn restore(conn: &Connection, id: i64, project_id: i64) -> Result<bool, StoreError> {
     Ok(conn.execute(
         "UPDATE conversations SET archived = 0 WHERE id = ?1 AND project_id = ?2",

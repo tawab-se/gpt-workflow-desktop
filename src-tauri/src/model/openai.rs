@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use base64::Engine;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -177,20 +178,11 @@ async fn consume_stream(
 
 fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
     let mut messages = Vec::with_capacity(req.history.len() + 2);
-    messages.push(WireMessage {
-        role: "system",
-        content: req.system_prompt.clone(),
-    });
+    messages.push(text_message("system", req.system_prompt.clone()));
     for m in &req.history {
-        messages.push(WireMessage {
-            role: role_wire_name(m.role),
-            content: m.content.clone(),
-        });
+        messages.push(text_message(role_wire_name(m.role), m.content.clone()));
     }
-    messages.push(WireMessage {
-        role: "user",
-        content: req.user_message.clone(),
-    });
+    messages.push(user_message(req));
 
     let tools: Vec<WireTool> = req
         .tools
@@ -290,7 +282,46 @@ struct ChatCompletionRequest {
 #[derive(Debug, Serialize)]
 struct WireMessage {
     role: &'static str,
-    content: String,
+    /// A plain string for every text-only turn; an array of content blocks
+    /// only for the current user turn when it carries an image — Chat
+    /// Completions accepts either shape for `content` interchangeably.
+    content: serde_json::Value,
+}
+
+fn text_message(role: &'static str, content: String) -> WireMessage {
+    WireMessage {
+        role,
+        content: serde_json::Value::String(content),
+    }
+}
+
+/// The current user turn, as a plain string when there are no images, or as
+/// an array of `{type: "text"}` / `{type: "image_url"}` blocks when there
+/// are — the OpenAI Chat Completions vision format.
+fn user_message(req: &ChatRequest) -> WireMessage {
+    if req.user_images.is_empty() {
+        return text_message("user", req.user_message.clone());
+    }
+    let mut blocks = vec![serde_json::json!({
+        "type": "text",
+        "text": req.user_message,
+    })];
+    for image in &req.user_images {
+        blocks.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:{};base64,{}",
+                    image.mime_type,
+                    base64::engine::general_purpose::STANDARD.encode(&image.data),
+                ),
+            },
+        }));
+    }
+    WireMessage {
+        role: "user",
+        content: serde_json::Value::Array(blocks),
+    }
 }
 
 #[derive(Debug, Serialize)]

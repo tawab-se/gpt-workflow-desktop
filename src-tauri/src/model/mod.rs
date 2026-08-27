@@ -86,6 +86,19 @@ pub enum ToolChoice {
     Required(String),
 }
 
+/// One image sent alongside the current user message — a design screenshot,
+/// a mockup, anything the user wants the model to look at rather than
+/// describe. Only ever attached to the *current* turn (never replayed into
+/// `history` as an image) — keeping the history a plain-text list is what
+/// lets every existing provider transport keep treating it as a `String`.
+#[derive(Debug, Clone)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    /// Raw bytes, not yet base64-encoded — each transport encodes at the
+    /// point it builds its own wire format.
+    pub data: Vec<u8>,
+}
+
 /// A fully assembled request, per section 16's prompt order: base system
 /// prompt, project instructions, changeset guidance, resolved context,
 /// history, current user message. `prompt::system_prompt` builds the first
@@ -98,6 +111,9 @@ pub struct ChatRequest {
     pub system_prompt: String,
     pub history: Vec<HistoryMessage>,
     pub user_message: String,
+    /// Images attached to this turn only (see `ImageAttachment`). Empty for
+    /// almost every request.
+    pub user_images: Vec<ImageAttachment>,
     /// Empty means "no tools" and the wire request omits the field.
     pub tools: Vec<ToolSpec>,
     pub tool_choice: ToolChoice,

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use base64::Engine;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -349,8 +350,29 @@ pub fn initial_messages(req: &ChatRequest) -> Vec<Value> {
         };
         messages.push(json!({"role":role,"content":message.content}));
     }
-    messages.push(json!({"role":"user","content":req.user_message}));
+    messages.push(user_message(req));
     messages
+}
+
+/// The current user turn, as a plain string when there are no images, or as
+/// an array of `{type: "text"}` / `{type: "image"}` blocks when there are —
+/// the Anthropic Messages API vision format.
+fn user_message(req: &ChatRequest) -> Value {
+    if req.user_images.is_empty() {
+        return json!({"role": "user", "content": req.user_message});
+    }
+    let mut blocks = vec![json!({"type": "text", "text": req.user_message})];
+    for image in &req.user_images {
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image.mime_type,
+                "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+            },
+        }));
+    }
+    json!({"role": "user", "content": blocks})
 }
 
 pub fn anthropic_tool(tool: &super::ToolSpec) -> Value {

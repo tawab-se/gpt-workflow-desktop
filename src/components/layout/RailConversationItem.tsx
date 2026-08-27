@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Archive, Loader2, MessageSquare, MoreHorizontal, Pencil } from "lucide-react";
+import { Archive, Loader2, MessageSquare, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 
 import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
 import { RailRowCheckbox } from "@/components/layout/RailRowCheckbox";
@@ -42,6 +42,7 @@ export function RailConversationItem({
   streaming = false,
 }: RailConversationItemProps) {
   const renameConversation = useChatStore((s) => s.renameConversation);
+  const archiveConversation = useChatStore((s) => s.archiveConversation);
   const deleteConversation = useChatStore((s) => s.deleteConversation);
 
   const [renaming, setRenaming] = useState(false);
@@ -50,6 +51,7 @@ export function RailConversationItem({
   const { ref: titleRef, isTruncated: titleTruncated } = useIsTruncated<HTMLSpanElement>();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
 
   useEffect(() => {
     if (renaming) {
@@ -75,6 +77,12 @@ export function RailConversationItem({
     await deleteConversation(conversation.id);
     setDeleting(false);
     setConfirmingDelete(false);
+  }
+
+  async function handleArchive() {
+    setArchiving(true);
+    await archiveConversation(conversation.id);
+    setArchiving(false);
   }
 
   if (collapsed) {
@@ -184,13 +192,17 @@ export function RailConversationItem({
             <Pencil strokeWidth={1.5} />
             Rename
           </DropdownMenuItem>
+          <DropdownMenuItem disabled={archiving} onSelect={() => void handleArchive()}>
+            <Archive strokeWidth={1.5} />
+            Archive
+          </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem
             className="text-destructive focus:text-destructive"
             onSelect={() => setConfirmingDelete(true)}
           >
-            <Archive strokeWidth={1.5} />
-            Archive
+            <Trash2 strokeWidth={1.5} />
+            Delete
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -198,8 +210,8 @@ export function RailConversationItem({
 
       <ConfirmDeleteDialog
         open={confirmingDelete}
-        title={`Archive “${conversation.title}”?`}
-        description="It will leave the recent list and can be restored from Archived."
+        title={`Delete “${conversation.title}”?`}
+        description="This cannot be undone — every message in this chat is permanently deleted."
         busy={deleting}
         onCancel={() => setConfirmingDelete(false)}
         onConfirm={() => void handleDelete()}

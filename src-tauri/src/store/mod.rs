@@ -5,6 +5,7 @@
 //! rather than stylistic.
 
 pub mod agent_tools;
+pub mod attachments;
 pub mod changesets;
 pub mod context;
 pub mod conversations;
@@ -41,6 +42,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (
         11,
         include_str!("../../migrations/0011_message_delivery_status.sql"),
+    ),
+    (
+        12,
+        include_str!("../../migrations/0012_message_attachments.sql"),
     ),
 ];
 

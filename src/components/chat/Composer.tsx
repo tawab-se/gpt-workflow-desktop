@@ -1,17 +1,79 @@
 import { useState } from "react";
-import type { KeyboardEvent } from "react";
-import { FileCode2, Globe2, Mic, Plus, Search, Send, ShieldAlert, Square, Wallet, X } from "lucide-react";
+import type { ClipboardEvent, KeyboardEvent } from "react";
+import {
+  FileCode2,
+  Globe2,
+  ImagePlus,
+  Loader2,
+  Mic,
+  Plus,
+  Search,
+  Send,
+  ShieldAlert,
+  Square,
+  Wallet,
+  X,
+} from "lucide-react";
 
 import { ContextFilesDialog } from "@/components/chat/ContextFilesDialog";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
 import { formatCostTotal, formatUsd } from "@/lib/cost";
+import * as ipc from "@/lib/ipc";
+import type { AttachmentInput } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/useChatStore";
 import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useAppStore } from "@/store/useAppStore";
+
+const MAX_ATTACHMENTS_PER_MESSAGE = 4;
+
+// Mirrors `ALLOWED_ATTACHMENT_MIME_TYPES` in src-tauri/src/constants.rs — a
+// paste can carry a type the backend would reject (e.g. image/bmp), so this
+// is checked before the file even reaches the picker's shared code path.
+const SUPPORTED_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+// Some screenshot tools (several on Linux) put the saved file's absolute
+// path on the clipboard as plain text rather than the image bytes — a
+// paste then has no `kind: "file"` item to find at all. Filenames commonly
+// carry spaces (GNOME Screenshot's own default names do: "Screenshot from
+// 2026-08-27 05-50-26.png"), so this only rules out newlines — a single
+// line, starting with `/`, ending in a supported extension. This is a
+// plain shape check on the pasted text, not proof the file exists; the
+// backend (`readImageFileByPath`) is the one that actually confirms it's
+// real, so a false-positive match just costs one failed read, not a wrong
+// attachment.
+const IMAGE_PATH_PATTERN = /^\/[^\n\r]*\.(png|jpe?g|webp|gif)$/i;
+
+/**
+ * Pulls an image file path out of a paste that carries no real image
+ * bytes. Checks `text/plain` first, then `text/uri-list` — copying a file
+ * from a file manager (rather than a plain text string) commonly populates
+ * only the latter, as one or more `file://` URIs, one per line, with the
+ * path percent-encoded.
+ */
+function extractImagePath(clipboardData: DataTransfer): string | null {
+  const plain = clipboardData.getData("text/plain").trim();
+  if (IMAGE_PATH_PATTERN.test(plain)) return plain;
+
+  const uriList = clipboardData.getData("text/uri-list").trim();
+  for (const line of uriList.split(/\r\n|\r|\n/)) {
+    const uri = line.trim();
+    if (!uri || uri.startsWith("#")) continue; // Comment lines per the URI list format.
+    if (!uri.startsWith("file://")) continue;
+    let path: string;
+    try {
+      path = decodeURIComponent(uri.slice("file://".length));
+    } catch {
+      continue; // Malformed percent-encoding — not a path this can use.
+    }
+    if (IMAGE_PATH_PATTERN.test(path)) return path;
+  }
+
+  return null;
+}
 
 /**
  * §20: multi-line input. Plain Enter sends, Shift+Enter (or Ctrl/Cmd+Enter)
@@ -22,6 +84,11 @@ import { useAppStore } from "@/store/useAppStore";
  * context files feed `useContextStore`, which previews context and
  * token usage before sending. Model and repair limits stay in Settings so
  * this composer remains focused on the request.
+ *
+ * The image icon opens the OS file picker for a design screenshot or
+ * mockup — sent as a vision content block alongside the text to whichever
+ * model is selected. Local-only state (`pendingImages`): nothing is
+ * persisted until the message is actually sent.
  */
 interface ComposerProps {
   projectId: number;
@@ -29,9 +96,16 @@ interface ComposerProps {
   discoveryEnabled: boolean;
   isStreaming: boolean;
   disabledReason: string | null;
-  onSend: (content: string, contextPaths: string[]) => Promise<boolean>;
+  onSend: (content: string, contextPaths: string[], attachments: AttachmentInput[]) => Promise<boolean>;
   onStop: () => Promise<boolean>;
   variant?: "hero" | "docked";
+}
+
+interface PendingImage {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+  previewUrl: string;
 }
 
 export function Composer({
@@ -46,6 +120,9 @@ export function Composer({
 }: ComposerProps) {
   const [value, setValue] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [pickingImage, setPickingImage] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
   const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const setDraft = useContextStore((s) => s.setDraft);
   const contextFiles = useContextStore((s) => s.contextFiles);
@@ -79,11 +156,149 @@ export function Composer({
   async function handleSend() {
     if (!canSend) return;
     if (speech.listening) speech.stop();
-    const accepted = await onSend(value.trim(), contextFiles);
+    const attachments: AttachmentInput[] = pendingImages.map((image) => ({
+      mimeType: image.mimeType,
+      dataBase64: image.dataBase64,
+    }));
+    const accepted = await onSend(value.trim(), contextFiles, attachments);
     if (!accepted) return;
     setValue("");
     clearContextFiles();
     setDraft(projectId, conversationId, "");
+    setPendingImages([]);
+  }
+
+  function addPendingImage(image: PendingImage) {
+    setPendingImages((prev) => [...prev, image]);
+  }
+
+  /** Room left for another attachment, or an explanation of why there isn't. */
+  function checkAttachmentRoom(): boolean {
+    if (pendingImages.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+      setAttachError(`You can attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} images per message.`);
+      return false;
+    }
+    setAttachError(null);
+    return true;
+  }
+
+  function addPickedImage(picked: ipc.PickedImage) {
+    addPendingImage({
+      fileName: picked.fileName,
+      mimeType: picked.mimeType,
+      dataBase64: picked.dataBase64,
+      previewUrl: `data:${picked.mimeType};base64,${picked.dataBase64}`,
+    });
+  }
+
+  async function pickImage() {
+    if (!checkAttachmentRoom()) return;
+    setPickingImage(true);
+    try {
+      const picked = await ipc.pickImageFile();
+      if (picked) addPickedImage(picked);
+    } catch (e) {
+      setAttachError(ipc.describeError(e));
+    } finally {
+      setPickingImage(false);
+    }
+  }
+
+  /**
+   * A pasted path that looks like an image — read it from disk and attach
+   * it the normal way. Silently leaves the paste as plain text if the path
+   * doesn't actually resolve to a readable, supported image, since it may
+   * just be an ordinary line of text that happens to look path-like.
+   */
+  async function attachImageByPath(path: string) {
+    try {
+      const picked = await ipc.readImageFileByPath(path);
+      if (picked) addPickedImage(picked);
+      else handleChange(value ? `${value}\n${path}` : path);
+    } catch {
+      handleChange(value ? `${value}\n${path}` : path);
+    }
+  }
+
+  function removePendingImage(index: number) {
+    setPendingImages((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  /**
+   * Ctrl/Cmd+V with an image on the clipboard (a screenshot tool's output,
+   * or a copied image from anywhere) attaches it the same way the file
+   * picker does — a thumbnail chip, never the OS's own textual
+   * representation of the file (its path) landing in the message body.
+   * Text pastes are untouched; this only intercepts when the clipboard
+   * actually carries image data.
+   */
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (disabled) return;
+    const clipboardData = event.clipboardData;
+    if (!clipboardData) {
+      setAttachError("DIAG2: no clipboardData object at all");
+      return;
+    }
+    const allTypes = Array.from(clipboardData.types ?? []);
+    const itemsDiag = Array.from(clipboardData.items ?? []).map((i) => `${i.kind}:${i.type}`);
+    const plainText = clipboardData.getData("text/plain");
+    const uriListText = clipboardData.getData("text/uri-list");
+    setAttachError(
+      `DIAG2: types=[${allTypes.join("|")}] items=[${itemsDiag.join("|")}] plain="${plainText}" uriList="${uriListText}"`,
+    );
+
+    // `DataTransferItemList` is the standard way to read a paste, but not
+    // every WebKit build reports image items through it the same way
+    // Chromium does — `clipboardData.files` is the fallback every engine
+    // agrees on, so a build that only populates `files` still works.
+    const itemFiles = Array.from(clipboardData.items ?? [])
+      .filter((item) => item.kind === "file" && SUPPORTED_IMAGE_MIME_TYPES.includes(item.type))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    const listFiles = Array.from(clipboardData.files ?? []).filter((file) =>
+      SUPPORTED_IMAGE_MIME_TYPES.includes(file.type),
+    );
+    const seen = new Set<File>();
+    const imageFiles = [...itemFiles, ...listFiles].filter((file) => {
+      if (seen.has(file)) return false;
+      seen.add(file);
+      return true;
+    });
+
+    if (imageFiles.length === 0) {
+      // No real image bytes on the clipboard — if the pasted text looks
+      // like a path to one, ask the backend to read that file instead of
+      // letting the raw path land in the message as text. A file copied
+      // from a file manager (as opposed to a plain text string) often
+      // arrives as a `text/uri-list` (`file:///…`) rather than
+      // `text/plain`, so both are checked.
+      const path = extractImagePath(clipboardData);
+      if (path && checkAttachmentRoom()) {
+        event.preventDefault();
+        void attachImageByPath(path);
+      }
+      return; // Otherwise, let normal text paste through.
+    }
+    event.preventDefault();
+
+    for (const file of imageFiles) {
+      if (!checkAttachmentRoom()) break;
+      const mimeType = file.type;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result;
+        if (typeof result !== "string") return;
+        const dataBase64 = result.slice(result.indexOf(",") + 1);
+        addPendingImage({
+          fileName: `pasted-image-${Date.now()}.${mimeType.split("/")[1] ?? "png"}`,
+          mimeType,
+          dataBase64,
+          previewUrl: result,
+        });
+      };
+      reader.onerror = () => setAttachError("The pasted image could not be read.");
+      reader.readAsDataURL(file);
+    }
   }
 
   function toggleDictation() {
@@ -165,6 +380,18 @@ export function Composer({
           </div>
         )}
 
+        {attachError && (
+          <div
+            role="alert"
+            className="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui"
+          >
+            <span className="min-w-0 flex-1 break-words">{attachError}</span>
+            <button type="button" onClick={() => setAttachError(null)} aria-label="Dismiss error" className="shrink-0">
+              <X className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        )}
+
         {unavailable && (
           <div
             className="border-warning/40 bg-warning/10 text-warning flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-ui"
@@ -203,11 +430,35 @@ export function Composer({
           </ul>
         )}
 
+        {pendingImages.length > 0 && (
+          <ul className="flex flex-wrap gap-2 px-1 pt-1" aria-label="Attached images">
+            {pendingImages.map((image, index) => (
+              <li key={`${image.fileName}-${index}`} className="group relative">
+                <img
+                  src={image.previewUrl}
+                  alt={image.fileName}
+                  title={image.fileName}
+                  className="border-border size-14 rounded-md border object-cover"
+                />
+                <button
+                  type="button"
+                  onClick={() => removePendingImage(index)}
+                  aria-label={`Remove ${image.fileName}`}
+                  className="bg-background text-foreground border-border absolute -top-1.5 -right-1.5 grid size-4.5 place-items-center rounded-full border opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  <X className="size-3" strokeWidth={1.5} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
         <div className="relative mt-1">
           <Textarea
             value={value}
             onChange={(e) => handleChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             disabled={disabled}
             rows={variant === "hero" ? 4 : 2}
             className="max-h-48 min-h-20 border-0 bg-transparent px-2 py-2 pb-3 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0"
@@ -227,6 +478,13 @@ export function Composer({
             icon={Plus}
             disabled={disabled}
             onClick={() => setContextOpen(true)}
+          />
+          <ComposerIconButton
+            label={pickingImage ? "Opening picker…" : "Attach an image"}
+            icon={pickingImage ? Loader2 : ImagePlus}
+            iconClassName={pickingImage ? "animate-spin" : undefined}
+            disabled={disabled || pickingImage || pendingImages.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+            onClick={() => void pickImage()}
           />
           <ComposerIconButton
             label={speech.listening ? "Stop voice input" : "Start voice input"}
@@ -295,12 +553,14 @@ export function Composer({
 function ComposerIconButton({
   label,
   icon: Icon,
+  iconClassName,
   disabled,
   active = false,
   onClick,
 }: {
   label: string;
   icon: typeof Mic;
+  iconClassName?: string;
   disabled: boolean;
   active?: boolean;
   onClick: () => void;
@@ -318,7 +578,7 @@ function ComposerIconButton({
       aria-label={label}
       title={label}
     >
-      <Icon className="size-4" strokeWidth={1.5} />
+      <Icon className={cn("size-4", iconClassName)} strokeWidth={1.5} />
     </Button>
   );
 }

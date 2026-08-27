@@ -23,6 +23,14 @@ pub const MAX_MAP_TOKENS: usize = 2_000;
 pub const MAX_SEARCH_RESULTS: usize = 40;
 pub const DISCOVERY_TIMEOUT_SECONDS: u64 = 15;
 
+/// Image attachments (design references sent alongside a message). 8 MB
+/// comfortably covers a full-resolution screenshot; every provider's own
+/// vision limits sit well below that anyway.
+pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 4;
+pub const ALLOWED_ATTACHMENT_MIME_TYPES: [&str; 4] =
+    ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
 /// Application identity. Section 21 fixes the keyring service name.
 pub const APP_DIR_NAME: &str = "DevLoop";
 pub const DB_FILE_NAME: &str = "devloop.db";

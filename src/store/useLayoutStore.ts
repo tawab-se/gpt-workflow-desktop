@@ -19,13 +19,13 @@ import { useAppStore } from "@/store/useAppStore";
  */
 
 /** Persistable inspector destinations, including development-only diagnostics. */
-export const PANEL_TABS = ["activity", "diff", "runs", "logs"] as const;
+export const PANEL_TABS = ["activity", "diff", "usage", "runs", "logs"] as const;
 export type PanelTab = (typeof PANEL_TABS)[number];
 
 /** Destinations rendered by this build. Shipped builds keep the user surface focused. */
 export const AVAILABLE_PANEL_TABS: readonly PanelTab[] = import.meta.env.DEV
   ? PANEL_TABS
-  : ["activity", "diff"];
+  : ["activity", "diff", "usage"];
 
 export function isPanelTab(value: string): value is PanelTab {
   return (PANEL_TABS as readonly string[]).includes(value);

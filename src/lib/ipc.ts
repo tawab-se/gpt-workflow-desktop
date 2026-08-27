@@ -348,6 +348,16 @@ export interface ChatMessage {
   annotationsJson: string;
   deliveryStatus: MessageDeliveryStatus;
   createdAt: string;
+  /** Not part of the stored row — filled in lazily via `listMessageAttachments`. */
+  attachments?: AttachmentMeta[];
+  /**
+   * Not part of the stored row either. Set only right after this message
+   * was sent in this session, when the composer already holds the picked
+   * images as data URLs — lets the bubble show a thumbnail immediately
+   * without round-tripping through `listMessageAttachments` for a message
+   * we just sent ourselves.
+   */
+  localPreviewUrls?: string[];
 }
 
 export const RULE_KINDS = ["pin", "exclude", "deny"] as const;
@@ -434,6 +444,22 @@ export interface UsageSummary {
   project: CostTotal;
 }
 
+/** Mirrors `src-tauri/src/store/usage.rs::ProjectUsage` — the Usage screen's totals. */
+export interface ProjectUsage {
+  today: CostTotal;
+  project: CostTotal;
+}
+
+/** Mirrors `src-tauri/src/store/usage.rs::ModelCost` — one row of the Usage screen's breakdown. */
+export interface ModelCost {
+  model: string;
+  usd: number;
+  unpricedCalls: number;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+}
+
 /** Phase 7 G4: 80 % of the daily budget spent — once per local day. */
 export interface BudgetWarningEvent {
   spentUsd: number;
@@ -510,6 +536,11 @@ export async function archiveConversation(id: number): Promise<void> {
   await invoke("archive_conversation", { id });
 }
 
+/** A genuine, permanent delete — unlike `archiveConversation`, cannot be undone. */
+export async function deleteConversation(id: number): Promise<void> {
+  await invoke("delete_conversation", { id });
+}
+
 export async function restoreConversation(id: number, projectId: number): Promise<Conversation> {
   return invoke<Conversation>("restore_conversation", { id, projectId });
 }
@@ -541,6 +572,12 @@ export interface SendMessageResult {
   assistantMessageId: number;
 }
 
+/** One image attached to an outgoing message — mirrors `ipc::chat::AttachmentInput`. */
+export interface AttachmentInput {
+  mimeType: string;
+  dataBase64: string;
+}
+
 /**
  * Persists the user message and returns immediately with the assistant
  * message id. Streamed text and completion arrive as events — see
@@ -552,8 +589,57 @@ export async function sendMessage(input: {
   content: string;
   /** Project files selected as context for this message only. */
   contextPaths: string[];
+  /** Images sent with this message only — never replayed into later turns. */
+  attachments: AttachmentInput[];
 }): Promise<SendMessageResult> {
   return invoke<SendMessageResult>("send_message", { input });
+}
+
+/** Mirrors `ipc::attachments::PickedImage`. */
+export interface PickedImage {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+  byteSize: number;
+}
+
+/** Opens the OS file picker filtered to images; `null` if the user cancels. */
+export async function pickImageFile(): Promise<PickedImage | null> {
+  return invoke<PickedImage | null>("pick_image_file");
+}
+
+/**
+ * Reads a local image file given its absolute path — used when a paste is
+ * plain text that looks like a path a screenshot tool wrote to the
+ * clipboard instead of the image bytes themselves. `null` for anything
+ * that isn't a real, readable, supported image at that exact path, so the
+ * caller can fall back to treating the paste as ordinary text.
+ */
+export async function readImageFileByPath(path: string): Promise<PickedImage | null> {
+  return invoke<PickedImage | null>("read_image_file_by_path", { path });
+}
+
+/** Mirrors `store::attachments::AttachmentMeta`. */
+export interface AttachmentMeta {
+  id: number;
+  messageId: number;
+  mimeType: string;
+  byteSize: number;
+  createdAt: string;
+}
+
+export async function listMessageAttachments(messageId: number): Promise<AttachmentMeta[]> {
+  return invoke<AttachmentMeta[]>("list_message_attachments", { messageId });
+}
+
+/** Mirrors `ipc::attachments::AttachmentData`. */
+export interface AttachmentData {
+  mimeType: string;
+  dataBase64: string;
+}
+
+export async function getAttachmentData(attachmentId: number): Promise<AttachmentData | null> {
+  return invoke<AttachmentData | null>("get_attachment_data", { attachmentId });
 }
 
 export async function cancelMessage(messageId: number): Promise<void> {
@@ -567,6 +653,14 @@ export async function listModels(provider: ProviderId, baseUrl: string): Promise
 
 export async function getUsageSummary(conversationId: number): Promise<UsageSummary> {
   return invoke<UsageSummary>("get_usage_summary", { conversationId });
+}
+
+export async function getProjectUsage(projectId: number): Promise<ProjectUsage> {
+  return invoke<ProjectUsage>("get_project_usage", { projectId });
+}
+
+export async function getUsageByModel(projectId: number): Promise<ModelCost[]> {
+  return invoke<ModelCost[]>("get_usage_by_model", { projectId });
 }
 
 export interface AgentToolCall {

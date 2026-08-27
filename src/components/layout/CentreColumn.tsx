@@ -130,7 +130,7 @@ export function CentreColumn() {
               discoveryEnabled={project.discoveryEnabled}
               isStreaming={streamingMessageId !== null}
               disabledReason={disabledReason}
-              onSend={(content, contextPaths) => send(project.id, content, contextPaths)}
+              onSend={(content, contextPaths, attachments) => send(project.id, content, contextPaths, attachments)}
               onStop={cancel}
             />
             <p className="text-muted-foreground text-center text-[11px]">
@@ -160,7 +160,7 @@ export function CentreColumn() {
         discoveryEnabled={project.discoveryEnabled}
         isStreaming={streamingMessageId !== null}
         disabledReason={disabledReason}
-        onSend={(content, contextPaths) => send(project.id, content, contextPaths)}
+        onSend={(content, contextPaths, attachments) => send(project.id, content, contextPaths, attachments)}
         onStop={cancel}
       />
     </section>

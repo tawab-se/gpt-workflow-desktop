@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use base64::Engine;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
@@ -603,8 +604,30 @@ fn initial_input(req: &ChatRequest) -> Vec<Value> {
         };
         input.push(json!({"role":role,"content":message.content}));
     }
-    input.push(json!({"role":"user","content":req.user_message}));
+    input.push(user_input(req));
     input
+}
+
+/// The current user turn, as a plain string when there are no images, or as
+/// an array of `{type: "input_text"}` / `{type: "input_image"}` blocks when
+/// there are — the Responses API's own multimodal input format, distinct
+/// from Chat Completions' `image_url` block naming.
+fn user_input(req: &ChatRequest) -> Value {
+    if req.user_images.is_empty() {
+        return json!({"role": "user", "content": req.user_message});
+    }
+    let mut blocks = vec![json!({"type": "input_text", "text": req.user_message})];
+    for image in &req.user_images {
+        blocks.push(json!({
+            "type": "input_image",
+            "image_url": format!(
+                "data:{};base64,{}",
+                image.mime_type,
+                base64::engine::general_purpose::STANDARD.encode(&image.data),
+            ),
+        }));
+    }
+    json!({"role": "user", "content": blocks})
 }
 
 fn response_function(tool: &crate::model::ToolSpec) -> Value {

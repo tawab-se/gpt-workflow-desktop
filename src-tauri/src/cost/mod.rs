@@ -163,11 +163,20 @@ pub fn estimate_usd(prompt_tokens: i64, price: &Price) -> f64 {
         + crate::constants::EXPECTED_COMPLETION_TOKENS as f64 * price.output_per_token
 }
 
-/// chars/4, the same stand-in the context layer uses for its counts.
+/// A flat per-image stand-in for the budget estimate — providers tokenize
+/// images by resolution/tiling, which this layer has no way to replicate
+/// before the call is made, so this is deliberately a round, conservative
+/// figure (roughly a large image at OpenAI's "high detail" tiling) rather
+/// than a precise count. Real cost is still computed exactly, after the
+/// call, from the provider's own reported usage (`cost::cost_usd`).
+const ESTIMATED_TOKENS_PER_IMAGE: i64 = 1_500;
+
+/// chars/4, the same stand-in the context layer uses for its counts, plus a
+/// flat per-image estimate for any attachments on this turn.
 pub fn estimate_prompt_tokens(req: &crate::model::ChatRequest) -> i64 {
     let mut chars = req.system_prompt.chars().count() + req.user_message.chars().count();
     for m in &req.history {
         chars += m.content.chars().count();
     }
-    (chars as i64 / 4).max(1)
+    (chars as i64 / 4).max(1) + req.user_images.len() as i64 * ESTIMATED_TOKENS_PER_IMAGE
 }

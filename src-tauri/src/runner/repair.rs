@@ -146,6 +146,7 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
         ctx.conversation_id,
         Some(feedback_row.id),
         &feedback,
+        Vec::new(),
         None,
         &context_files,
         ToolChoice::Required(crate::changeset::schema::TOOL_NAME.to_owned()),

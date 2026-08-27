@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight, GitCompare, WrapText } from "lucide-react";
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
+import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
 import type { ChangesetDiff, ChangesetStatus, EditOp, FileDiff } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChangesetStore } from "@/store/useChangesetStore";
@@ -194,6 +194,7 @@ export function DiffPanel() {
           ) : (
             <EmptyState icon={GitCompare} title="No file selected" />
           )}
+          {!wrap && <ScrollBar orientation="horizontal" />}
         </ScrollArea>
       </div>
     </div>

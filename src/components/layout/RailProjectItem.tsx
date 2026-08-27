@@ -181,6 +181,7 @@ export function RailProjectItem({
         open={confirmingDelete}
         title={`Archive “${project.name}”?`}
         description="It will leave the rail and can be restored. Nothing on disk is deleted."
+        confirmLabel="Archive"
         busy={deleting}
         onCancel={() => setConfirmingDelete(false)}
         onConfirm={() => void handleDelete()}

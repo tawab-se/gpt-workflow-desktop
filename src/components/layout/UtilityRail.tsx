@@ -1,11 +1,11 @@
-import { FileDiff, History, MessageSquare, ScrollText, Settings } from "lucide-react";
+import { FileDiff, Gauge, History, MessageSquare, ScrollText, Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useLayoutStore, type PanelTab } from "@/store/useLayoutStore";
 
-type Destination = "chat" | "diff" | "runs" | "logs";
+type Destination = "chat" | "diff" | "usage" | "runs" | "logs";
 
 const USER_DESTINATIONS: Array<{
   id: Destination;
@@ -22,9 +22,18 @@ const DEV_DESTINATIONS: typeof USER_DESTINATIONS = [
   { id: "logs", label: "Logs", icon: ScrollText, tab: "logs" },
 ];
 
-const DESTINATIONS = import.meta.env.DEV
-  ? [...USER_DESTINATIONS, ...DEV_DESTINATIONS]
-  : USER_DESTINATIONS;
+const USAGE_DESTINATION: typeof USER_DESTINATIONS = [
+  { id: "usage", label: "Usage", icon: Gauge, tab: "usage" },
+];
+
+// Runs and Logs stay dev-only diagnostics; Usage is a real user-facing
+// destination and always renders last, directly below whichever of those
+// are visible in this build.
+const DESTINATIONS = [
+  ...USER_DESTINATIONS,
+  ...(import.meta.env.DEV ? DEV_DESTINATIONS : []),
+  ...USAGE_DESTINATION,
+];
 
 /** Permanent app-level navigation. The adjacent conversation pane may collapse; this never does. */
 export function UtilityRail() {

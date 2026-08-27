@@ -22,7 +22,8 @@ use crate::model::anthropic::AnthropicProvider;
 use crate::model::openai::OpenAiProvider;
 use crate::model::prompt::{self, ChangesetSummary, ContextFile};
 use crate::model::{
-    ChatRequest, Completion, HistoryMessage, ModelError, Provider, Sink, ToolChoice,
+    ChatRequest, Completion, HistoryMessage, ImageAttachment, ModelError, Provider, Sink,
+    ToolChoice,
 };
 use crate::store::changesets::{self as cs_store, ChangesetStatus, NewChangeset, Origin};
 use crate::store::logs::Level;
@@ -78,6 +79,7 @@ pub fn build_request(
     conversation_id: i64,
     exclude_message_id: Option<i64>,
     user_message: &str,
+    user_images: Vec<ImageAttachment>,
     symbol_map: Option<&str>,
     context: &[ContextFile<'_>],
     tool_choice: ToolChoice,
@@ -95,6 +97,7 @@ pub fn build_request(
         system_prompt: prompt::system_prompt(&project.instructions, symbol_map, context),
         history: prompt::history_from_messages(&history, &summaries),
         user_message: user_message.to_owned(),
+        user_images,
         tools: vec![prompt::changeset_tool()],
         tool_choice,
         agent: crate::agent::AgentConfig {

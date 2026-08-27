@@ -1,7 +1,13 @@
 import { create } from "zustand";
 
 import * as ipc from "@/lib/ipc";
-import type { BudgetWarningEvent, ChatMessage, Conversation, UsageSummary } from "@/lib/ipc";
+import type {
+  AttachmentInput,
+  BudgetWarningEvent,
+  ChatMessage,
+  Conversation,
+  UsageSummary,
+} from "@/lib/ipc";
 
 /**
  * Chat state (AGENTS.md §6/§19, phase-2-chat-and-diff.md W5).
@@ -49,10 +55,19 @@ interface ChatState {
   selectConversation: (id: number) => Promise<void>;
   newConversation: (projectId: number) => Promise<Conversation | null>;
   renameConversation: (id: number, title: string) => Promise<boolean>;
+  /** Reversible — the conversation moves to Archived and can be restored. */
+  archiveConversation: (id: number) => Promise<boolean>;
+  archiveManyConversations: (ids: number[]) => Promise<boolean>;
+  /** Permanent — cannot be undone, never lands in Archived. */
   deleteConversation: (id: number) => Promise<boolean>;
   deleteManyConversations: (ids: number[]) => Promise<boolean>;
   restoreConversation: (id: number) => Promise<boolean>;
-  send: (projectId: number, content: string, contextPaths?: string[]) => Promise<boolean>;
+  send: (
+    projectId: number,
+    content: string,
+    contextPaths?: string[],
+    attachments?: AttachmentInput[],
+  ) => Promise<boolean>;
   cancel: () => Promise<boolean>;
   resetForProject: (projectId: number | null) => void;
   clear: () => void;
@@ -295,21 +310,69 @@ export const useChatStore = create<ChatState>()((set, get) => {
       }
     },
 
-    // "Delete" archives the row rather than dropping it, matching every
-    // other destructive action in this app — reversible by design, never a
-    // hard delete a user cannot walk back.
+    // Reversible — the conversation moves to Archived and can be restored
+    // via `restoreConversation`.
+    archiveConversation: async (id) => {
+      set({ conversationError: null });
+      try {
+        const conversation = get().conversations.find((c) => c.id === id) ?? null;
+        await ipc.archiveConversation(id);
+        set((s) => ({
+          conversations: s.conversations.filter((c) => c.id !== id),
+          archivedConversations: conversation ? [conversation, ...s.archivedConversations] : s.archivedConversations,
+          lastArchivedConversation: conversation ?? s.lastArchivedConversation,
+          ...(s.activeConversationId === id
+            ? { activeConversationId: null, messages: [], streamingMessageId: null, usage: null }
+            : {}),
+        }));
+        return true;
+      } catch (e) {
+        set({ conversationError: ipc.describeError(e) });
+        return false;
+      }
+    },
+
+    // Same reversible archive as `archiveConversation`, run over every
+    // selected id — one failure still leaves the others archived rather
+    // than rolling everything back.
+    archiveManyConversations: async (ids) => {
+      set({ conversationError: null });
+      const toArchive = get().conversations.filter((c) => ids.includes(c.id));
+      const results = await Promise.allSettled(ids.map((id) => ipc.archiveConversation(id)));
+      const archivedIds = new Set(ids.filter((_, i) => results[i]?.status === "fulfilled"));
+      set((s) => {
+        const conversations = s.conversations.filter((c) => !archivedIds.has(c.id));
+        const newlyArchived = toArchive.filter((c) => archivedIds.has(c.id));
+        const activeConversationId =
+          s.activeConversationId !== null && archivedIds.has(s.activeConversationId)
+            ? null
+            : s.activeConversationId;
+        return {
+          conversations,
+          archivedConversations: [...newlyArchived, ...s.archivedConversations],
+          lastArchivedConversation: newlyArchived[0] ?? s.lastArchivedConversation,
+          ...(activeConversationId === s.activeConversationId
+            ? {}
+            : { activeConversationId, messages: [], streamingMessageId: null, usage: null }),
+        };
+      });
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed && failed.status === "rejected") {
+        set({ conversationError: ipc.describeError(failed.reason) });
+        return false;
+      }
+      return true;
+    },
+
+    // A genuine, permanent delete — a conversation is the one thing in
+    // this app that isn't only-ever-archived. Unlike the rest of the
+    // app's destructive actions, there is no undo and it never lands in
+    // Archived.
     deleteConversation: async (id) => {
       set({ conversationError: null });
       try {
-        await ipc.archiveConversation(id);
+        await ipc.deleteConversation(id);
         set((s) => ({
-          archivedConversations: [
-            ...(s.conversations.find((c) => c.id === id)
-              ? [{ ...s.conversations.find((c) => c.id === id)!, archived: true }]
-              : []),
-            ...s.archivedConversations,
-          ],
-          lastArchivedConversation: s.conversations.find((c) => c.id === id) ?? null,
           conversations: s.conversations.filter((c) => c.id !== id),
           ...(s.activeConversationId === id
             ? { activeConversationId: null, messages: [], streamingMessageId: null, usage: null }
@@ -322,28 +385,25 @@ export const useChatStore = create<ChatState>()((set, get) => {
       }
     },
 
-    // Same reversible archive as `deleteConversation`, run over every
+    // Same permanent delete as `deleteConversation`, run over every
     // selected id — one failure still leaves the others removed rather than
     // rolling everything back, since a bulk delete is a set of independent
     // actions, not a transaction.
     deleteManyConversations: async (ids) => {
       set({ conversationError: null });
-      const results = await Promise.allSettled(ids.map((id) => ipc.archiveConversation(id)));
+      const results = await Promise.allSettled(ids.map((id) => ipc.deleteConversation(id)));
       const deletedIds = new Set(
         ids.filter((_, i) => results[i]?.status === "fulfilled"),
       );
       set((s) => {
-        const newlyArchived = s.conversations
-          .filter((conversation) => deletedIds.has(conversation.id))
-          .map((conversation) => ({ ...conversation, archived: true }));
         const conversations = s.conversations.filter((c) => !deletedIds.has(c.id));
         const activeConversationId =
           s.activeConversationId !== null && deletedIds.has(s.activeConversationId)
             ? null
             : s.activeConversationId;
         return activeConversationId === s.activeConversationId
-          ? { conversations, archivedConversations: [...newlyArchived, ...s.archivedConversations] }
-          : { conversations, archivedConversations: [...newlyArchived, ...s.archivedConversations], activeConversationId, messages: [], streamingMessageId: null, usage: null };
+          ? { conversations }
+          : { conversations, activeConversationId, messages: [], streamingMessageId: null, usage: null };
       });
       const failed = results.find((r) => r.status === "rejected");
       if (failed && failed.status === "rejected") {
@@ -372,7 +432,7 @@ export const useChatStore = create<ChatState>()((set, get) => {
       }
     },
 
-    send: async (projectId, content, contextPaths = []) => {
+    send: async (projectId, content, contextPaths = [], attachments = []) => {
       const conversationId = get().activeConversationId;
       if (conversationId === null || get().sending || get().activeStreams[conversationId]) return false;
       set({ messageError: null, streamError: null, sending: true });
@@ -382,14 +442,26 @@ export const useChatStore = create<ChatState>()((set, get) => {
           projectId,
           content,
           contextPaths,
+          attachments,
         });
+        // The picker already gave us the image bytes as a data URL — attach
+        // them to the local echo of the message directly rather than
+        // round-tripping through `listMessageAttachments` for a message we
+        // just sent ourselves.
+        const localPreviewUrls =
+          attachments.length > 0
+            ? attachments.map((a) => `data:${a.mimeType};base64,${a.dataBase64}`)
+            : undefined;
         const isFirstMessage = get().activeConversationId === conversationId && get().messages.length === 0;
         set((s) => ({
           ...(s.activeConversationId === conversationId
             ? {
                 messages: [
                   ...s.messages,
-                  result.userMessage,
+                  {
+                    ...result.userMessage,
+                    ...(localPreviewUrls ? { localPreviewUrls } : {}),
+                  },
                   {
                     id: result.assistantMessageId,
                     conversationId,

@@ -106,6 +106,26 @@ pub fn archive_conversation(db: tauri::State<'_, Db>, id: i64) -> Result<(), Ipc
     Ok(())
 }
 
+/// A genuine, permanent delete — a chat is the one thing in this app that
+/// isn't only-ever-archived. Refuses if the id doesn't name a real
+/// conversation, so a caller learns immediately rather than the delete
+/// silently doing nothing.
+#[tauri::command]
+pub fn delete_conversation(db: tauri::State<'_, Db>, id: i64) -> Result<(), IpcError> {
+    let deleted = db.with(|conn| conversations::delete(conn, id))?;
+    if !deleted {
+        return Err(IpcError::NotFound(format!("conversation {id}")));
+    }
+    logging::audit(
+        &db,
+        Level::Info,
+        "chat",
+        "conversation deleted",
+        Some(&serde_json::json!({ "id": id }).to_string()),
+    );
+    Ok(())
+}
+
 #[tauri::command]
 pub fn restore_conversation(
     db: tauri::State<'_, Db>,
@@ -165,6 +185,16 @@ pub async fn preview_context(
         .await)
 }
 
+/// One image picked from disk for this message, base64-encoded over IPC —
+/// the same convention Tauri's own JSON bridge uses for any binary payload,
+/// since `invoke` only carries JSON.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInput {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
@@ -175,6 +205,10 @@ pub struct SendMessageInput {
     /// section 15's precedence-1 slot and recorded as `pinned`.
     #[serde(default)]
     pub context_paths: Vec<String>,
+    /// Images attached to this message only — never replayed into later
+    /// turns' history (see `model::ImageAttachment`).
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +222,55 @@ pub struct SendMessageResult {
 /// message and its resolved context, creates a placeholder assistant row,
 /// spawns the turn on tokio, and returns. A rejected preflight therefore
 /// cannot leave an orphaned user row behind.
+struct DecodedAttachment {
+    mime_type: String,
+    data: Vec<u8>,
+}
+
+/// Base64-decodes and validates every attachment before anything is
+/// persisted — a malformed, oversized, or unsupported image is rejected as
+/// one input error rather than a partial write.
+fn decode_attachments(inputs: &[AttachmentInput]) -> Result<Vec<DecodedAttachment>, IpcError> {
+    use base64::Engine;
+
+    if inputs.len() > crate::constants::MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(IpcError::InvalidInput(format!(
+            "A message can carry at most {} image{}.",
+            crate::constants::MAX_ATTACHMENTS_PER_MESSAGE,
+            if crate::constants::MAX_ATTACHMENTS_PER_MESSAGE == 1 { "" } else { "s" },
+        )));
+    }
+
+    inputs
+        .iter()
+        .map(|input| {
+            if !crate::constants::ALLOWED_ATTACHMENT_MIME_TYPES.contains(&input.mime_type.as_str())
+            {
+                return Err(IpcError::InvalidInput(format!(
+                    "\"{}\" is not a supported image type.",
+                    input.mime_type
+                )));
+            }
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&input.data_base64)
+                .map_err(|_| IpcError::InvalidInput("An attached image could not be read.".into()))?;
+            if data.is_empty() {
+                return Err(IpcError::InvalidInput("An attached image is empty.".into()));
+            }
+            if data.len() > crate::constants::MAX_ATTACHMENT_BYTES {
+                return Err(IpcError::InvalidInput(format!(
+                    "Images must be under {} MB.",
+                    crate::constants::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                )));
+            }
+            Ok(DecodedAttachment {
+                mime_type: input.mime_type.clone(),
+                data,
+            })
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
@@ -202,6 +285,11 @@ pub async fn send_message(
             "The message cannot be empty.".into(),
         ));
     }
+
+    // Decoded up front so a malformed payload fails before any row is
+    // written — the same "reject before persistence" shape as the budget
+    // check below.
+    let decoded_attachments = decode_attachments(&input.attachments)?;
 
     let project = db
         .with(|conn| projects::get(conn, input.project_id))?
@@ -267,6 +355,13 @@ pub async fn send_message(
         input.conversation_id,
         None,
         &content,
+        decoded_attachments
+            .iter()
+            .map(|a| crate::model::ImageAttachment {
+                mime_type: a.mime_type.clone(),
+                data: a.data.clone(),
+            })
+            .collect(),
         resolved.symbol_map.as_deref(),
         &context_files,
         ToolChoice::Auto,
@@ -326,6 +421,19 @@ pub async fn send_message(
     // transcript and its exact context selection immediately before dispatch.
     let user_message =
         db.with(|conn| messages::create(conn, input.conversation_id, Role::User, &content))?;
+    for attachment in &decoded_attachments {
+        if let Err(error) = db.with(|conn| {
+            crate::store::attachments::create(
+                conn,
+                user_message.id,
+                &attachment.mime_type,
+                &attachment.data,
+            )
+        }) {
+            let _ = db.with(|conn| messages::delete(conn, user_message.id));
+            return Err(error.into());
+        }
+    }
     if let Err(error) = discover::record_resolution(
         &app,
         &db,
@@ -428,4 +536,20 @@ pub fn get_usage_summary(
     conversation_id: i64,
 ) -> Result<usage::UsageSummary, IpcError> {
     Ok(db.with(|conn| usage::summary_for_conversation(conn, conversation_id))?)
+}
+
+#[tauri::command]
+pub fn get_project_usage(
+    db: tauri::State<'_, Db>,
+    project_id: i64,
+) -> Result<usage::ProjectUsage, IpcError> {
+    Ok(db.with(|conn| usage::project_usage(conn, project_id))?)
+}
+
+#[tauri::command]
+pub fn get_usage_by_model(
+    db: tauri::State<'_, Db>,
+    project_id: i64,
+) -> Result<Vec<usage::ModelCost>, IpcError> {
+    Ok(db.with(|conn| usage::cost_by_model_for_project(conn, project_id))?)
 }

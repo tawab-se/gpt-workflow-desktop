@@ -130,7 +130,7 @@ export function FileDiffView({
       </button>
 
       {expanded && (
-        <div className={cn("text-ui", !wrap && "[&_pre]:overflow-x-auto")}>
+        <div className={cn("text-ui", !wrap && "overflow-x-auto")}>
           {isLarge && (
             <p className="text-muted-foreground border-border border-t px-3 py-1.5 text-[11px]">
               {lineCount.toLocaleString()} lines — expanded on request.
@@ -144,8 +144,12 @@ export function FileDiffView({
             hideLineNumbers={false}
             renderContent={renderContent}
             styles={{
-              contentText: { whiteSpace: wrap ? "pre-wrap" : "pre" },
-              diffContainer: { fontSize: "var(--text-ui)" },
+              contentText: wrap
+                ? { whiteSpace: "pre-wrap" }
+                : { whiteSpace: "pre", lineBreak: "normal", wordBreak: "normal" },
+              diffContainer: wrap
+                ? { fontSize: "var(--text-ui)" }
+                : { fontSize: "var(--text-ui)", width: "max-content", minWidth: "100%", tableLayout: "auto" },
               variables: {
                 dark: {
                   diffViewerBackground: "#0d0f12",
