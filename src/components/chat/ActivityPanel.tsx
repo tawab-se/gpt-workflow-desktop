@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, ChevronRight, Globe2, Loader2, Search, Sparkles } from "lucide-react";
+import { BookOpen, Braces, ChevronRight, CircleAlert, FolderSearch, GitBranch, Globe2, Loader2, Search, Sparkles } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Button } from "@/components/ui/button";
@@ -9,17 +9,25 @@ import { cn } from "@/lib/utils";
 import { useAgentActivityStore } from "@/store/useAgentActivityStore";
 import { useChatStore } from "@/store/useChatStore";
 
-const LABEL: Record<AgentToolCall["toolName"], string> = {
+const LABEL: Record<string, string> = {
+  list_project_files: "List project files",
   search_project: "Search project",
+  inspect_symbols: "Inspect symbols",
   read_project_files: "Read project files",
+  get_git_context: "Check Git changes",
+  get_run_diagnostics: "Read run diagnostics",
   web_search: "Search web",
 };
 
-const ICON = {
+const ICON: Record<string, typeof Search> = {
+  list_project_files: FolderSearch,
   search_project: Search,
+  inspect_symbols: Braces,
   read_project_files: BookOpen,
+  get_git_context: GitBranch,
+  get_run_diagnostics: CircleAlert,
   web_search: Globe2,
-} satisfies Record<AgentToolCall["toolName"], typeof Search>;
+};
 
 interface ActivityTurn {
   assistant: ChatMessage;
@@ -132,15 +140,17 @@ function TurnActivity({ turn, ordinal, onRetry }: { turn: ActivityTurn; ordinal:
           )}
           <ol className="border-activity-line ml-1.5 space-y-2 border-l pl-4">
             {turn.calls.map((call) => {
-              const ToolIcon = ICON[call.toolName];
+              const ToolIcon = ICON[call.toolName] ?? Sparkles;
               const callFailed = call.status === "failed" || call.status === "blocked" || call.status === "cancelled";
+              const detail = activityDetail(call);
               return (
                 <li key={call.id} className="relative min-w-0 text-xs">
                   <span className="bg-tool-surface border-activity-line absolute top-0 -left-[1.28rem] grid size-4 place-items-center rounded-full border">
                     <ToolIcon className="text-muted-foreground size-2.5" strokeWidth={1.5} />
                   </span>
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={cn("min-w-0 flex-1 truncate", callFailed ? "text-destructive" : "text-foreground")}>{LABEL[call.toolName]}</span>
+                    <span className={cn("min-w-0 flex-1 truncate", callFailed ? "text-destructive" : "text-foreground")}>{LABEL[call.toolName] ?? "Agent tool"}</span>
+                    {detail && <span className="text-muted-foreground shrink-0">{detail}</span>}
                     <span className="text-muted-foreground shrink-0">{call.status}</span>
                     {call.durationMs !== null && <span className="text-muted-foreground shrink-0 font-mono">{call.durationMs}ms</span>}
                   </div>
@@ -153,4 +163,17 @@ function TurnActivity({ turn, ordinal, onRetry }: { turn: ActivityTurn; ordinal:
       )}
     </section>
   );
+}
+
+function activityDetail(call: AgentToolCall): string | undefined {
+  try {
+    const meta = call.resultMetaJson ? (JSON.parse(call.resultMetaJson) as Record<string, unknown>) : {};
+    if (call.toolName === "get_git_context") return `${Number(meta.changedCount ?? 0)} changed`;
+    if (call.toolName === "get_run_diagnostics") return `run ${String(meta.runId ?? "—")}`;
+    if (call.toolName === "inspect_symbols") return `${Number(meta.count ?? 0)} symbols`;
+    if (typeof meta.count === "number") return String(meta.count);
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }

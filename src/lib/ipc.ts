@@ -666,7 +666,9 @@ export async function getUsageByModel(projectId: number): Promise<ModelCost[]> {
 export interface AgentToolCall {
   id: number; conversationId: number; messageId: number; runId: number | null;
   attempt: number; roundIndex: number; callIndex: number; providerCallId: string;
-  toolName: "search_project" | "read_project_files" | "web_search";
+  toolName: "list_project_files" | "search_project" | "inspect_symbols" |
+    "read_project_files" | "get_git_context" | "get_run_diagnostics" |
+    "web_search" | (string & {});
   status: "requested" | "running" | "completed" | "failed" | "blocked" | "cancelled";
   argumentsJson: string; resultMetaJson: string | null; errorCode: string | null;
   errorMessage: string | null; durationMs: number | null; createdAt: string; completedAt: string | null;

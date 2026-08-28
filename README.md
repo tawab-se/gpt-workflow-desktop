@@ -14,10 +14,15 @@ preceded by a recoverable checkpoint.
 
 ## Status
 
-**Phases 0–6 implemented.** Shell, projects, streaming chat, structured
+**Phases 0–7 and the bounded agent enhancements are implemented.** Shell, projects, streaming chat, structured
 changesets with the Apply gate, Git checkpoints and revert, the run loop
 (build → start → test → bounded repair), and automatic file discovery via the
-bundled Probe sidecar. Cost/budgets (Phase 7) and packaging (Phase 8) follow.
+bundled Probe sidecar, cost/budgets/logs, hosted web search, and the v2 read-only
+agent toolset and mode-specific comprehensive system prompts are present.
+The V3 Phase 1 prompt foundation is also present: request assembly produces a
+versioned typed bundle, explicit runtime contract, and content-safe audit
+manifest while a compatibility renderer preserves current provider behavior.
+Packaging and clean-machine acceptance (Phase 8) follow.
 Each phase's prompt in `prompts/` records what was built, what deviated from
 the spec, and what was verified.
 
@@ -80,10 +85,12 @@ credential-store account, and models are selected from a dropdown populated by
 bundled defaults and provider discovery.
 
 On OpenAI Responses, Anthropic Messages, or a Responses-capable Custom
-provider, DevLoop lets the model search the current project and read a bounded set of files before answering or proposing
-a changeset. These tools are read-only: they cannot execute commands, use Git,
-write files, or bypass the review-and-Apply gate. Project exclusions and both
-the built-in and user-added secret deny rules apply to every result.
+provider, DevLoop lets the model list project files, search semantic blocks,
+inspect symbols, read bounded file ranges, inspect read-only Git status and
+explicit-path diffs, and retrieve persisted run diagnostics before answering or
+proposing a changeset. These tools cannot execute commands, mutate Git, control
+the Runner, write files, or bypass the review-and-Apply gate. Project exclusions
+and both the built-in and user-added secret deny rules apply to every local result.
 
 Custom provider settings offer Auto, Responses API, and Chat Completions transports.
 OpenAI uses Responses and Anthropic uses Messages. Custom endpoints that do not

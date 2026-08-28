@@ -127,9 +127,9 @@ impl Provider for AnthropicProvider {
         let request = AnthropicRequest {
             base_url: req.base_url.clone(),
             model: req.model.clone(),
-            system: req.system_prompt.clone(),
+            system: req.system_prompt(),
             messages: initial_messages(req),
-            tools: req.tools.iter().map(anthropic_tool).collect(),
+            tools: req.provider_tools().map(anthropic_tool).collect(),
             tool_choice: match &req.tool_choice {
                 ToolChoice::Auto => json!({"type":"auto","disable_parallel_tool_use":true}),
                 ToolChoice::Required(name) => {

@@ -25,10 +25,44 @@ pub struct ProjectFile {
     pub denylist_pattern: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileMetadata {
+    pub path: String,
+    pub extension: Option<String>,
+    pub size_bytes: u64,
+    pub denylist_pattern: Option<&'static str>,
+}
+
 /// A gitignore-aware walk of the project, capped at `MAX_LISTED_FILES`,
 /// project-relative paths, substring-matched on `query` (case-insensitive).
 pub fn list_project_files(root: &Path, query: &str) -> Vec<ProjectFile> {
+    list_project_file_metadata(root, query, None, &[], MAX_LISTED_FILES)
+        .into_iter()
+        .map(|file| ProjectFile {
+            path: file.path,
+            denylisted: file.denylist_pattern.is_some(),
+            denylist_pattern: file.denylist_pattern,
+        })
+        .collect()
+}
+
+/// Shared deterministic walker used by the Files dialog and the bounded Agent
+/// listing tool. The caller is responsible for validating `path_prefix` and
+/// applying project-specific exclusion/deny rules.
+pub fn list_project_file_metadata(
+    root: &Path,
+    query: &str,
+    path_prefix: Option<&str>,
+    extensions: &[String],
+    max_results: usize,
+) -> Vec<ProjectFileMetadata> {
     let query_lower = query.to_lowercase();
+    let extensions = extensions
+        .iter()
+        .map(|value| value.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
     let mut out = Vec::new();
 
     let walker = WalkBuilder::new(root)
@@ -50,19 +84,39 @@ pub fn list_project_files(root: &Path, query: &str) -> Vec<ProjectFile> {
         };
         let path = relative.to_string_lossy().replace('\\', "/");
 
+        if path_prefix
+            .is_some_and(|prefix| path != prefix && !path.starts_with(&format!("{prefix}/")))
+        {
+            continue;
+        }
+
         if !query_lower.is_empty() && !path.to_lowercase().contains(&query_lower) {
             continue;
         }
 
+        let extension = relative
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+        if !extensions.is_empty()
+            && !extension
+                .as_ref()
+                .is_some_and(|value| extensions.contains(value))
+        {
+            continue;
+        }
+
         let denylist_pattern = denylist::matching_pattern(&path);
-        out.push(ProjectFile {
+        out.push(ProjectFileMetadata {
             path,
-            denylisted: denylist_pattern.is_some(),
+            extension,
+            size_bytes: entry.metadata().map(|value| value.len()).unwrap_or(0),
             denylist_pattern,
         });
     }
 
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.truncate(max_results.min(MAX_LISTED_FILES));
     out
 }
 

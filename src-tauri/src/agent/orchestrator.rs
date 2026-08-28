@@ -1,6 +1,7 @@
 //! Bounded stateless Responses loop. Each provider round is budget-checked,
 //! metered, and followed only by audited read-only local tool execution.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -50,18 +51,19 @@ pub async fn run(
     let db = app.state::<Db>();
     let provider = ResponsesProvider::new(ctx.provider);
     let mut input = initial_input(req);
+    let system_prompt = req.system_prompt();
     let changeset = req
-        .tools
-        .iter()
+        .provider_tools()
         .find(|t| t.name == crate::changeset::schema::TOOL_NAME)
         .map(response_function)
         .unwrap_or_else(|| json!({}));
-    let base_tool_specs = tools::specs(changeset);
+    let base_tool_specs = req.agent_tools.response_specs(changeset);
     let mut local_calls = 0i64;
     let mut web_calls = 0i64;
     let mut tool_tokens = 0i64;
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
+    let mut seen_local_calls = HashSet::new();
 
     for round in 1..=req.agent.max_rounds {
         if token.is_cancelled() {
@@ -76,7 +78,7 @@ pub async fn run(
         enforce_budget(&db, app, &ctx, req, &input)?;
         let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
         let mut tool_specs = base_tool_specs.clone();
-        if req.agent.web_search_enabled && remaining_web > 0 {
+        if req.agent_tools.web_search_enabled() && remaining_web > 0 {
             tool_specs.push(json!({"type":"web_search"}));
         }
         app.emit(
@@ -89,14 +91,14 @@ pub async fn run(
         let request = ResponsesRequest {
             base_url: req.base_url.clone(),
             model: req.model.clone(),
-            instructions: req.system_prompt.clone(),
+            instructions: system_prompt.clone(),
             input: input.clone(),
             tools: tool_specs.clone(),
             // Repair turns may be constructed as Required for the legacy
             // one-call transport. The agent must first be free to retrieve;
             // its prompt still requires propose_changeset as the terminal call.
             tool_choice: json!("auto"),
-            max_tool_calls: (req.agent.web_search_enabled && remaining_web > 0)
+            max_tool_calls: (req.agent_tools.web_search_enabled() && remaining_web > 0)
                 .then_some(remaining_web),
         };
         let response = tokio::select! {
@@ -169,10 +171,7 @@ pub async fn run(
         }
         input.extend(completed.output);
         for (index, call) in function_calls.into_iter().enumerate() {
-            if !matches!(
-                call.name.as_str(),
-                tools::SEARCH_PROJECT | tools::READ_PROJECT_FILES
-            ) {
+            if !tools::is_local(&call.name) {
                 if protocol_correction_used {
                     return Err(ModelError::Parse(format!(
                         "unsupported function call `{}` repeated after correction",
@@ -182,7 +181,7 @@ pub async fn run(
                 protocol_correction_used = true;
                 audit_protocol_error(&db, &ctx, round, "unsupported_tool");
                 input.push(json!({"type":"function_call_output","call_id":call.call_id,
-                    "output":protocol_error("unsupported_tool", "Only search_project, read_project_files, and terminal propose_changeset are available")}));
+                    "output":protocol_error("unsupported_tool", tools::supported_names())}));
                 continue;
             }
             local_calls += 1;
@@ -205,6 +204,24 @@ pub async fn run(
                     )
                 })
                 .map_err(|e| ModelError::Persistence(e.to_string()))?;
+            let duplicate_key = format!("{}:{sanitized}", call.name);
+            if !seen_local_calls.insert(duplicate_key) {
+                db.with(|c| {
+                    agent_tools::finish(
+                        c,
+                        audit_id,
+                        "blocked",
+                        None,
+                        Some("duplicate_tool_call"),
+                        Some("This unchanged tool call already ran in the current turn"),
+                        0,
+                    )
+                })
+                .ok();
+                app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
+                input.push(json!({"type":"function_call_output","call_id":call.call_id,"output":protocol_error("duplicate_tool_call","The identical result is already available earlier in this turn")}));
+                continue;
+            }
             if local_calls > req.agent.max_local_tool_calls {
                 db.with(|c| {
                     agent_tools::finish(
@@ -246,6 +263,7 @@ pub async fn run(
                 max_files: req.agent.max_files_per_call,
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
+                max_excerpt_chars: req.agent.max_excerpt_chars,
             };
             let result = tokio::select! {
                 biased;
@@ -261,6 +279,19 @@ pub async fn run(
                 Ok(out) => {
                     tool_tokens += out.tokens;
                     if tool_tokens > req.agent.max_tool_tokens {
+                        db.with(|c| {
+                            agent_tools::finish(
+                                c,
+                                audit_id,
+                                "blocked",
+                                None,
+                                Some("tool_token_limit"),
+                                Some("Agent tool token limit reached"),
+                                duration,
+                            )
+                        })
+                        .ok();
+                        app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
                         return Err(limit_error(
                             "tool_token_limit",
                             "Agent tool token limit reached.",
@@ -289,14 +320,14 @@ pub async fn run(
                             audit_id,
                             "failed",
                             None,
-                            Some("tool_error"),
+                            Some(tool_error_code(&error)),
                             Some(&error),
                             duration,
                         )
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    json!({"error":{"code":"tool_error","message":error}}).to_string()
+                    json!({"error":{"code":tool_error_code(&error),"message":error}}).to_string()
                 }
             };
             input.push(
@@ -320,13 +351,15 @@ async fn run_anthropic(
     let db = app.state::<Db>();
     let provider = AnthropicProvider::new(ctx.provider);
     let mut messages = initial_messages(req);
+    let system_prompt = req.system_prompt();
     let changeset = req
-        .tools
-        .iter()
+        .provider_tools()
         .find(|tool| tool.name == crate::changeset::schema::TOOL_NAME)
         .map(anthropic_tool)
         .unwrap_or_else(|| json!({}));
-    let mut base_tools = tools::specs(response_function_from_value(&changeset));
+    let mut base_tools = req
+        .agent_tools
+        .response_specs(response_function_from_value(&changeset));
     for tool in &mut base_tools {
         if tool.get("type").and_then(Value::as_str) == Some("function") {
             *tool = json!({
@@ -342,6 +375,7 @@ async fn run_anthropic(
     let mut tool_tokens = 0i64;
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
+    let mut seen_local_calls = HashSet::new();
 
     for round in 1..=req.agent.max_rounds {
         if token.is_cancelled() {
@@ -356,7 +390,7 @@ async fn run_anthropic(
         enforce_budget(&db, app, &ctx, req, &messages)?;
         let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
         let mut tool_specs = base_tools.clone();
-        if req.agent.web_search_enabled && remaining_web > 0 {
+        if req.agent_tools.web_search_enabled() && remaining_web > 0 {
             tool_specs.push(json!({
                 "type":"web_search_20260318",
                 "name":"web_search",
@@ -373,7 +407,7 @@ async fn run_anthropic(
         let request = AnthropicRequest {
             base_url: req.base_url.clone(),
             model: req.model.clone(),
-            system: req.system_prompt.clone(),
+            system: system_prompt.clone(),
             messages: messages.clone(),
             tools: tool_specs,
             tool_choice: json!({"type":"auto","disable_parallel_tool_use":true}),
@@ -446,10 +480,7 @@ async fn run_anthropic(
         messages.push(json!({"role":"assistant","content":completed.output}));
         let mut tool_results = Vec::new();
         for (index, call) in function_calls.into_iter().enumerate() {
-            if !matches!(
-                call.name.as_str(),
-                tools::SEARCH_PROJECT | tools::READ_PROJECT_FILES
-            ) {
+            if !tools::is_local(&call.name) {
                 if protocol_correction_used {
                     return Err(ModelError::Parse(format!(
                         "unsupported function call `{}` repeated after correction",
@@ -459,7 +490,7 @@ async fn run_anthropic(
                 protocol_correction_used = true;
                 audit_protocol_error(&db, &ctx, round, "unsupported_tool");
                 tool_results.push(json!({"type":"tool_result","tool_use_id":call.call_id,
-                    "content":protocol_error("unsupported_tool", "Only search_project, read_project_files, and terminal propose_changeset are available")}));
+                    "content":protocol_error("unsupported_tool", tools::supported_names())}));
                 continue;
             }
             local_calls += 1;
@@ -482,6 +513,24 @@ async fn run_anthropic(
                     )
                 })
                 .map_err(|error| ModelError::Persistence(error.to_string()))?;
+            let duplicate_key = format!("{}:{sanitized}", call.name);
+            if !seen_local_calls.insert(duplicate_key) {
+                db.with(|connection| {
+                    agent_tools::finish(
+                        connection,
+                        audit_id,
+                        "blocked",
+                        None,
+                        Some("duplicate_tool_call"),
+                        Some("This unchanged tool call already ran in the current turn"),
+                        0,
+                    )
+                })
+                .ok();
+                app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
+                tool_results.push(json!({"type":"tool_result","tool_use_id":call.call_id,"content":protocol_error("duplicate_tool_call","The identical result is already available earlier in this turn")}));
+                continue;
+            }
             if local_calls > req.agent.max_local_tool_calls {
                 db.with(|connection| {
                     agent_tools::finish(
@@ -517,6 +566,7 @@ async fn run_anthropic(
                 max_files: req.agent.max_files_per_call,
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
+                max_excerpt_chars: req.agent.max_excerpt_chars,
             };
             let result = tokio::select! {
                 biased;
@@ -532,6 +582,19 @@ async fn run_anthropic(
                 Ok(output) => {
                     tool_tokens += output.tokens;
                     if tool_tokens > req.agent.max_tool_tokens {
+                        db.with(|connection| {
+                            agent_tools::finish(
+                                connection,
+                                audit_id,
+                                "blocked",
+                                None,
+                                Some("tool_token_limit"),
+                                Some("Agent tool token limit reached"),
+                                duration,
+                            )
+                        })
+                        .ok();
+                        app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
                         return Err(limit_error(
                             "tool_token_limit",
                             "Agent tool token limit reached.",
@@ -560,14 +623,14 @@ async fn run_anthropic(
                             audit_id,
                             "failed",
                             None,
-                            Some("tool_error"),
+                            Some(tool_error_code(&error)),
                             Some(&error),
                             duration,
                         )
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    json!({"error":{"code":"tool_error","message":error}}).to_string()
+                    json!({"error":{"code":tool_error_code(&error),"message":error}}).to_string()
                 }
             };
             tool_results.push(json!({
@@ -646,7 +709,21 @@ fn sanitize_arguments(name: &str, arguments: &str) -> String {
             }
         }
     }
-    value.to_string()
+    crate::secrets::redact(&value.to_string())
+}
+
+fn tool_error_code(error: &str) -> &'static str {
+    if error.starts_with("discovery_unavailable:") {
+        "discovery_unavailable"
+    } else if error.contains("not found for this project") {
+        "run_not_found"
+    } else if error.contains("path") || error.contains("relative") || error.contains("outside") {
+        "invalid_path"
+    } else if error.starts_with("invalid arguments:") {
+        "invalid_arguments"
+    } else {
+        "tool_error"
+    }
 }
 
 fn enforce_budget(
@@ -657,16 +734,17 @@ fn enforce_budget(
     input: &[Value],
 ) -> Result<(), ModelError> {
     let changeset = req
-        .tools
-        .iter()
+        .provider_tools()
         .find(|t| t.name == crate::changeset::schema::TOOL_NAME)
         .map(response_function)
         .unwrap_or_else(|| json!({}));
-    let tool_chars = tools::specs(changeset)
+    let tool_chars = req
+        .agent_tools
+        .response_specs(changeset)
         .iter()
         .map(|v| v.to_string().len())
         .sum::<usize>();
-    let chars = req.system_prompt.len()
+    let chars = req.system_prompt().len()
         + tool_chars
         + input.iter().map(|v| v.to_string().len()).sum::<usize>();
     let prompt_tokens = chars.div_ceil(4) as i64;

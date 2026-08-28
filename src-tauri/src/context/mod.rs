@@ -12,6 +12,7 @@ pub mod assemble;
 pub mod denylist;
 pub mod discover;
 pub mod error_trace;
+pub mod git_context;
 pub mod pins;
 pub mod query;
 pub mod sidecar;

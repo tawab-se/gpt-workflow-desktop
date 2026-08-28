@@ -20,7 +20,7 @@ use crate::ipc::inflight::InflightMessages;
 use crate::logging;
 use crate::model::anthropic::AnthropicProvider;
 use crate::model::openai::OpenAiProvider;
-use crate::model::prompt::{self, ChangesetSummary, ContextFile};
+use crate::model::prompt::{self, ChangesetSummary, ContextFile, PromptMode};
 use crate::model::{
     ChatRequest, Completion, HistoryMessage, ImageAttachment, ModelError, Provider, Sink,
     ToolChoice,
@@ -69,8 +69,8 @@ pub struct TurnFailure {
 }
 
 /// Section 16's request, assembled from store rows: base + instructions +
-/// changeset guidance + pinned context, the flattened history (decision C5)
-/// minus `exclude_message_id`, and the current user message.
+/// changeset and typed mode guidance + pinned context, the flattened history
+/// (decision C5) minus `exclude_message_id`, and the current user message.
 #[allow(clippy::too_many_arguments)]
 pub fn build_request(
     db: &Db,
@@ -82,6 +82,8 @@ pub fn build_request(
     user_images: Vec<ImageAttachment>,
     symbol_map: Option<&str>,
     context: &[ContextFile<'_>],
+    prompt_mode: PromptMode,
+    run_state: Option<prompt::RunPromptState>,
     tool_choice: ToolChoice,
 ) -> Result<ChatRequest, crate::store::StoreError> {
     let history = db.with(|conn| messages::list(conn, conversation_id))?;
@@ -90,27 +92,64 @@ pub fn build_request(
         .filter(|m| Some(m.id) != exclude_message_id)
         .collect();
     let summaries = changeset_summaries(db, conversation_id)?;
+    let agent = crate::agent::AgentConfig {
+        enabled: settings.agent_enabled(),
+        web_search_enabled: settings.web_search_enabled,
+        max_rounds: settings.guards.max_agent_rounds,
+        max_local_tool_calls: settings.guards.max_local_tool_calls,
+        max_web_search_calls: settings.guards.max_web_search_calls,
+        max_tool_tokens: settings.guards.max_agent_tool_tokens,
+        max_files_per_call: settings.guards.max_files_per_tool_call,
+        max_search_results: settings.guards.max_search_results,
+        timeout_seconds: settings.guards.discovery_timeout_seconds,
+        max_excerpt_chars: settings.guards.max_excerpt_chars,
+    };
+    let agent_tools = crate::agent::tools::ToolRegistry::for_request(
+        db,
+        Path::new(&project.root_path),
+        project.id,
+        agent.enabled,
+        agent.web_search_enabled && agent.max_web_search_calls > 0,
+        true,
+    );
+    let runtime = prompt::runtime_contract(
+        project,
+        settings,
+        &agent,
+        &agent_tools,
+        prompt_mode,
+        run_state.clone(),
+    );
+    let mut reformat_agent = agent.clone();
+    reformat_agent.enabled = false;
+    reformat_agent.web_search_enabled = false;
+    let reformat_tools = crate::agent::tools::ToolRegistry::proposal_only();
+    let reformat_runtime = prompt::runtime_contract(
+        project,
+        settings,
+        &reformat_agent,
+        &reformat_tools,
+        PromptMode::Reformat,
+        run_state,
+    );
     Ok(ChatRequest {
         provider: settings.provider.clone(),
         base_url: settings.provider_base_url.clone(),
         model: settings.model.clone(),
-        system_prompt: prompt::system_prompt(&project.instructions, symbol_map, context),
+        prompt_bundle: prompt::build_bundle(&project.instructions, symbol_map, context, runtime),
+        reformat_prompt_bundle: prompt::build_bundle(
+            &project.instructions,
+            symbol_map,
+            context,
+            reformat_runtime,
+        ),
         history: prompt::history_from_messages(&history, &summaries),
         user_message: user_message.to_owned(),
         user_images,
         tools: vec![prompt::changeset_tool()],
         tool_choice,
-        agent: crate::agent::AgentConfig {
-            enabled: settings.agent_enabled(),
-            web_search_enabled: settings.web_search_enabled,
-            max_rounds: settings.guards.max_agent_rounds,
-            max_local_tool_calls: settings.guards.max_local_tool_calls,
-            max_web_search_calls: settings.guards.max_web_search_calls,
-            max_tool_tokens: settings.guards.max_agent_tool_tokens,
-            max_files_per_call: settings.guards.max_files_per_tool_call,
-            max_search_results: settings.guards.max_search_results,
-            timeout_seconds: settings.guards.discovery_timeout_seconds,
-        },
+        agent,
+        agent_tools,
     })
 }
 
@@ -229,6 +268,7 @@ pub async fn run_turn(
 ) -> TurnResult {
     let inflight = app.state::<InflightMessages>();
     inflight.register_alias(message_id, &token);
+    audit_prompt_manifest(&app, &spec, message_id, &req);
 
     let (outcome, prose) = if req.agent.enabled {
         stream_agent(&app, &spec, message_id, &req, &token).await
@@ -336,9 +376,13 @@ pub async fn run_turn(
         content: first_turn_text,
     });
     retry.user_message = feedback;
+    retry.prompt_bundle = req.reformat_prompt_bundle.clone();
     retry.tool_choice = ToolChoice::Required(TOOL_NAME.to_owned());
     retry.agent.enabled = false;
+    retry.agent.web_search_enabled = false;
+    retry.agent_tools = crate::agent::tools::ToolRegistry::proposal_only();
 
+    audit_prompt_manifest(&app, &spec, second_row.id, &retry);
     let (outcome, _) = stream_one(&app, &spec, second_row.id, &retry, &token).await;
     let result = match outcome {
         CallOutcome::Cancelled => TurnResult::Cancelled,
@@ -389,6 +433,34 @@ pub async fn run_turn(
     inflight.finish(second_row.id);
     inflight.finish(message_id);
     result
+}
+
+fn audit_prompt_manifest(app: &AppHandle, spec: &TurnSpec, message_id: i64, req: &ChatRequest) {
+    let db = app.state::<Db>();
+    let manifest = &req.prompt_bundle.manifest;
+    logging::audit(
+        &db,
+        Level::Debug,
+        "prompt",
+        "prompt bundle prepared",
+        Some(
+            &serde_json::json!({
+                "conversationId": spec.conversation_id,
+                "messageId": message_id,
+                "runId": spec.run_id,
+                "provider": req.provider,
+                "model": req.model,
+                "version": manifest.version,
+                "mode": manifest.mode,
+                "sections": manifest.sections,
+                "availableTools": manifest.available_tools,
+                "estimatedTokens": manifest.estimated_tokens,
+                "evidenceBlocks": manifest.evidence_blocks,
+                "historyMessages": req.history.len(),
+            })
+            .to_string(),
+        ),
+    );
 }
 
 /// One provider call for one assistant row. Persists the text, records
@@ -738,19 +810,12 @@ fn emit_invalid(
 
 /// Section 9's "specific validation failures", in the words sent back.
 fn reformat_feedback(reasons: &[String]) -> String {
-    let mut out =
-        String::from("The changeset you proposed could not be applied. Validation failed:\n");
-    for reason in reasons {
-        out.push_str("- ");
-        out.push_str(reason);
-        out.push('\n');
-    }
-    out.push_str(
-        "\nSend a corrected changeset by calling propose_changeset again. Copy each `search` \
-         string exactly from the file contents you were shown, make sure it occurs exactly once, \
-         use project-relative paths, and change nothing else.",
-    );
-    out
+    let data = serde_json::json!({
+        "type": "changeset_validation_failure",
+        "reasons": reasons,
+        "request": "Return one corrected proposal for only these validation failures."
+    });
+    format!("The proposed changeset failed local validation.\n\n{data}")
 }
 
 /// Decision C5: what each earlier assistant turn's changeset is flattened

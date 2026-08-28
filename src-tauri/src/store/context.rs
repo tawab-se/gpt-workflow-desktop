@@ -144,6 +144,8 @@ pub enum SelectionSource {
     SymbolMap,
     AgentSearch,
     AgentRead,
+    AgentSymbols,
+    AgentGit,
 }
 
 impl SelectionSource {
@@ -156,6 +158,8 @@ impl SelectionSource {
             SelectionSource::SymbolMap => "symbol_map",
             SelectionSource::AgentSearch => "agent_search",
             SelectionSource::AgentRead => "agent_read",
+            SelectionSource::AgentSymbols => "agent_symbols",
+            SelectionSource::AgentGit => "agent_git",
         }
     }
 
@@ -168,6 +172,8 @@ impl SelectionSource {
             "symbol_map" => Ok(SelectionSource::SymbolMap),
             "agent_search" => Ok(SelectionSource::AgentSearch),
             "agent_read" => Ok(SelectionSource::AgentRead),
+            "agent_symbols" => Ok(SelectionSource::AgentSymbols),
+            "agent_git" => Ok(SelectionSource::AgentGit),
             _ => Err(StoreError::MalformedSetting {
                 key: "context_selections.source".to_owned(),
                 value: raw.to_owned(),

@@ -250,6 +250,28 @@ durable citations, per-round cost enforcement, tool audit rows, and Chat Complet
 fallback for compatible endpoints. No shell, Git, direct-write, generic MCP, or agent
 CLI capability is added.
 
+### Enhancement — V2 agent toolset · 25–32 h
+Adds bounded `list_project_files`, `inspect_symbols`, read-only `get_git_context`,
+and Store-backed `get_run_diagnostics` alongside the existing search/read/web/proposal
+surface. Includes dynamic availability, duplicate suppression, provider parity, audit
+migration, and simple Agent Activity summaries. Git access is status and explicit-path
+diff only; no Git mutation, shell, Runner control, direct write, generic MCP, or agent
+CLI capability is added. See `prompts/v2-agent-toolset.md`.
+
+### Enhancement — Comprehensive system prompts · 8–12 h
+Adds a production-oriented base operating contract plus focused changeset,
+repair, and validation-reformat contracts. Rust selects typed prompt modes so
+normal, repair, and reformat requests receive only relevant guidance, while
+failure details remain concise structured `tool_result` data. See
+`prompts/comprehensive-system-prompts.md`.
+
+### Enhancement — V3 prompt architecture, Phase 1 · 5–7 h
+Introduces the versioned `PromptBundle`, structured `RuntimeContract`, safe
+prompt manifest, and one request-level tool registry shared by prompt assembly
+and provider dispatch. The compatibility renderer deliberately preserves the
+existing provider-visible prompt while later V3 phases remain unapproved. See
+`prompts/v3-phase-1-prompt-bundle-and-runtime-contract.md`.
+
 ### QA and buffer · 18 h
 Manual verification across at least two real repositories and toolchains, plus the adversarial cases — malformed edits, oscillating repairs, orphaned dev servers, denylisted pins, sidecar failure, symlink escapes.
 

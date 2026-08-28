@@ -126,7 +126,7 @@ Rules:
 - The Model layer never writes to disk. It returns a proposed changeset; Changeset validates it; Runner applies it.
 - The Store is the single source of truth for anything that survives a restart.
 - Context prepares mandatory seed context and executes every local retrieval tool call. The Model layer is transport-only and never reads the filesystem.
-- Agent may call Model, Context, Cost, and Store. It may not call Changeset application, Git, or Exec.
+- Agent may call Model, Context, Cost, and Store. Through Context it may request bounded read-only Git working-tree status/diffs for explicit safe paths. It may not call Changeset application, Git mutation/checkpoint/revert operations, Runner control, or Exec.
 
 ---
 
@@ -576,7 +576,7 @@ If the sidecar is missing, crashes, times out, or returns unparseable output: lo
 - a language server, or any use of LSP
 - cross-repository or remote search
 
-Every request starts with deterministic seed context that is resolved and recorded before dispatch. On supported providers, the bounded Agent may then call only the read-only `search_project` and `read_project_files` tools within the configured round, call, token, and budget ceilings. Optional provider-hosted web search is separately opt-in. The Agent has no shell, Git, Exec, Changeset Apply, or filesystem-write authority; all retrieved local content passes the same exclusion, denylist, heuristic, and path-safety gates as seed context.
+Every request starts with deterministic seed context that is resolved and recorded before dispatch. On supported providers, the bounded Agent may then use the v2 read-only toolset: `list_project_files`, `search_project`, `inspect_symbols`, `read_project_files`, `get_git_context`, and `get_run_diagnostics`, within the configured round, call, token, excerpt, timeout, and budget ceilings. Optional provider-hosted web search is separately opt-in. Git context is status plus explicitly requested bounded diffs only; run diagnostics reads persisted Store excerpts only. The Agent has no shell, Git mutation, Exec, Runner control, Changeset Apply, or filesystem-write authority; all retrieved local content passes the same exclusion, denylist, heuristic, project-ownership, and path-safety gates as seed context.
 
 ---
 
@@ -594,11 +594,13 @@ DevLoop calls model provider HTTP APIs directly. It does not shell out to any co
 
 ## Prompt assembly
 
-The request context is, in order: base system prompt, project `instructions`, the changeset JSON schema and format guidance (section 9), the resolved context set from section 15, conversation history, and the current user message or repair feedback.
+The request context is selected into a typed `PromptBundle`: base operating contract, project `instructions`, changeset guidance (section 9), typed task guidance when applicable, the resolved context set from section 15, conversation history, and the current user message or structured feedback. Interactive, repair, reformat, and limit-finalization modes are selected explicitly in Rust, never inferred from message text. A typed `RuntimeContract` records the request's effective permissions, tool availability, limits, project state, and optional run state without carrying secrets, absolute paths, commands, or file bodies.
+
+Until the later prompt-contract migration, providers receive the compatibility rendering produced by `render_legacy_system`; the runtime contract is inspectable and audited but is intentionally not added to provider-visible prompt text. One request-level tool registry is the source for provider schemas, runtime tool names, and prompt-manifest tool names. Before dispatch, DevLoop writes a debug manifest containing section metadata and size estimates only—never prompt text, user text, source, tool output, images, or credentials.
 
 The context set is resolved and persisted **before** the request is assembled. A request is never dispatched against a context set that has not been recorded.
 
-The base system prompt lives in one file, `src-tauri/src/model/prompts/base.md`. Do not scatter prompt fragments across the codebase.
+Behavioral prompt text lives in the focused files under `src-tauri/src/model/prompts/`: `base.md`, `changeset.md`, `repair.md`, and `reformat.md`. Task-specific files are included only for their corresponding mode. Do not scatter prompt prose across the codebase.
 
 ---
 

@@ -174,7 +174,7 @@ const ESTIMATED_TOKENS_PER_IMAGE: i64 = 1_500;
 /// chars/4, the same stand-in the context layer uses for its counts, plus a
 /// flat per-image estimate for any attachments on this turn.
 pub fn estimate_prompt_tokens(req: &crate::model::ChatRequest) -> i64 {
-    let mut chars = req.system_prompt.chars().count() + req.user_message.chars().count();
+    let mut chars = req.system_prompt().chars().count() + req.user_message.chars().count();
     for m in &req.history {
         chars += m.content.chars().count();
     }

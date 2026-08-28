@@ -17,4 +17,5 @@ pub struct AgentConfig {
     pub max_files_per_call: i64,
     pub max_search_results: i64,
     pub timeout_seconds: i64,
+    pub max_excerpt_chars: i64,
 }

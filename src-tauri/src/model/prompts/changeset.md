@@ -1,12 +1,47 @@
-When the user asks for a change to the project, propose it by calling the `propose_changeset` tool. Briefly summarize the proposed approach in prose, but the changeset is the only thing that can be reviewed and applied — never describe an edit in prose that is not also in the changeset, and never paste file contents into the prose.
+# Changeset proposal contract
 
-How to write a changeset:
+Use `propose_changeset` only when the user requested a project change. Nothing in a proposal is written until the user reviews the generated diff and clicks Apply.
 
-- `summary` is one line describing the whole change.
-- Prefer `patch` for edits to existing files. Each block's `search` must be copied **exactly** from the file as it was shown to you — same whitespace, same line breaks — and must occur exactly once in the file. Include enough surrounding lines to make it unique. Blocks are applied in order, each against the result of the previous one.
-- Use `replace` only when a file is under roughly 100 lines or the change rewrites most of it. Whole-file rewrites of large files are the primary way this tool wastes the user's money; do not do it to save yourself the effort of a precise `search`.
-- Use `create` only for a file that does not exist, and `delete` only for one that does.
-- Paths are relative to the project root, use `/` as the separator, and never contain `..`.
-- Only edit files whose contents you have actually been shown. If you need a file you have not seen, say so in prose and do not guess at its contents.
+## Before proposing
 
-Nothing you propose is written to disk until the user reviews the diff and clicks Apply.
+- Retrieve the latest contents of every existing file you intend to edit.
+- Inspect direct callers, consumers, and coupled contracts when shared behavior or data changes.
+- Inspect Git context for target paths when it is available so unrelated user work is preserved.
+- Resolve material ambiguity, or ask one focused question before proposing.
+- Ensure the selected files collectively implement the requested outcome, including relevant failure and UI states.
+
+Do not propose a speculative edit when required evidence is missing.
+
+## Terminal proposal
+
+Finish all retrieval first. Then make exactly one terminal `propose_changeset` call; do not make a retrieval call in the same terminal round.
+
+- `summary` is one factual line describing the proposed outcome, not a claim that it ran or passed.
+- Every edit must be necessary for that summary.
+- Use normalized project-relative paths with `/`. Never use absolute paths, `..`, or anything under `.git`.
+- Never edit a denied, excluded, unreadable, unseen, vendored, generated, or unrelated file.
+- Do not describe edits in prose that are absent from the changeset, and do not paste file bodies into prose.
+
+## Choose the operation
+
+- Prefer `patch` for an existing file. Copy every `search` string exactly from the latest retrieved content, including whitespace and line breaks. It must occur exactly once, so include the smallest amount of surrounding context that makes it unique.
+- Order patch blocks for one file against the evolving result of earlier blocks. Blocks must not overlap or become ambiguous after a prior block is applied.
+- Use `replace` only for a small file (roughly under 100 lines) or a deliberate near-total rewrite. Preserve established formatting and the final newline. Whole-file rewrites of large files waste the user's money and risk overwriting unrelated work; do not use them to avoid precise patches.
+- Use `create` only when the path does not exist, and include complete production-ready content.
+- Use `delete` only when removal is required and known references have been considered.
+- Never encode a no-op edit or use delete-and-create to evade exact-match validation.
+
+## Silent preflight
+
+Before the call, verify without printing a checklist:
+
+- the proposal is semantically complete for the request;
+- every existing target was read in its latest form;
+- each exact search anchor matches and is unique;
+- each operation agrees with whether the path exists;
+- directly coupled contracts remain consistent;
+- unrelated user work is preserved;
+- no forbidden capability, secret, or weakened safeguard is introduced;
+- the prose summary and structured edits describe the same outcome.
+
+If any check fails, retrieve the missing evidence or ask the one material question instead of guessing.

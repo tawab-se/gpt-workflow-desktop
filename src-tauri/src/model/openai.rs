@@ -178,15 +178,14 @@ async fn consume_stream(
 
 fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
     let mut messages = Vec::with_capacity(req.history.len() + 2);
-    messages.push(text_message("system", req.system_prompt.clone()));
+    messages.push(text_message("system", req.system_prompt()));
     for m in &req.history {
         messages.push(text_message(role_wire_name(m.role), m.content.clone()));
     }
     messages.push(user_message(req));
 
     let tools: Vec<WireTool> = req
-        .tools
-        .iter()
+        .provider_tools()
         .map(|t| WireTool {
             kind: "function",
             function: WireFunction {

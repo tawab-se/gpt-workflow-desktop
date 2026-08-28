@@ -237,7 +237,11 @@ fn decode_attachments(inputs: &[AttachmentInput]) -> Result<Vec<DecodedAttachmen
         return Err(IpcError::InvalidInput(format!(
             "A message can carry at most {} image{}.",
             crate::constants::MAX_ATTACHMENTS_PER_MESSAGE,
-            if crate::constants::MAX_ATTACHMENTS_PER_MESSAGE == 1 { "" } else { "s" },
+            if crate::constants::MAX_ATTACHMENTS_PER_MESSAGE == 1 {
+                ""
+            } else {
+                "s"
+            },
         )));
     }
 
@@ -253,7 +257,9 @@ fn decode_attachments(inputs: &[AttachmentInput]) -> Result<Vec<DecodedAttachmen
             }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&input.data_base64)
-                .map_err(|_| IpcError::InvalidInput("An attached image could not be read.".into()))?;
+                .map_err(|_| {
+                    IpcError::InvalidInput("An attached image could not be read.".into())
+                })?;
             if data.is_empty() {
                 return Err(IpcError::InvalidInput("An attached image is empty.".into()));
             }
@@ -364,6 +370,8 @@ pub async fn send_message(
             .collect(),
         resolved.symbol_map.as_deref(),
         &context_files,
+        crate::model::prompt::PromptMode::Interactive,
+        None,
         ToolChoice::Auto,
     )?;
 

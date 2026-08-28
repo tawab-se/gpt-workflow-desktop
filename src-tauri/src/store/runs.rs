@@ -193,6 +193,32 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Run>, StoreError> {
     .map_err(Into::into)
 }
 
+/// Project-scoped lookup for read-only Agent diagnostics. A run from another
+/// project is deliberately indistinguishable from a missing run.
+pub fn get_for_project(
+    conn: &Connection,
+    project_id: i64,
+    run_id: i64,
+) -> Result<Option<Run>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1 AND project_id = ?2"),
+        params![run_id, project_id],
+        map_run,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn latest_for_project(conn: &Connection, project_id: i64) -> Result<Option<Run>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE project_id = ?1 ORDER BY id DESC LIMIT 1"),
+        params![project_id],
+        map_run,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 /// The most recent run for a changeset — what the card shows after a
 /// restart.
 pub fn latest_for_changeset(

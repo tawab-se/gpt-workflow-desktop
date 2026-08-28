@@ -99,25 +99,43 @@ pub struct ImageAttachment {
     pub data: Vec<u8>,
 }
 
-/// A fully assembled request, per section 16's prompt order: base system
-/// prompt, project instructions, changeset guidance, resolved context,
-/// history, current user message. `prompt::system_prompt` builds the first
-/// four into one string; the rest are their own fields.
+/// A fully assembled request, per section 16's prompt order: base contract,
+/// project instructions, changeset and mode guidance, resolved context,
+/// history, current user message. The typed prompt bundle selects the system
+/// sections; provider transports use its legacy renderer during V3 Phase 1.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub provider: String,
     pub base_url: String,
     pub model: String,
-    pub system_prompt: String,
+    pub prompt_bundle: prompt::PromptBundle,
+    /// Built from the same inputs as `prompt_bundle`, but selected with the
+    /// typed reformat mode. It replaces the active bundle only for section 9's
+    /// single validation retry.
+    pub(crate) reformat_prompt_bundle: prompt::PromptBundle,
     pub history: Vec<HistoryMessage>,
     pub user_message: String,
     /// Images attached to this turn only (see `ImageAttachment`). Empty for
     /// almost every request.
     pub user_images: Vec<ImageAttachment>,
-    /// Empty means "no tools" and the wire request omits the field.
+    /// Provider-neutral schema catalog. `agent_tools` is the authority that
+    /// filters this catalog for the active request.
     pub tools: Vec<ToolSpec>,
     pub tool_choice: ToolChoice,
     pub agent: crate::agent::AgentConfig,
+    pub agent_tools: crate::agent::tools::ToolRegistry,
+}
+
+impl ChatRequest {
+    pub fn system_prompt(&self) -> String {
+        prompt::render_legacy_system(&self.prompt_bundle)
+    }
+
+    pub fn provider_tools(&self) -> impl Iterator<Item = &ToolSpec> {
+        self.tools
+            .iter()
+            .filter(|tool| self.agent_tools.allows(&tool.name))
+    }
 }
 
 /// One completed tool call, assembled from streamed argument deltas
