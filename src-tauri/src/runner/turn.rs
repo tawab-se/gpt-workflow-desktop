@@ -19,6 +19,7 @@ use crate::changeset::{self, validate};
 use crate::ipc::inflight::InflightMessages;
 use crate::logging;
 use crate::model::anthropic::AnthropicProvider;
+use crate::model::history::{self, HistoryPolicy};
 use crate::model::openai::OpenAiProvider;
 use crate::model::prompt::{self, ChangesetSummary, ContextFile, PromptMode};
 use crate::model::{
@@ -68,6 +69,35 @@ pub struct TurnFailure {
     pub budget: bool,
 }
 
+/// Why assembling a request failed (V3 Phase 5). A store error, or the
+/// mandatory current material alone exceeding the request budget — in which
+/// case the bounding category is disclosed, never its content, and no provider
+/// call is made.
+#[derive(Debug)]
+pub enum BuildRequestError {
+    Store(crate::store::StoreError),
+    ContextBudgetExceeded { category: String },
+}
+
+impl std::fmt::Display for BuildRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildRequestError::Store(error) => write!(f, "{error}"),
+            BuildRequestError::ContextBudgetExceeded { category } => write!(
+                f,
+                "context_budget_exceeded: the mandatory current {category} alone exceeds the request context budget. \
+                 Reduce it or raise the context token guard in Settings."
+            ),
+        }
+    }
+}
+
+impl From<crate::store::StoreError> for BuildRequestError {
+    fn from(error: crate::store::StoreError) -> Self {
+        BuildRequestError::Store(error)
+    }
+}
+
 /// Section 16's request, assembled from store rows: base + instructions +
 /// changeset and typed mode guidance + pinned context, the flattened history
 /// (decision C5) minus `exclude_message_id`, and the current user message.
@@ -85,7 +115,7 @@ pub fn build_request(
     prompt_mode: PromptMode,
     run_state: Option<prompt::RunPromptState>,
     tool_choice: ToolChoice,
-) -> Result<ChatRequest, crate::store::StoreError> {
+) -> Result<ChatRequest, BuildRequestError> {
     let history = db.with(|conn| messages::list(conn, conversation_id))?;
     let history: Vec<Message> = history
         .into_iter()
@@ -132,24 +162,154 @@ pub fn build_request(
         PromptMode::Reformat,
         run_state,
     );
+    // V3 Phase 5: bound conversation history deterministically before
+    // rendering. Older state becomes a compact ledger from Store facts; the
+    // newest complete messages are kept verbatim within the derived budget.
+    let policy = HistoryPolicy::from_context_ceiling(settings.guards.max_context_tokens);
+    let ledger_facts = build_ledger_facts(db, project, conversation_id, &summaries)?;
+    let compacted = history::compact(&history, &summaries, &ledger_facts, &policy);
+
+    let mut prompt_bundle =
+        prompt::build_bundle(&project.instructions, symbol_map, context, runtime);
+    let history_manifest = prompt::HistoryManifest {
+        total_messages: compacted.stats.total_messages,
+        recent_included: compacted.stats.recent_included,
+        ledger_represented: compacted.stats.ledger_represented,
+        omitted: compacted.stats.omitted,
+        ledger_tokens: compacted.stats.ledger_tokens,
+        history_tokens: compacted.stats.history_tokens,
+        cutoff_message_id: compacted.stats.cutoff_message_id,
+    };
+    prompt::set_history_manifest(&mut prompt_bundle, history_manifest);
+
+    // Mandatory current material must fit on its own; if it does not, fail
+    // before dispatch and disclose which category bound the request, not its
+    // content (V3 Phase 5). History is compactable and therefore excluded here.
+    if let Some(category) = over_mandatory_budget(
+        &prompt_bundle,
+        user_message,
+        &user_images,
+        settings.guards.max_context_tokens,
+    ) {
+        return Err(BuildRequestError::ContextBudgetExceeded { category });
+    }
+
     Ok(ChatRequest {
         provider: settings.provider.clone(),
         base_url: settings.provider_base_url.clone(),
         model: settings.model.clone(),
-        prompt_bundle: prompt::build_bundle(&project.instructions, symbol_map, context, runtime),
+        prompt_bundle,
         reformat_prompt_bundle: prompt::build_bundle(
             &project.instructions,
             symbol_map,
             context,
             reformat_runtime,
         ),
-        history: prompt::history_from_messages(&history, &summaries),
+        history: compacted.messages,
         user_message: user_message.to_owned(),
         user_images,
         tools: vec![prompt::changeset_tool()],
         tool_choice,
         agent,
         agent_tools,
+    })
+}
+
+/// Estimates whether the mandatory current material — system instructions,
+/// current structured evidence, tool schemas, and the current user message
+/// plus any images — exceeds the request context budget on its own. Returns
+/// the bounding category name when it does. History is compactable and is not
+/// counted here.
+fn over_mandatory_budget(
+    bundle: &prompt::PromptBundle,
+    user_message: &str,
+    user_images: &[ImageAttachment],
+    max_context_tokens: i64,
+) -> Option<String> {
+    // A conservative ceiling for mandatory material: the retrieved-context
+    // guard plus a fixed reserve for stable instructions and tool schemas.
+    const INSTRUCTION_TOOL_RESERVE: i64 = 4_000;
+    let ceiling = max_context_tokens + INSTRUCTION_TOOL_RESERVE;
+
+    let system = prompt::render_system_instructions(bundle);
+    let evidence_chars: usize = bundle
+        .messages
+        .iter()
+        .map(|m| m.content.to_string().chars().count())
+        .sum();
+    let system_tokens = (system.chars().count() as i64 / 4).max(0);
+    let evidence_tokens = (evidence_chars as i64 / 4).max(0);
+    let user_tokens = (user_message.chars().count() as i64 / 4).max(0)
+        + user_images.len() as i64 * crate::cost::ESTIMATED_TOKENS_PER_IMAGE;
+
+    if system_tokens + evidence_tokens + user_tokens <= ceiling {
+        return None;
+    }
+    // Disclose the single largest bounding category, not its content.
+    let category = if evidence_tokens >= user_tokens && evidence_tokens >= system_tokens {
+        "project evidence"
+    } else if user_tokens >= system_tokens {
+        "user request"
+    } else {
+        "system instructions"
+    };
+    Some(category.to_owned())
+}
+
+/// Assembles the ledger's authoritative Store facts for a conversation (V3
+/// Phase 5): each changeset's id, summary, status, origin, attempt, and paths,
+/// plus its run's terminal facts where one exists. Reuses the changeset paths
+/// already gathered for `summaries`; adds only the changeset row metadata and
+/// run lookup. No new table is introduced.
+fn build_ledger_facts(
+    db: &Db,
+    project: &Project,
+    conversation_id: i64,
+    summaries: &HashMap<i64, ChangesetSummary>,
+) -> Result<history::LedgerFacts, crate::store::StoreError> {
+    let ids = db.with(|conn| messages::changeset_ids(conn, conversation_id))?;
+    let mut changesets = Vec::new();
+    for id in ids {
+        let Some(changeset) = db.with(|conn| cs_store::get(conn, id))? else {
+            continue;
+        };
+        let paths = summaries
+            .get(&id)
+            .map(|s| s.paths.clone())
+            .unwrap_or_default();
+        let run = match changeset.run_id {
+            Some(run_id) => match db.with(|conn| crate::store::runs::get(conn, run_id))? {
+                Some(run) => {
+                    let failed_stage = db
+                        .with(|conn| crate::store::runs::last_failed_stage(conn, run_id))?
+                        .map(|stage| stage.as_str().to_owned());
+                    Some(history::LedgerRun {
+                        id: run.id,
+                        status: run.status.as_str().to_owned(),
+                        failed_stage,
+                        attempts_used: run.attempts_used,
+                        attempts_limit: run.attempts_limit,
+                        cost_usd: run.cost_usd_total,
+                    })
+                }
+                None => None,
+            },
+            None => None,
+        };
+        changesets.push(history::LedgerChangeset {
+            id,
+            summary: changeset.summary,
+            status: changeset.status.as_str().to_owned(),
+            origin: changeset.origin.as_str().to_owned(),
+            attempt: changeset.repair_attempt,
+            paths,
+            run,
+        });
+    }
+    Ok(history::LedgerFacts {
+        project_name: project.name.clone(),
+        conversation_id,
+        changesets,
     })
 }
 
@@ -222,7 +382,43 @@ async fn stream_agent(
                     return (CallOutcome::Failed(failure), final_text);
                 }
             }
-            (CallOutcome::Completed(done.completion), final_text)
+            // V3 Phase 4: the factual runtime outcome drives persistence. The
+            // durable text was already committed to the buffer by the
+            // round-scoped sink; only a proposal carries a terminal tool call.
+            let completion = match done.outcome {
+                crate::agent::AgentTurnOutcome::Responded
+                | crate::agent::AgentTurnOutcome::LimitReached { .. } => Completion::default(),
+                crate::agent::AgentTurnOutcome::Proposed { changeset_call } => Completion {
+                    usage: Default::default(),
+                    tool_calls: vec![changeset_call],
+                },
+                // The orchestrator surfaces these through the Err channel; they
+                // are named here for exhaustiveness only.
+                crate::agent::AgentTurnOutcome::ProviderFailed(error) => {
+                    let (code, message) = model_error_parts(&error);
+                    let failure = TurnFailure {
+                        budget: matches!(error, ModelError::Budget { .. }),
+                        code,
+                        message: message.clone(),
+                    };
+                    let _ = db.with(|conn| {
+                        messages::set_delivery_status(conn, message_id, DeliveryStatus::Failed)
+                    });
+                    app.emit(
+                        "message:error",
+                        &serde_json::json!({"messageId":message_id,"message":message}),
+                    )
+                    .ok();
+                    return (CallOutcome::Failed(failure), final_text);
+                }
+                crate::agent::AgentTurnOutcome::Cancelled => {
+                    let _ = db.with(|conn| {
+                        messages::set_delivery_status(conn, message_id, DeliveryStatus::Cancelled)
+                    });
+                    return (CallOutcome::Cancelled, final_text);
+                }
+            };
+            (CallOutcome::Completed(completion), final_text)
         }
         Err(ModelError::Cancelled) => {
             let _ = db.with(|conn| {
@@ -451,11 +647,18 @@ fn audit_prompt_manifest(app: &AppHandle, spec: &TurnSpec, message_id: i64, req:
                 "provider": req.provider,
                 "model": req.model,
                 "version": manifest.version,
+                "rendererVersion": manifest.renderer_version,
                 "mode": manifest.mode,
                 "sections": manifest.sections,
+                "messages": manifest.messages,
+                "messageCounts": manifest.message_counts,
                 "availableTools": manifest.available_tools,
+                "agentEnabled": manifest.agent_enabled,
+                "webSearchAvailable": manifest.web_search_available,
+                "reducedCapabilities": manifest.reduced_capabilities,
                 "estimatedTokens": manifest.estimated_tokens,
                 "evidenceBlocks": manifest.evidence_blocks,
+                "history": manifest.history,
                 "historyMessages": req.history.len(),
             })
             .to_string(),

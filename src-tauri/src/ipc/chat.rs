@@ -341,14 +341,16 @@ pub async fn send_message(
         )
         .await;
 
-    let labels: Vec<String> = resolved.blocks.iter().map(|b| b.label()).collect();
     let context_files: Vec<ContextFile<'_>> = resolved
         .blocks
         .iter()
-        .zip(labels.iter())
-        .map(|(b, label)| ContextFile {
-            path: label,
+        .map(|b| ContextFile {
+            path: &b.path,
             content: &b.text,
+            source: b.source.as_str(),
+            revision: crate::model::prompt::content_revision(&b.text),
+            line_range: b.lines,
+            truncated: false,
         })
         .collect();
 
@@ -373,7 +375,16 @@ pub async fn send_message(
         crate::model::prompt::PromptMode::Interactive,
         None,
         ToolChoice::Auto,
-    )?;
+    )
+    .map_err(|error| match error {
+        turn::BuildRequestError::Store(store) => IpcError::from(store),
+        turn::BuildRequestError::ContextBudgetExceeded { category } => {
+            IpcError::BudgetExceeded(format!(
+                "This request's mandatory context ({category}) is too large to send. \
+                 Reduce it, or raise the context token guard in Settings → Safety & budgets."
+            ))
+        }
+    })?;
 
     // Section 14 / Phase 7 G4: a send that would pass the daily ceiling is
     // refused before dispatch, with the request in hand for the estimate.

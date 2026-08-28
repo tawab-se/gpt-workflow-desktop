@@ -128,14 +128,16 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
     ) {
         return RepairOutcome::Failed(e.to_string());
     }
-    let labels: Vec<String> = resolved.blocks.iter().map(|b| b.label()).collect();
     let context_files: Vec<ContextFile<'_>> = resolved
         .blocks
         .iter()
-        .zip(labels.iter())
-        .map(|(b, label)| ContextFile {
-            path: label,
+        .map(|b| ContextFile {
+            path: &b.path,
             content: &b.text,
+            source: b.source.as_str(),
+            revision: crate::model::prompt::content_revision(&b.text),
+            line_range: b.lines,
+            truncated: false,
         })
         .collect();
 
