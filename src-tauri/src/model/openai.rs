@@ -70,7 +70,7 @@ impl Provider for OpenAiProvider {
     ) -> Result<Completion, ModelError> {
         let key = self.api_key()?;
         let url = join_url(&req.base_url, "chat/completions")?;
-        let body = build_request_body(req);
+        let body = build_request_body(req)?;
 
         let mut attempt = 0u32;
         loop {
@@ -176,11 +176,20 @@ async fn consume_stream(
     Ok(Completion { usage, tool_calls })
 }
 
-fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
-    let mut messages = Vec::with_capacity(req.history.len() + 2);
+fn build_request_body(req: &ChatRequest) -> Result<ChatCompletionRequest, ModelError> {
+    let evidence = req.evidence_messages();
+    let mut messages = Vec::with_capacity(req.history.len() + evidence.len() + 2);
     messages.push(text_message("system", req.system_prompt()));
     for m in &req.history {
         messages.push(text_message(role_wire_name(m.role), m.content.clone()));
+    }
+    // V3 Phase 3: project guidance and evidence are typed synthetic user
+    // messages placed before the current user request, never merged into the
+    // system message or into the user's own turn.
+    for message in evidence {
+        let content =
+            crate::model::prompt::render_message_content(message).map_err(ModelError::Parse)?;
+        messages.push(text_message("user", content));
     }
     messages.push(user_message(req));
 
@@ -208,7 +217,7 @@ fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
         })
     };
 
-    ChatCompletionRequest {
+    Ok(ChatCompletionRequest {
         model: req.model.clone(),
         messages,
         stream: true,
@@ -217,7 +226,7 @@ fn build_request_body(req: &ChatRequest) -> ChatCompletionRequest {
         },
         tools,
         tool_choice,
-    }
+    })
 }
 
 /// `tool_result` (Phase 5's repair feedback) has no Chat Completions role of

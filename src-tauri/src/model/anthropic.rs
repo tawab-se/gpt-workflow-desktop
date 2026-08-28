@@ -128,7 +128,7 @@ impl Provider for AnthropicProvider {
             base_url: req.base_url.clone(),
             model: req.model.clone(),
             system: req.system_prompt(),
-            messages: initial_messages(req),
+            messages: initial_messages(req)?,
             tools: req.provider_tools().map(anthropic_tool).collect(),
             tool_choice: match &req.tool_choice {
                 ToolChoice::Auto => json!({"type":"auto","disable_parallel_tool_use":true}),
@@ -341,7 +341,7 @@ async fn consume_stream(
     Ok(completed)
 }
 
-pub fn initial_messages(req: &ChatRequest) -> Vec<Value> {
+pub fn initial_messages(req: &ChatRequest) -> Result<Vec<Value>, ModelError> {
     let mut messages = Vec::new();
     for message in &req.history {
         let role = match message.role {
@@ -350,8 +350,16 @@ pub fn initial_messages(req: &ChatRequest) -> Vec<Value> {
         };
         messages.push(json!({"role":role,"content":message.content}));
     }
+    // V3 Phase 3: project guidance and evidence become user turns placed
+    // before the current user request, so untrusted repository content never
+    // enters the `system` blocks and the current request stays distinct.
+    for evidence in req.evidence_messages() {
+        let content =
+            crate::model::prompt::render_message_content(evidence).map_err(ModelError::Parse)?;
+        messages.push(json!({"role": "user", "content": content}));
+    }
     messages.push(user_message(req));
-    messages
+    Ok(messages)
 }
 
 /// The current user turn, as a plain string when there are no images, or as

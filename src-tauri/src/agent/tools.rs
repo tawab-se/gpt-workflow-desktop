@@ -1,7 +1,9 @@
 //! Strict, read-only local Agent tools. Every path and content result passes
 //! project-root, exclusion, denylist, token, and audit gates before dispatch.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -153,36 +155,36 @@ pub fn supported_names() -> &'static str {
 
 pub fn specs(include_changeset: Value, available: Availability) -> Vec<Value> {
     let mut specs = vec![
-        json!({"type":"function","name":LIST_PROJECT_FILES,"description":"List project-relative files by path, extension, and directory without reading their contents.","strict":true,
+        json!({"type":"function","name":LIST_PROJECT_FILES,"description":DESC_LIST_PROJECT_FILES,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "path_prefix":{"type":["string","null"]},"query":{"type":["string","null"]},
             "extensions":{"type":["array","null"],"items":{"type":"string"}},"max_results":{"type":["integer","null"]}},
             "required":["path_prefix","query","extensions","max_results"]}}),
-        json!({"type":"function","name":READ_PROJECT_FILES,"description":"Read up to a small bounded batch of known project files, optionally by inclusive line range.","strict":true,
+        json!({"type":"function","name":READ_PROJECT_FILES,"description":DESC_READ_PROJECT_FILES,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "files":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
               "properties":{"path":{"type":"string"},"start_line":{"type":["integer","null"]},"end_line":{"type":["integer","null"]}},
               "required":["path","start_line","end_line"]}}},"required":["files"]}}),
     ];
     if available.probe {
-        specs.insert(1, json!({"type":"function","name":SEARCH_PROJECT,"description":"Search the current project for relevant semantic code blocks. Use this before guessing which files contain an implementation.","strict":true,
+        specs.insert(1, json!({"type":"function","name":SEARCH_PROJECT,"description":DESC_SEARCH_PROJECT,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "query":{"type":"string"},"path_prefix":{"type":["string","null"]},"max_results":{"type":["integer","null"]}},
             "required":["query","path_prefix","max_results"]}}));
-        specs.insert(2, json!({"type":"function","name":INSPECT_SYMBOLS,"description":"Inspect compact function, class, type, and export signatures in known project files without reading their bodies.","strict":true,
+        specs.insert(2, json!({"type":"function","name":INSPECT_SYMBOLS,"description":DESC_INSPECT_SYMBOLS,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "files":{"type":"array","minItems":1,"items":{"type":"string"}},
             "symbol_query":{"type":["string","null"]},"max_symbols_per_file":{"type":["integer","null"]}},
             "required":["files","symbol_query","max_symbols_per_file"]}}));
     }
     if available.git {
-        specs.push(json!({"type":"function","name":GET_GIT_CONTEXT,"description":"Read bounded Git working-tree status and optional diffs for explicitly named safe paths. Never mutates Git.","strict":true,
+        specs.push(json!({"type":"function","name":GET_GIT_CONTEXT,"description":DESC_GET_GIT_CONTEXT,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "paths":{"type":"array","items":{"type":"string"}},"include_diff":{"type":"boolean"},
             "max_diff_chars":{"type":["integer","null"]}},"required":["paths","include_diff","max_diff_chars"]}}));
     }
     if available.diagnostics {
-        specs.push(json!({"type":"function","name":GET_RUN_DIAGNOSTICS,"description":"Read the bounded persisted diagnostics for the latest or a selected run in this project. Never executes or controls a run.","strict":true,
+        specs.push(json!({"type":"function","name":GET_RUN_DIAGNOSTICS,"description":DESC_GET_RUN_DIAGNOSTICS,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "run_id":{"type":["integer","null"]},"failed_only":{"type":"boolean"},
             "max_excerpt_chars":{"type":["integer","null"]}},"required":["run_id","failed_only","max_excerpt_chars"]}}));
@@ -190,6 +192,24 @@ pub fn specs(include_changeset: Value, available: Availability) -> Vec<Value> {
     specs.push(include_changeset);
     specs
 }
+
+/// Authoritative provider tool descriptions (V3 Phase 3). Each states purpose
+/// and trigger, important return fields, whether content may be partial or
+/// truncated, the stable error codes and how to recover, retry safety, and
+/// mutation/side-effect status. These are single-source: `search_web` and
+/// `propose_changeset` documentation live with their own definitions, and the
+/// task prompts no longer restate per-tool routing.
+pub const DESC_LIST_PROJECT_FILES: &str = "Purpose: list project-relative file paths with extension and byte size, without reading contents. Trigger: to discover layout or confirm a path before reading. Returns `files` ([{path, extension, sizeBytes}]), `withheld` (count hidden by exclusions/denylist), and `truncated`. Results are metadata only and may be truncated or withheld. Errors (recover by fixing the argument): `invalid_arguments` (query too long or bad extensions), `invalid_path` (path_prefix is not a directory). Read-only, no side effects; safe to retry, though an unchanged repeat returns nothing new.";
+
+pub const DESC_SEARCH_PROJECT: &str = "Purpose: find relevant semantic code blocks by meaning, ranked. Trigger: before guessing which files contain an implementation. Returns `results` ([{path, start_line, end_line, rank, content}]) and `tokens`; content is a bounded excerpt, not whole files, and the set may be capped by max_results and the token budget. Error (recover by listing/reading directly): `discovery_unavailable` when the Probe sidecar is missing or times out. Read-only, no side effects; safe to retry, but do not repeat the same query unchanged.";
+
+pub const DESC_INSPECT_SYMBOLS: &str = "Purpose: read compact function, class, type, and export signatures for known files. Trigger: when signatures and structure are enough and file bodies are not needed. Returns `files` ([{path, symbols:[{line, kind, name, signature}]}]) and `tokens`; signatures only, never bodies, and per-file symbols may be capped. Errors (recover by correcting input or reading instead): `invalid_arguments`, `invalid_path`, `discovery_unavailable` (Probe missing). Read-only, no side effects; safe to retry.";
+
+pub const DESC_READ_PROJECT_FILES: &str = "Purpose: read exact source for a small bounded batch of known files, optionally by inclusive line range. Trigger: when you need precise content or patch anchors. Returns `files` (each {path, start_line, end_line, revision, content} on success) and `tokens`; a file may instead carry `error`: `denied` (excluded or denylisted) or `range_required` with `line_count` (too large — request a range). `revision` identifies the exact safe content; if the content is already present at the same revision the result is `already_in_context` instead of the body. Batch and range size are bounded. Argument errors: `invalid_path`, `invalid_arguments`. Read-only, no write occurs; safe to retry.";
+
+pub const DESC_GET_GIT_CONTEXT: &str = "Purpose: read bounded Git working-tree status and, for explicitly named paths, optional unified diffs. Trigger: before editing paths that may hold uncommitted user work. Returns `branch`, `detached`, `head`, `changed` ([{path, status}]) with `changedTruncated`, and `diffs` ([{path, patch, truncated}]) with an overall `truncated`; diffs are capped by max_diff_chars. Error (recover by correcting the path): `invalid_path`. Read-only; never mutates Git; safe to retry.";
+
+pub const DESC_GET_RUN_DIAGNOSTICS: &str = "Purpose: read the persisted diagnostics for the latest or a selected run. Trigger: when a run failure is relevant to the task. Returns `runId`, `status`, `attemptsUsed`/`attemptsLimit`, `costUsd`, `paths`, and `steps` ([{attempt, stage, status, exitCode, durationMs, excerpt, truncated}]); only bounded persisted excerpts are returned, never full log files or their paths, and excerpts may be truncated. Error (recover by omitting run_id for the latest run): `run_not_found`. Read-only; never executes or controls a run; safe to retry.";
 
 #[derive(Debug)]
 pub struct ToolOutput {
@@ -253,6 +273,48 @@ pub struct ToolExecution<'a> {
     pub timeout_seconds: i64,
     pub remaining_tokens: i64,
     pub max_excerpt_chars: i64,
+    /// Request-local revisions already present in the model's context — seeded
+    /// from the prompt bundle's evidence and grown as reads return new content
+    /// (V3 Phase 3 dedupe/freshness). Never cached across turns. A `Mutex`
+    /// (not `RefCell`) so the agent future stays `Send`; the guard is never
+    /// held across an await.
+    pub seen_revisions: &'a Mutex<HashSet<String>>,
+}
+
+/// The freshness key for a piece of file evidence: path, optional inclusive
+/// range, and content revision. An identical key already in context means the
+/// body does not need to be returned again; a changed revision is a new key
+/// and therefore new evidence.
+pub fn revision_key(path: &str, range: Option<(i64, i64)>, revision: &str) -> String {
+    match range {
+        Some((start, end)) => format!("{path}@{start}-{end}#{revision}"),
+        None => format!("{path}@full#{revision}"),
+    }
+}
+
+/// Seeds the request-local revision set from the seed evidence already placed
+/// in the prompt bundle, so a tool read of the same path/range/revision is
+/// recognised as already in context (V3 Phase 3). Whole-file seed blocks are
+/// keyed as full-file; range blocks keep their range.
+pub fn seed_revisions(req: &crate::model::ChatRequest) -> Mutex<HashSet<String>> {
+    let mut set = HashSet::new();
+    for message in req.evidence_messages() {
+        let content = &message.content;
+        if content.get("type").and_then(Value::as_str) != Some("project_file") {
+            continue;
+        }
+        let (Some(path), Some(revision)) = (
+            content.get("path").and_then(Value::as_str),
+            content.get("revision").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let range = content
+            .get("lineRange")
+            .and_then(|value| Some((value.get("start")?.as_i64()?, value.get("end")?.as_i64()?)));
+        set.insert(revision_key(path, range, revision));
+    }
+    Mutex::new(set)
 }
 
 impl ToolExecution<'_> {
@@ -553,14 +615,31 @@ impl ToolExecution<'_> {
                 results.push(json!({"path":resolved.relative,"error":"range_required","line_count":lines.len()}));
                 continue;
             }
+            let revision = crate::model::prompt::content_revision(&content);
+            // Dedupe/freshness: if this exact path+range is already present at
+            // the same revision (seed context or a prior read this turn), return
+            // a compact marker instead of the body. A changed revision is a new
+            // key and is returned as fresh evidence.
+            let key = revision_key(&resolved.relative, Some((start, end)), &revision);
+            let already_present = self
+                .seen_revisions
+                .lock()
+                .map(|set| set.contains(&key))
+                .unwrap_or(false);
+            if already_present {
+                selection.included = true;
+                self.record(&selection)?;
+                results.push(json!({"path":resolved.relative,"start_line":start,"end_line":end,"revision":revision,"already_in_context":true}));
+                continue;
+            }
             tokens += file_tokens;
             selection.included = true;
             self.record(&selection)?;
-            let hash = git2::Oid::hash_object(git2::ObjectType::Blob, content.as_bytes())
-                .map_err(|e| e.to_string())?
-                .to_string();
+            if let Ok(mut set) = self.seen_revisions.lock() {
+                set.insert(key);
+            }
             paths_meta.push(resolved.relative.clone());
-            results.push(json!({"path":resolved.relative,"start_line":start,"end_line":end,"content_hash":hash,"content":selected}));
+            results.push(json!({"path":resolved.relative,"start_line":start,"end_line":end,"revision":revision,"content":selected}));
         }
         let value = json!({"files":results,"tokens":tokens});
         Ok(ToolOutput {
