@@ -4,6 +4,7 @@
 //! Anthropic transports; Custom reuses the OpenAI-compatible transport.
 
 pub mod anthropic;
+pub mod history;
 pub mod openai;
 pub mod prompt;
 pub mod responses;
@@ -128,7 +129,14 @@ pub struct ChatRequest {
 
 impl ChatRequest {
     pub fn system_prompt(&self) -> String {
-        prompt::render_legacy_system(&self.prompt_bundle)
+        prompt::render_system_instructions(&self.prompt_bundle)
+    }
+
+    /// The ordered project-guidance and evidence messages for this request
+    /// (V3 Phase 3). Renderers place them after conversation history and
+    /// before the current user request, never inside system instructions.
+    pub fn evidence_messages(&self) -> &[prompt::PromptMessage] {
+        &self.prompt_bundle.messages
     }
 
     pub fn provider_tools(&self) -> impl Iterator<Item = &ToolSpec> {
