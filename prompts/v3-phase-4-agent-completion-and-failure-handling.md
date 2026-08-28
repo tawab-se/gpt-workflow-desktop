@@ -1,6 +1,7 @@
 # V3 Phase 4 — Agent completion and failure handling
 
-Status: proposed — requires Phases 1–3 and explicit approval.
+Status: implemented on 2026-08-29 after explicit approval, on the completed
+Phases 1–3 foundation.
 
 ## Objective
 
@@ -160,4 +161,124 @@ Run all required static checks and `pnpm tauri build`.
 - Safe limits yield a useful final explanation when possible.
 - Cancellation, budgets, provider errors, and protocol failures remain truthful.
 - Required checks and production build pass.
+
+## Implementation result
+
+Implemented the approved Phase 4 boundary with no migration and no new setting.
+No direct execution, direct edits, background autonomy, or new repair authority
+was added; hidden reasoning is never exposed or retained; Agent Activity remains
+the user-visible retrieval source; and existing provider retries, budgets,
+cancellation, Apply, changeset validation, and repair ceilings stay enforced.
+
+### Runtime outcomes
+
+- Added `AgentTurnOutcome` (`Responded`, `Proposed { changeset_call }`,
+  `LimitReached { kind, final_message }`, `ProviderFailed`, `Cancelled`) and
+  `AgentLimitKind` (the five safe ceilings) in `agent/mod.rs`. Outcomes are
+  facts the harness knows; prose is never classified. `AgentCompletion` now
+  carries the outcome plus web-search citations.
+
+### Round output handling
+
+- Added a round-scoped `RoundSink` in the orchestrator. Each provider round
+  streams into it; text is committed to the durable sink only once the round is
+  known terminal. A no-tool round commits its prose (`Responded`); a single
+  `propose_changeset` round commits any concise prose and returns `Proposed`; a
+  retrieval round and the one-time mixed-call correction discard their prose.
+  Deterministic `agent:round` and tool activity events are unchanged and no
+  second logs panel was added.
+
+### Limit finalization
+
+- `finalize_responses` and `finalize_anthropic` perform at most one finalization
+  call per turn on any of the five ceilings. They use
+  `prompt::finalization_system()` (the core contract + `finalize.md`, wiring
+  `PromptMode::LimitFinalization`), expose no tools (`tools: []`, Responses
+  `tool_choice:"none"` / `max_tool_calls: Some(0)`), include the retained
+  provider conversation plus compact structured limit data, record one usage
+  event, and enforce budgets first. They never run after cancellation, a budget
+  rejection, missing credentials, or a provider transport failure; in those
+  cases the turn returns a deterministic `AgentLimit` error naming the specific
+  ceiling rather than a generic model failure.
+
+### Tool failure recovery
+
+- Tool failures now return a structured `{error:{code,message,hint}}` via
+  `tool_failure_output`, keeping the stable codes and adding a short recovery
+  hint pointing at a different safe call. The canonical `seen_local_calls`
+  duplicate block is preserved, so unchanged failed calls stay blocked; a
+  failure in one retrieval pushes its error and continues, never erasing
+  evidence already gathered. No per-tool retry loop was added.
+
+### Provider parity, persistence, events
+
+- Identical outcome and finalization logic runs in the Responses and Anthropic
+  loops. Custom Chat Completions is unaffected — when the bounded agent loop is
+  unavailable (`agent_enabled() == false`) the turn uses the single-call
+  `stream_one` path and claims no finalization. Citations still come only from
+  completed hosted web-search.
+- `turn.rs` maps the outcome to the single completion/failure of the assistant
+  row: `Responded`/`LimitReached` persist the committed prose, `Proposed`
+  carries the terminal changeset call into the existing evaluate/reformat path.
+  Each row is completed or failed exactly once; discarded intermediate rounds
+  never become a completed transcript message; usage stays one event per
+  provider call including finalization; agent-tool audit rows keep their real
+  terminal status; and `audit_limit_reached` adds outcome and limit kind to the
+  structured audit data. No intermediate round prose is stored in SQLite or
+  logs.
+- `finalize.md` already matched the finalization request rules and was left
+  unchanged. No `AgentActivity.tsx` or TypeScript event-type change was needed:
+  Agent Activity is driven by the existing agent-tool rows, and no event shape
+  changed.
+
+## Manual acceptance
+
+Verified structurally and by a temporary harness (removed after use; no test
+infrastructure added). Behavior needing a live provider is noted.
+
+1. Two-round retrieval persists only terminal prose: `RoundSink` discards every
+   retrieval round and commits only the terminal round. Supported.
+2. Agent Activity still shows every round and tool call: `agent:round` and
+   `agent:tool_*` emits and audit rows are unchanged. Supported.
+3. Mixed retrieval/proposal call corrected once, no duplicate prose: the mixed
+   round discards its prose and issues the one-time protocol correction.
+   Supported.
+4. Each limit yields one finalization when budget permits: all five ceilings
+   route to a single finalization call. Supported (live text needs credentials).
+5. Finalization has no tools and cannot propose: verified
+   `finalization_system()` excludes the proposal contract and the request sends
+   no tools with `max_tool_calls: 0` / `tool_choice: "none"`. Supported.
+6. Budget-blocked and cancelled turns perform no finalization call: both
+   `finalize_*` check cancellation and budget before dispatch and return the
+   deterministic limit error. Supported.
+7. Missing credentials/provider errors remain accurate provider errors: a
+   normal round surfaces the real `ModelError`; only a finalization that cannot
+   run degrades to the deterministic limit error, per the spec. Supported.
+8. Usage and cost include a finalization call: `record_usage` runs for the
+   finalization call. Supported.
+9. No intermediate model narration stored in messages or logs: `RoundSink`
+   discards it and audits carry metadata only. Supported.
+10. Repair and reformat still produce exactly one terminal changeset when
+    successful: reformat runs on the agent-disabled `stream_one` path;
+    repair-via-agent-loop returns `Proposed`, evaluated once. Supported.
+
+## Verification
+
+Completed on 2026-08-29:
+
+```text
+pnpm typecheck                                      passed
+pnpm lint                                           passed
+cargo fmt --all --manifest-path src-tauri/Cargo.toml --check
+                                                    passed
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+                                                    passed
+git diff --check                                    passed
+pnpm tauri build                                    passed
+```
+
+The production build generated the optimized binary plus `.deb`, `.rpm`, and
+`.AppImage` packages on the Linux build host. The live limit-finalization and
+provider-parity runs across configured OpenAI, Anthropic, and Custom credentials
+are the remaining manual items; they are not compile or packaging blockers.
 

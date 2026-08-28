@@ -11,11 +11,12 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 
 use super::tools::{self, ToolExecution};
+use super::{AgentLimitKind, AgentTurnOutcome};
 use crate::model::anthropic::{
     anthropic_tool, initial_messages, AnthropicProvider, AnthropicRequest,
 };
 use crate::model::responses::{Citation, ResponsesProvider, ResponsesRequest};
-use crate::model::{ChatRequest, Completion, ModelError, Sink, ToolCall};
+use crate::model::{ChatRequest, ModelError, Sink, ToolCall};
 use crate::store::agent_tools::{self, NewAgentToolCall};
 use crate::store::messages::Role;
 use crate::store::settings;
@@ -34,8 +35,59 @@ pub struct AgentRunContext<'a> {
 }
 
 pub struct AgentCompletion {
-    pub completion: Completion,
+    /// The factual runtime outcome of the turn (V3 Phase 4).
+    pub outcome: AgentTurnOutcome,
+    /// Citations from completed hosted web-search results only.
     pub citations: Vec<Citation>,
+}
+
+/// A round-scoped sink (V3 Phase 4). Each provider round streams into it, but
+/// its text is only forwarded to the real sink — and thereby into the durable
+/// assistant message — once the round is known to be terminal. Intermediate
+/// retrieval narration is discarded, never persisted or shown as the answer.
+struct RoundSink<'a> {
+    inner: &'a mut dyn Sink,
+    round_text: String,
+}
+
+impl<'a> RoundSink<'a> {
+    fn new(inner: &'a mut dyn Sink) -> Self {
+        Self {
+            inner,
+            round_text: String::new(),
+        }
+    }
+
+    /// Forward the current round's text to the durable sink because the round
+    /// is terminal, then clear the round buffer.
+    fn commit(&mut self) {
+        if !self.round_text.is_empty() {
+            self.inner.on_delta(&self.round_text);
+        }
+        self.round_text.clear();
+    }
+
+    /// Discard the current round's text because the round was intermediate or
+    /// an invalid mixed round; nothing reaches the durable message.
+    fn discard(&mut self) {
+        self.round_text.clear();
+    }
+
+    /// Commit the accumulated finalization prose to the durable sink and return
+    /// it, so the caller can carry it in the `LimitReached` outcome.
+    fn take_final(&mut self) -> String {
+        let text = std::mem::take(&mut self.round_text);
+        if !text.is_empty() {
+            self.inner.on_delta(&text);
+        }
+        text
+    }
+}
+
+impl Sink for RoundSink<'_> {
+    fn on_delta(&mut self, text: &str) {
+        self.round_text.push_str(text);
+    }
 }
 
 pub async fn run(
@@ -50,7 +102,8 @@ pub async fn run(
     }
     let db = app.state::<Db>();
     let provider = ResponsesProvider::new(ctx.provider);
-    let mut input = initial_input(req);
+    let mut round_sink = RoundSink::new(sink);
+    let mut input = initial_input(req)?;
     let system_prompt = req.system_prompt();
     let changeset = req
         .provider_tools()
@@ -64,16 +117,26 @@ pub async fn run(
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
     let mut seen_local_calls = HashSet::new();
+    let seen_revisions = tools::seed_revisions(req);
+    let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
         if token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         if local_calls > 0 && tool_tokens >= req.agent.max_tool_tokens {
-            return Err(limit_error(
-                "tool_token_limit",
-                "Agent tool token limit reached.",
-            ));
+            return finalize_responses(
+                app,
+                &db,
+                &ctx,
+                req,
+                &input,
+                AgentLimitKind::ToolResultTokens,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
         }
         enforce_budget(&db, app, &ctx, req, &input)?;
         let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
@@ -104,7 +167,7 @@ pub async fn run(
         let response = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ModelError::Cancelled),
-            result = provider.stream(&request, sink) => result,
+            result = provider.stream(&request, &mut round_sink) => result,
         };
         let completed = match response {
             Ok(completed) => completed,
@@ -123,18 +186,29 @@ pub async fn run(
         audit_round_completed(&db, &ctx, round, round_started, completed.usage, cost);
         web_calls += completed.web_search_calls as i64;
         if web_calls > req.agent.max_web_search_calls {
-            return Err(limit_error(
-                "web_search_limit",
-                "Web search call limit reached.",
-            ));
+            round_sink.discard();
+            return finalize_responses(
+                app,
+                &db,
+                &ctx,
+                req,
+                &input,
+                AgentLimitKind::WebSearch,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
         }
         citations.extend(completed.citations.clone());
         record_web_calls(app, &db, &ctx, round, &completed.output);
 
         let function_calls = completed.function_calls;
         if function_calls.is_empty() {
+            // Terminal prose: this round's text is the durable answer.
+            round_sink.commit();
             return Ok(AgentCompletion {
-                completion: Completion::default(),
+                outcome: AgentTurnOutcome::Responded,
                 citations,
             });
         }
@@ -144,10 +218,22 @@ pub async fn run(
         {
             if function_calls.len() != 1 {
                 if protocol_correction_used {
-                    return Err(ModelError::Parse(
-                        "propose_changeset was repeatedly mixed with retrieval calls".into(),
-                    ));
+                    round_sink.discard();
+                    return finalize_responses(
+                        app,
+                        &db,
+                        &ctx,
+                        req,
+                        &input,
+                        AgentLimitKind::RepeatedProtocolCorrection,
+                        citations,
+                        &mut round_sink,
+                        token,
+                    )
+                    .await;
                 }
+                // Invalid mixed round: its prose is not persisted.
+                round_sink.discard();
                 protocol_correction_used = true;
                 audit_protocol_error(&db, &ctx, round, "mixed_terminal_call");
                 input.extend(completed.output);
@@ -157,18 +243,21 @@ pub async fn run(
                 }
                 continue;
             }
+            // Terminal proposal round: keep any concise prose it emitted.
+            round_sink.commit();
             return Ok(AgentCompletion {
-                completion: Completion {
-                    usage: Default::default(),
-                    tool_calls: vec![ToolCall {
+                outcome: AgentTurnOutcome::Proposed {
+                    changeset_call: ToolCall {
                         call_id: change.call_id.clone(),
                         name: change.name.clone(),
                         arguments: change.arguments.clone(),
-                    }],
+                    },
                 },
                 citations,
             });
         }
+        // Retrieval round: its narration is intermediate and never persisted.
+        round_sink.discard();
         input.extend(completed.output);
         for (index, call) in function_calls.into_iter().enumerate() {
             if !tools::is_local(&call.name) {
@@ -242,10 +331,8 @@ pub async fn run(
                     "status":"blocked","durationMs":0}),
                 )
                 .ok();
-                return Err(limit_error(
-                    "local_tool_call_limit",
-                    "Local tool call limit reached.",
-                ));
+                pending_limit = Some(AgentLimitKind::LocalToolCalls);
+                break;
             }
             db.with(|c| agent_tools::set_running(c, audit_id))
                 .map_err(|e| ModelError::Persistence(e.to_string()))?;
@@ -264,6 +351,7 @@ pub async fn run(
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
                 max_excerpt_chars: req.agent.max_excerpt_chars,
+                seen_revisions: &seen_revisions,
             };
             let result = tokio::select! {
                 biased;
@@ -292,10 +380,8 @@ pub async fn run(
                         })
                         .ok();
                         app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
-                        return Err(limit_error(
-                            "tool_token_limit",
-                            "Agent tool token limit reached.",
-                        ));
+                        pending_limit = Some(AgentLimitKind::ToolResultTokens);
+                        break;
                     }
                     let meta = out.result_meta.to_string();
                     db.with(|c| {
@@ -327,18 +413,145 @@ pub async fn run(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    json!({"error":{"code":tool_error_code(&error),"message":error}}).to_string()
+                    tool_failure_output(&error)
                 }
             };
             input.push(
                 json!({"type":"function_call_output","call_id":call.call_id,"output":output}),
             );
         }
+        if let Some(kind) = pending_limit {
+            return finalize_responses(
+                app,
+                &db,
+                &ctx,
+                req,
+                &input,
+                kind,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
+        }
     }
-    Err(limit_error(
-        "agent_round_limit",
-        "Agent round limit reached.",
-    ))
+    finalize_responses(
+        app,
+        &db,
+        &ctx,
+        req,
+        &input,
+        AgentLimitKind::AgentRounds,
+        citations,
+        &mut round_sink,
+        token,
+    )
+    .await
+}
+
+/// The compact structured limit data included in the finalization request.
+fn limit_data(kind: AgentLimitKind) -> Value {
+    json!({
+        "type": "runtime_limit",
+        "limit": kind.code(),
+        "description": kind.description(),
+        "note": "No further retrieval or tool calls can run. State established findings, the exact blocker, and the smallest next action.",
+    })
+}
+
+/// At most one finalization provider call for the Responses loop when a safe
+/// ceiling is reached (V3 Phase 4). It exposes no tools, includes the evidence
+/// already in the conversation plus compact limit data, records usage, and
+/// enforces budgets first. If it cannot run — cancellation, budget rejection,
+/// missing credentials, or provider transport failure — it returns the
+/// deterministic limit error naming the specific ceiling, never a generic
+/// model failure.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_responses(
+    app: &AppHandle,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    input: &[Value],
+    kind: AgentLimitKind,
+    citations: Vec<Citation>,
+    round_sink: &mut RoundSink<'_>,
+    token: &CancellationToken,
+) -> Result<AgentCompletion, ModelError> {
+    let deterministic = || limit_error(kind.code(), &limit_message(kind));
+    if token.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+    audit_limit_reached(db, ctx, kind);
+    let mut final_input = input.to_vec();
+    final_input.push(json!({"role":"user","content":limit_data(kind).to_string()}));
+    // Budget must pass before the finalization dispatch, like any other call.
+    if enforce_budget(db, app, ctx, req, &final_input).is_err() {
+        return Err(deterministic());
+    }
+    let provider = ResponsesProvider::new(ctx.provider);
+    let request = ResponsesRequest {
+        base_url: req.base_url.clone(),
+        model: req.model.clone(),
+        instructions: crate::model::prompt::finalization_system(),
+        input: final_input,
+        tools: Vec::new(),
+        tool_choice: json!("none"),
+        max_tool_calls: Some(0),
+    };
+    let started = Instant::now();
+    let response = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(ModelError::Cancelled),
+        result = provider.stream(&request, round_sink) => result,
+    };
+    let completed = match response {
+        Ok(completed) => completed,
+        Err(_) => return Err(deterministic()),
+    };
+    // One usage event for the finalization call, like any provider call.
+    let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
+    audit_round_completed(db, ctx, 0, started, completed.usage, cost);
+    let final_message = round_sink.take_final();
+    Ok(AgentCompletion {
+        outcome: AgentTurnOutcome::LimitReached {
+            kind,
+            final_message,
+        },
+        citations,
+    })
+}
+
+/// A structured tool-failure result with a stable code and a short recovery
+/// hint pointing at a different safe call when one could succeed (V3 Phase 4).
+fn tool_failure_output(error: &str) -> String {
+    let code = tool_error_code(error);
+    json!({"error":{"code":code,"message":error,"hint":recovery_hint(code)}}).to_string()
+}
+
+/// A one-line recovery hint for a stable tool error code.
+fn recovery_hint(code: &str) -> &'static str {
+    match code {
+        "discovery_unavailable" => {
+            "Search is unavailable; read a known file directly with read_project_files or list_project_files."
+        }
+        "invalid_path" => {
+            "Confirm the project-relative path with list_project_files, then retry."
+        }
+        "run_not_found" => "Omit run_id to read the latest run, or check available runs.",
+        "invalid_arguments" => "Re-read the tool's parameter schema and send corrected arguments.",
+        "range_required" => "The file is large; request a bounded inclusive line range.",
+        _ => "Try a different safe read-only call rather than repeating this one.",
+    }
+}
+
+/// The user-facing message for a deterministic limit error when finalization
+/// cannot run.
+fn limit_message(kind: AgentLimitKind) -> String {
+    format!(
+        "Reached {} before a final answer, and a summary could not be generated.",
+        kind.description()
+    )
 }
 
 async fn run_anthropic(
@@ -350,7 +563,8 @@ async fn run_anthropic(
 ) -> Result<AgentCompletion, ModelError> {
     let db = app.state::<Db>();
     let provider = AnthropicProvider::new(ctx.provider);
-    let mut messages = initial_messages(req);
+    let mut round_sink = RoundSink::new(sink);
+    let mut messages = initial_messages(req)?;
     let system_prompt = req.system_prompt();
     let changeset = req
         .provider_tools()
@@ -376,16 +590,26 @@ async fn run_anthropic(
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
     let mut seen_local_calls = HashSet::new();
+    let seen_revisions = tools::seed_revisions(req);
+    let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
         if token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         if local_calls > 0 && tool_tokens >= req.agent.max_tool_tokens {
-            return Err(limit_error(
-                "tool_token_limit",
-                "Agent tool token limit reached.",
-            ));
+            return finalize_anthropic(
+                app,
+                &db,
+                &ctx,
+                req,
+                &messages,
+                AgentLimitKind::ToolResultTokens,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
         }
         enforce_budget(&db, app, &ctx, req, &messages)?;
         let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
@@ -416,7 +640,7 @@ async fn run_anthropic(
         let response = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ModelError::Cancelled),
-            result = provider.stream_messages(&request, sink) => result,
+            result = provider.stream_messages(&request, &mut round_sink) => result,
         };
         let completed = match response {
             Ok(completed) => completed,
@@ -435,18 +659,29 @@ async fn run_anthropic(
         audit_round_completed(&db, &ctx, round, round_started, completed.usage, cost);
         web_calls += completed.web_search_calls as i64;
         if web_calls > req.agent.max_web_search_calls {
-            return Err(limit_error(
-                "web_search_limit",
-                "Web search call limit reached.",
-            ));
+            round_sink.discard();
+            return finalize_anthropic(
+                app,
+                &db,
+                &ctx,
+                req,
+                &messages,
+                AgentLimitKind::WebSearch,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
         }
         citations.extend(completed.citations.clone());
         record_web_calls(app, &db, &ctx, round, &completed.output);
 
         let function_calls = completed.tool_calls;
         if function_calls.is_empty() {
+            // Terminal prose: this round's text is the durable answer.
+            round_sink.commit();
             return Ok(AgentCompletion {
-                completion: Completion::default(),
+                outcome: AgentTurnOutcome::Responded,
                 citations,
             });
         }
@@ -456,10 +691,22 @@ async fn run_anthropic(
         {
             if function_calls.len() != 1 {
                 if protocol_correction_used {
-                    return Err(ModelError::Parse(
-                        "propose_changeset was repeatedly mixed with retrieval calls".into(),
-                    ));
+                    round_sink.discard();
+                    return finalize_anthropic(
+                        app,
+                        &db,
+                        &ctx,
+                        req,
+                        &messages,
+                        AgentLimitKind::RepeatedProtocolCorrection,
+                        citations,
+                        &mut round_sink,
+                        token,
+                    )
+                    .await;
                 }
+                // Invalid mixed round: its prose is not persisted.
+                round_sink.discard();
                 protocol_correction_used = true;
                 audit_protocol_error(&db, &ctx, round, "mixed_terminal_call");
                 messages.push(json!({"role":"assistant","content":completed.output}));
@@ -468,15 +715,18 @@ async fn run_anthropic(
                 messages.push(json!({"role":"user","content":results}));
                 continue;
             }
+            // Terminal proposal round: keep any concise prose it emitted.
+            round_sink.commit();
             return Ok(AgentCompletion {
-                completion: Completion {
-                    usage: Default::default(),
-                    tool_calls: vec![change.clone()],
+                outcome: AgentTurnOutcome::Proposed {
+                    changeset_call: change.clone(),
                 },
                 citations,
             });
         }
 
+        // Retrieval round: its narration is intermediate and never persisted.
+        round_sink.discard();
         messages.push(json!({"role":"assistant","content":completed.output}));
         let mut tool_results = Vec::new();
         for (index, call) in function_calls.into_iter().enumerate() {
@@ -545,10 +795,8 @@ async fn run_anthropic(
                 })
                 .ok();
                 app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
-                return Err(limit_error(
-                    "local_tool_call_limit",
-                    "Local tool call limit reached.",
-                ));
+                pending_limit = Some(AgentLimitKind::LocalToolCalls);
+                break;
             }
             db.with(|connection| agent_tools::set_running(connection, audit_id))
                 .map_err(|error| ModelError::Persistence(error.to_string()))?;
@@ -567,6 +815,7 @@ async fn run_anthropic(
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
                 max_excerpt_chars: req.agent.max_excerpt_chars,
+                seen_revisions: &seen_revisions,
             };
             let result = tokio::select! {
                 biased;
@@ -595,10 +844,8 @@ async fn run_anthropic(
                         })
                         .ok();
                         app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
-                        return Err(limit_error(
-                            "tool_token_limit",
-                            "Agent tool token limit reached.",
-                        ));
+                        pending_limit = Some(AgentLimitKind::ToolResultTokens);
+                        break;
                     }
                     let meta = output.result_meta.to_string();
                     db.with(|connection| {
@@ -630,7 +877,7 @@ async fn run_anthropic(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    json!({"error":{"code":tool_error_code(&error),"message":error}}).to_string()
+                    tool_failure_output(&error)
                 }
             };
             tool_results.push(json!({
@@ -640,11 +887,92 @@ async fn run_anthropic(
             }));
         }
         messages.push(json!({"role":"user","content":tool_results}));
+        if let Some(kind) = pending_limit {
+            return finalize_anthropic(
+                app,
+                &db,
+                &ctx,
+                req,
+                &messages,
+                kind,
+                citations,
+                &mut round_sink,
+                token,
+            )
+            .await;
+        }
     }
-    Err(limit_error(
-        "agent_round_limit",
-        "Agent round limit reached.",
-    ))
+    finalize_anthropic(
+        app,
+        &db,
+        &ctx,
+        req,
+        &messages,
+        AgentLimitKind::AgentRounds,
+        citations,
+        &mut round_sink,
+        token,
+    )
+    .await
+}
+
+/// At most one finalization provider call for the Anthropic loop when a safe
+/// ceiling is reached (V3 Phase 4). Mirrors `finalize_responses`: no tools,
+/// evidence already in the conversation plus compact limit data, usage
+/// recorded, budgets enforced first, and a deterministic limit error rather
+/// than a generic failure when it cannot run.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_anthropic(
+    app: &AppHandle,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    messages: &[Value],
+    kind: AgentLimitKind,
+    citations: Vec<Citation>,
+    round_sink: &mut RoundSink<'_>,
+    token: &CancellationToken,
+) -> Result<AgentCompletion, ModelError> {
+    let deterministic = || limit_error(kind.code(), &limit_message(kind));
+    if token.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+    audit_limit_reached(db, ctx, kind);
+    let mut final_messages = messages.to_vec();
+    final_messages.push(json!({"role":"user","content":limit_data(kind).to_string()}));
+    if enforce_budget(db, app, ctx, req, &final_messages).is_err() {
+        return Err(deterministic());
+    }
+    let provider = AnthropicProvider::new(ctx.provider);
+    let request = AnthropicRequest {
+        base_url: req.base_url.clone(),
+        model: req.model.clone(),
+        system: crate::model::prompt::finalization_system(),
+        messages: final_messages,
+        tools: Vec::new(),
+        tool_choice: json!({"type":"auto"}),
+        max_tokens: 16_384,
+    };
+    let started = Instant::now();
+    let response = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(ModelError::Cancelled),
+        result = provider.stream_messages(&request, round_sink) => result,
+    };
+    let completed = match response {
+        Ok(completed) => completed,
+        Err(_) => return Err(deterministic()),
+    };
+    let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
+    audit_round_completed(db, ctx, 0, started, completed.usage, cost);
+    let final_message = round_sink.take_final();
+    Ok(AgentCompletion {
+        outcome: AgentTurnOutcome::LimitReached {
+            kind,
+            final_message,
+        },
+        citations,
+    })
 }
 
 fn response_function_from_value(tool: &Value) -> Value {
@@ -657,7 +985,7 @@ fn response_function_from_value(tool: &Value) -> Value {
     })
 }
 
-fn initial_input(req: &ChatRequest) -> Vec<Value> {
+fn initial_input(req: &ChatRequest) -> Result<Vec<Value>, ModelError> {
     let mut input = Vec::new();
     for message in &req.history {
         let role = match message.role {
@@ -667,8 +995,16 @@ fn initial_input(req: &ChatRequest) -> Vec<Value> {
         };
         input.push(json!({"role":role,"content":message.content}));
     }
+    // V3 Phase 3: project guidance and seed evidence are ordered input
+    // messages before the current user request; the stable instructions stay
+    // in the Responses `instructions` field, and the current request is last.
+    for evidence in req.evidence_messages() {
+        let content =
+            crate::model::prompt::render_message_content(evidence).map_err(ModelError::Parse)?;
+        input.push(json!({"role": "user", "content": content}));
+    }
     input.push(user_input(req));
-    input
+    Ok(input)
 }
 
 /// The current user turn, as a plain string when there are no images, or as
@@ -845,6 +1181,26 @@ fn audit_protocol_error(db: &Db, ctx: &AgentRunContext<'_>, round: i64, code: &s
                 "runId": ctx.run_id,
                 "round": round,
                 "code": code,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Records that a safe ceiling was reached and finalization is being attempted
+/// (V3 Phase 4): outcome and limit kind, metadata only.
+fn audit_limit_reached(db: &Db, ctx: &AgentRunContext<'_>, kind: AgentLimitKind) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Info,
+        "chat",
+        "agent limit reached, finalizing",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "runId": ctx.run_id,
+                "outcome": "limit_reached",
+                "limitKind": kind.code(),
             })
             .to_string(),
         ),
