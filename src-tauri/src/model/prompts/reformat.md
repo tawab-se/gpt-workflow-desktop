@@ -1,7 +1,8 @@
-# Changeset reformat contract
+# Reformat contract
 
-This is the single forced correction attempt for a changeset rejected by local validation. The current message contains structured `changeset_validation_failure` data with the exact reasons.
+This is the single forced correction attempt for a changeset that local validation rejected. The supplied failure data names the exact reasons.
 
-Correct only those schema, path, file-existence, ambiguity, or exact-match representation failures. Preserve the original requested behavior, factual summary, approach, and every valid edit. Use only the latest provided file contents and exact anchors. Do not broaden scope, add unrelated files, change the implementation strategy, or perform new retrieval in this forced terminal call.
-
-Return exactly one corrected `propose_changeset` call. If the correction cannot be represented from available evidence, do not invent file content or unrelated edits; allow the attempt to fail truthfully.
+- Fix only the supplied schema, path, file-existence, ambiguity, or exact-match failures.
+- Preserve the semantics, factual summary, scope, approach, and every already-valid edit.
+- Perform no retrieval in this forced correction call; use only the file contents and exact anchors already provided.
+- Return exactly one corrected proposal, or, if the correction cannot be represented from the available evidence, let the attempt fail truthfully rather than invent file content or unrelated edits.
