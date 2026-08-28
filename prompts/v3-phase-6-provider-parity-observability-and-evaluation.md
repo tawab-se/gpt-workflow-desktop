@@ -1,6 +1,10 @@
 # V3 Phase 6 — Provider parity, observability, and evaluation
 
-Status: proposed — requires Phases 1–5 and explicit approval.
+Status: implemented on 2026-08-29 after explicit approval, on the completed
+Phases 1–5 foundation. Static checks and the Linux production build pass; the
+manual provider matrix and Windows packaging remain pending real credentials
+and hardware and are documented as such (V3 is not accepted on static checks
+alone).
 
 ## Objective
 
@@ -198,4 +202,102 @@ client release.
 - Rollback is small and documented.
 - Required static checks, production build, and available Windows acceptance
   pass.
+
+## Implementation result
+
+Implemented the approved Phase 6 boundary. No capability was added; no automated
+test, prompt-evaluation dependency, hosted telemetry, tracing service,
+migration, user-facing panel, external service, or new dependency was
+introduced. No raw prompts, user messages, project files, tool results, images,
+keys, or source excerpts are logged. Reasoning effort, verbosity, caching, and
+prompt versions are not exposed as new settings. The Apply/review/run flow is
+unchanged.
+
+### Provider parity matrix
+
+Documented the logical-to-wire mapping for OpenAI Responses, Anthropic Messages,
+and Custom Chat Completions in `docs/prompt-evaluation.md`, and verified it
+against the actual renderers: core/task/runtime in the stable instruction slot;
+project guidance and seed evidence as ordered messages before the current
+request; provider-native tool schemas and tool-result shapes; the current user
+request last and distinct; and native citations only where the provider supplies
+them. All three renderers already fail locally (`ModelError::Parse`) before
+dispatch if a required instruction or evidence message cannot be rendered, so a
+parity error never silently drops content.
+
+### Provider parameter policy
+
+Verified — no code change was required. Prompt behavior is provider-neutral;
+reasoning effort, verbosity, and `response_format` are not set on any request
+body, so documented provider defaults apply; the stable core/task/proposal
+prefix leads and the dynamic runtime/history/evidence sections trail, keeping
+the cacheable prefix first; and cached-token counts are read only from each
+provider's own usage report (`prompt_tokens_details.cached_tokens`, Anthropic
+`cache_read + cache_created`, Responses `input_tokens_details.cached_tokens`),
+never estimated. Anthropic cache-control blocks were intentionally not added
+(conservative default; only permissible if demonstrably semantics-preserving).
+
+### Prompt manifest and audit
+
+Finalized `PromptManifest` with a new `renderer_version` (`RENDERER_VERSION =
+devloop-renderer-v3.6`, advanced only by an explicit code change), logical
+`message_counts` by kind, `agent_enabled`/`web_search_available`, and
+`reduced_capabilities` flags, alongside the existing prompt version, mode,
+ordered section kinds and tokens, per-message metadata, history compaction
+counts, exposed tool names, total estimated tokens, and evidence-block count.
+`reduced_capabilities` records the safe single-call fallback when the bounded
+agent loop or hosted web search is unavailable (`no_agent_loop_single_call`,
+`no_limit_finalization`, `no_hosted_web_search`) — recorded, never applied
+silently. The pre-dispatch audit logs the finalized manifest (counts,
+identifiers, and versions only) and a temporary harness confirmed no evidence
+body or guidance text appears in the serialized manifest.
+
+### Cost estimation
+
+`estimate_prompt_tokens` now also counts the rendered logical guidance/evidence
+messages, which it previously omitted, so the pre-dispatch budget reflects the
+whole request. This is the only cost change.
+
+### Evaluation, rollout, documentation
+
+Added `docs/prompt-evaluation.md`: the parity matrix, the manual worksheet (one
+row per provider/model/scenario with all required fields and the no-secrets
+rule), the twenty required scenarios, the manual procedure, the release gate
+(core subset 1–8/12–14/17/19 on OpenAI and Anthropic, Custom smoke tests,
+Windows packaging), and accepted provider-specific limitations. Rollback is a
+small revert — previous prompt files remain in source-control history, with no
+user-facing prompt selector and no parallel prompt architecture, so no gate
+constant was needed. Updated `AGENTS.md` (parity, parameter policy, finalized
+manifest, rollback), `PLAN.md` (Phase 6 entry and V3 delivery status), and
+`README.md` (user-relevant provider capability statement).
+
+## Manual acceptance
+
+The manual provider matrix in `docs/prompt-evaluation.md` requires real OpenAI,
+Anthropic, and Custom credentials and a disposable Git project, and the delivery
+subset must be repeated on Windows production packaging. Neither real
+credentials nor Windows hardware are available in this build environment, so
+those worksheet rows are intentionally left unfilled with the reason recorded.
+Per this phase's failure rules, V3 is **not** marked fully accepted from static
+checks alone; the matrix is the remaining acceptance gate before client release.
+
+## Verification
+
+Completed on 2026-08-29:
+
+```text
+pnpm typecheck                                      passed
+pnpm lint                                           passed
+cargo fmt --all --manifest-path src-tauri/Cargo.toml --check
+                                                    passed
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+                                                    passed
+git diff --check                                    passed
+pnpm tauri build                                    passed
+```
+
+The production build generated the optimized binary plus `.deb`, `.rpm`, and
+`.AppImage` packages on the Linux build host. The manual provider matrix and the
+Windows packaging subset remain pending real credentials and hardware, tracked
+in `docs/prompt-evaluation.md`.
 

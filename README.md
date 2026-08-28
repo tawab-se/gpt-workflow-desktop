@@ -19,10 +19,29 @@ changesets with the Apply gate, Git checkpoints and revert, the run loop
 (build → start → test → bounded repair), and automatic file discovery via the
 bundled Probe sidecar, cost/budgets/logs, hosted web search, and the v2 read-only
 agent toolset and mode-specific comprehensive system prompts are present.
-The V3 Phase 1 prompt foundation is also present: request assembly produces a
-versioned typed bundle, explicit runtime contract, and content-safe audit
-manifest while a compatibility renderer preserves current provider behavior.
-Packaging and clean-machine acceptance (Phase 8) follow.
+The V3 prompt architecture is present through Phase 6. Request assembly produces
+a versioned typed bundle, explicit runtime contract, and content-safe audit
+manifest (Phase 1); the prompt prose is a small stable core plus focused
+per-mode task contracts — `core`, `interactive`, `proposal`, `repair`,
+`reformat`, and `finalize` — with the current user request above project style
+and safety, permissions, budgets, and the Apply gate on top (Phase 2); project
+guidance and untrusted evidence are structured messages with content revisions
+rather than appended system prose, and tool descriptions are authoritative
+(Phase 3); every agent turn ends in a truthful runtime outcome with limit
+finalization (Phase 4); long conversations are compacted deterministically into
+a fact-only ledger (Phase 5); and logical prompt semantics are equivalent across
+the OpenAI, Anthropic, and Custom transports with an observable safe manifest
+(Phase 6). Packaging and clean-machine acceptance (Phase 8) follow.
+
+Provider capability: OpenAI and Anthropic get the full bounded agentic retrieval
+loop, hosted web search, and runtime-limit finalization. A Custom
+OpenAI-compatible endpoint gets those only if it implements the OpenAI Responses
+API; a Custom endpoint that speaks only Chat Completions uses a single provider
+call without agentic retrieval or web search, and hosted-search citations appear
+only when the provider natively supplies them. See `docs/prompt-evaluation.md`
+for the provider parity matrix, the manual evaluation procedure, and accepted
+provider-specific limitations.
+
 Each phase's prompt in `prompts/` records what was built, what deviated from
 the spec, and what was verified.
 

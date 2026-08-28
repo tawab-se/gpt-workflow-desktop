@@ -272,6 +272,93 @@ and provider dispatch. The compatibility renderer deliberately preserves the
 existing provider-visible prompt while later V3 phases remain unapproved. See
 `prompts/v3-phase-1-prompt-bundle-and-runtime-contract.md`.
 
+### Enhancement — V3 prompt architecture, Phase 2 · 4–6 h
+Replaces the long generic prompt prose with a small stable core and focused
+task contracts: `core.md`, `interactive.md`, `proposal.md`, `repair.md`,
+`reformat.md`, and `finalize.md`, superseding `base.md` and `changeset.md`.
+Each mode assembles core + its task contract, plus the proposal contract when
+`propose_changeset` is available; limit finalization is proposal-free. The
+instruction hierarchy is corrected so the current user request outranks project
+style preferences, while safety, permissions, the denylist, budgets, and the
+Apply gate stay above both. No tools, settings, UI, migrations, or dependencies
+were added. See `prompts/v3-phase-2-lean-prompt-contracts.md`.
+
+### Enhancement — V3 prompt architecture, Phase 3 · 5–7 h
+Moves project guidance, outlines, repository content, Git data, diagnostics, and
+web/tool results out of the system prompt into typed, ordered evidence messages
+placed before the current user request, which stays last and distinct. Adds the
+`PromptMessage`/`PromptAuthority` logical model and structured evidence envelopes
+(`type`, `source`, `path`, `revision`, `lineRange`, `truncated`, `content`) with
+revisions computed after safety checks. Rewrites the OpenAI Responses, Anthropic
+Messages, and Custom Chat Completions renderers to keep core/task/runtime as
+system instructions and carry guidance/evidence as ordered messages. Makes each
+provider tool description authoritative (purpose, return fields, partial/error/
+revision behavior, retry safety, mutation status) and keeps cross-tool rules in
+the task contract. Adds request-local revision dedupe with an `already_in_context`
+result. No content-bearing evidence is logged. No migration, setting, UI, or
+dependency was added. See `prompts/v3-phase-3-evidence-and-tool-contracts.md`.
+
+### Enhancement — V3 prompt architecture, Phase 4 · 5–7 h
+Makes every agent turn end in a truthful runtime outcome (`AgentTurnOutcome`:
+Responded, Proposed, LimitReached, ProviderFailed, Cancelled) and separates
+intermediate retrieval narration from the durable answer with a round-scoped
+sink — intermediate prose is discarded, never persisted or logged. Turns the
+five safe ceilings (local tool-call, tool-result token, agent round, hosted
+web-search, repeated protocol correction) into at most one finalization call
+that uses `PromptMode::LimitFinalization`/`finalize.md`, exposes no tools,
+carries the retained evidence plus compact limit data, records usage, enforces
+budgets first, and never runs after cancellation, missing credentials, provider
+failure, or budget rejection; otherwise it returns a deterministic limit error.
+Adds stable tool-failure codes with recovery hints. Applies identically to the
+Responses and Anthropic loops; Custom Chat Completions keeps its single-call
+behavior. Adds outcome and limit kind to audit data. No migration, setting, UI,
+or dependency was added. See
+`prompts/v3-phase-4-agent-completion-and-failure-handling.md`.
+
+### Enhancement — V3 prompt architecture, Phase 5 · 6–9 h
+Bounds long-conversation history deterministically and locally in a new
+`model/history.rs`, with no summarization model call, embeddings, memory store,
+background summarization, new context table, or new setting. A typed
+`HistoryPolicy` derived from the `max_context_tokens` guard sets the history
+budget; older state is compacted into a ledger built only from authoritative
+Store facts (changeset id/summary/status/origin/attempt/paths and run
+id/status/failed-stage/attempts/cost, plus bounded older user-request
+excerpts), while the newest complete messages are kept verbatim within budget
+and active repair/reformat feedback, current evidence, and the current message
+stay outside compaction. Selection is deterministic (newest→oldest to budget,
+floor honoured when it fits, changesets flattened once, tie-break by id), a
+historical file statement never overrides current Phase 3 evidence, and
+mandatory current material over budget fails before dispatch with a
+`context_budget_exceeded` error and no spend. The safe manifest gains
+content-free history-disclosure counts and the cutoff id. No migration or
+setting was added. See `prompts/v3-phase-5-conversation-context-lifecycle.md`.
+
+### Enhancement — V3 prompt architecture, Phase 6 · 4–6 h
+Finishes V3 by verifying semantic parity across the OpenAI Responses, Anthropic
+Messages, and Custom Chat Completions transports and making the harness
+measurable and safe to release — it adds no capabilities. Finalizes
+`PromptManifest` with a provider **renderer version**, logical message counts by
+kind, agent/web availability, and reduced-capability flags alongside the
+existing version/mode/section/history/tool/token fields; fixes cost estimation
+to count the rendered logical evidence messages; and confirms the
+provider-parameter policy (defaults for reasoning/verbosity, cache-friendly
+stable prefixes, provider-reported cached tokens, parity errors block dispatch).
+Adds `docs/prompt-evaluation.md` — the parity matrix, the manual worksheet, the
+20 required scenarios, the procedure, and the rollout/rollback and accepted-
+limitations record. No migration, panel, external service, or dependency added.
+The manual provider matrix and Windows packaging remain pending real
+credentials/hardware and are documented as such; V3 is not accepted on static
+checks alone. See
+`prompts/v3-phase-6-provider-parity-observability-and-evaluation.md`.
+
+### V3 delivery status
+Phases 1–6 of the V3 prompt architecture are implemented and pass the static
+checks and Linux production build. Remaining before client release: the manual
+provider evaluation matrix on OpenAI and Anthropic (core subset 1–8, 12–14, 17,
+19), Custom smoke tests against a known compatible endpoint, and the Windows
+packaging subset — all pending real provider credentials and Windows hardware,
+tracked in `docs/prompt-evaluation.md`.
+
 ### QA and buffer · 18 h
 Manual verification across at least two real repositories and toolchains, plus the adversarial cases — malformed edits, oscillating repairs, orphaned dev servers, denylisted pins, sidecar failure, symlink escapes.
 
