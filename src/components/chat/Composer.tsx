@@ -2,12 +2,10 @@ import { useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
   FileCode2,
-  Globe2,
   ImagePlus,
   Loader2,
   Mic,
   Plus,
-  Search,
   Send,
   ShieldAlert,
   Square,
@@ -17,16 +15,21 @@ import {
 
 import { ContextFilesDialog } from "@/components/chat/ContextFilesDialog";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
 import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
-import { formatCostTotal, formatUsd } from "@/lib/cost";
+import { formatUsd } from "@/lib/cost";
 import * as ipc from "@/lib/ipc";
 import type { AttachmentInput } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/useChatStore";
 import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
-import { useAppStore } from "@/store/useAppStore";
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 
@@ -139,10 +142,6 @@ export function Composer({
   const dismissError = useChatStore((s) => s.dismissError);
   const providerNotice = useChatStore((s) => s.providerNotice);
   const dismissProviderNotice = useChatStore((s) => s.dismissProviderNotice);
-  const usage = useChatStore((s) => s.usage);
-  const settings = useAppStore((s) => s.settings);
-  const preview = useContextStore((s) => s.preview);
-  const previewing = useContextStore((s) => s.previewing);
 
   const disabled = disabledReason !== null;
   const canSend = !disabled && !isStreaming && !sending && value.trim().length > 0;
@@ -151,6 +150,27 @@ export function Composer({
   function handleChange(next: string) {
     setValue(next);
     setDraft(projectId, conversationId, next);
+  }
+
+  /**
+   * The user editing the box by hand. While dictation is running this also
+   * resyncs the recogniser's committed transcript, so the next interim result
+   * appends to what they typed instead of overwriting it.
+   */
+  function handleTyping(next: string) {
+    speech.syncText(next);
+    handleChange(next);
+  }
+
+  /**
+   * A dictation update. The transcript arrives several times a second, so the
+   * textarea is updated immediately but the project-context preview — a
+   * project-wide scan — is left alone until dictation stops. Otherwise every
+   * interim result pushes the debounce out and the scan lands exactly when the
+   * user stops speaking.
+   */
+  function handleDictation(next: string) {
+    setValue(next);
   }
 
   async function handleSend() {
@@ -235,17 +255,7 @@ export function Composer({
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     if (disabled) return;
     const clipboardData = event.clipboardData;
-    if (!clipboardData) {
-      setAttachError("DIAG2: no clipboardData object at all");
-      return;
-    }
-    const allTypes = Array.from(clipboardData.types ?? []);
-    const itemsDiag = Array.from(clipboardData.items ?? []).map((i) => `${i.kind}:${i.type}`);
-    const plainText = clipboardData.getData("text/plain");
-    const uriListText = clipboardData.getData("text/uri-list");
-    setAttachError(
-      `DIAG2: types=[${allTypes.join("|")}] items=[${itemsDiag.join("|")}] plain="${plainText}" uriList="${uriListText}"`,
-    );
+    if (!clipboardData) return;
 
     // `DataTransferItemList` is the standard way to read a paste, but not
     // every WebKit build reports image items through it the same way
@@ -304,9 +314,12 @@ export function Composer({
   function toggleDictation() {
     if (speech.listening) {
       speech.stop();
+      // Dictation deferred the context preview to keep the transcript
+      // responsive; commit the finished text once, here.
+      setDraft(projectId, conversationId, value);
       return;
     }
-    speech.start(value, handleChange);
+    speech.start(value, handleDictation);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -325,12 +338,6 @@ export function Composer({
     event.preventDefault();
     void handleSend();
   }
-
-  const retrievalLabel = unavailable || !discoveryEnabled
-    ? "Selected context only"
-    : settings?.agenticRetrievalEnabled
-      ? "Agent can search project"
-      : "Project discovery on";
 
   return (
     <div className={cn("shrink-0", variant === "docked" ? "px-4 pt-2 pb-4" : "w-full")}>
@@ -456,7 +463,7 @@ export function Composer({
         <div className="relative mt-1">
           <Textarea
             value={value}
-            onChange={(e) => handleChange(e.target.value)}
+            onChange={(e) => handleTyping(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             disabled={disabled}
@@ -473,19 +480,38 @@ export function Composer({
         </div>
 
         <div className="flex min-h-8 items-center gap-1 px-1">
-          <ComposerIconButton
-            label="Add context"
-            icon={Plus}
-            disabled={disabled}
-            onClick={() => setContextOpen(true)}
-          />
-          <ComposerIconButton
-            label={pickingImage ? "Opening picker…" : "Attach an image"}
-            icon={pickingImage ? Loader2 : ImagePlus}
-            iconClassName={pickingImage ? "animate-spin" : undefined}
-            disabled={disabled || pickingImage || pendingImages.length >= MAX_ATTACHMENTS_PER_MESSAGE}
-            onClick={() => void pickImage()}
-          />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="text-muted-foreground hover:text-foreground size-7"
+                disabled={disabled || pickingImage}
+                aria-label="Add files or an image"
+                title="Add files or an image"
+              >
+                {pickingImage ? (
+                  <Loader2 className="size-4 animate-spin" strokeWidth={1.5} />
+                ) : (
+                  <Plus className="size-4" strokeWidth={1.5} />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" side="top" className="w-44">
+              <DropdownMenuItem onSelect={() => setContextOpen(true)}>
+                <FileCode2 className="size-4" strokeWidth={1.5} />
+                Select files
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={pendingImages.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+                onSelect={() => void pickImage()}
+              >
+                <ImagePlus className="size-4" strokeWidth={1.5} />
+                Attach image
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
           <ComposerIconButton
             label={speech.listening ? "Stop voice input" : "Start voice input"}
             icon={Mic}
@@ -494,29 +520,13 @@ export function Composer({
             onClick={toggleDictation}
           />
 
-          <div className="text-muted-foreground ml-1 flex min-w-0 items-center gap-1.5 text-xs">
-            <Search className="size-3 shrink-0" strokeWidth={1.5} />
-            <span className="truncate">{retrievalLabel}</span>
-            {settings?.webSearchEnabled && (
-              <span className="hidden items-center gap-1 sm:flex">
-                <span>·</span><Globe2 className="size-3" strokeWidth={1.5} /> Web
-              </span>
-            )}
-            {previewing ? <span>· resolving…</span> : preview ? <span>· {preview.totalTokens.toLocaleString()} tokens</span> : null}
-          </div>
-
-          <div className="text-muted-foreground ml-auto hidden shrink-0 items-center gap-2 text-xs md:flex">
-            <span className="max-w-36 truncate" title={settings?.model}>{settings?.model || "No model"}</span>
-            <span>· {formatCostTotal(usage?.conversation)}</span>
-          </div>
-
           {isStreaming ? (
-            <Button size="sm" variant="outline" className="ml-1 h-7" disabled={stopping} onClick={() => void onStop()}>
+            <Button size="sm" variant="outline" className="ml-auto h-7" disabled={stopping} onClick={() => void onStop()}>
               <Square className="size-3.5" strokeWidth={1.5} />
               {stopping ? "Stopping…" : "Stop"}
             </Button>
           ) : (
-            <Button size="sm" className="ml-1 h-7" onClick={() => void handleSend()} disabled={!canSend}>
+            <Button size="sm" className="ml-auto h-7" onClick={() => void handleSend()} disabled={!canSend}>
               <Send className="size-3.5" strokeWidth={1.5} />
               {sending ? "Sending…" : "Send"}
             </Button>

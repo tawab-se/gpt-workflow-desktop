@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, GitCompare, WrapText } from "lucide-react";
+import { ChevronLeft, ChevronRight, GitCompare } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import type { ChangesetDiff, ChangesetStatus, EditOp, FileDiff } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChangesetStore } from "@/store/useChangesetStore";
@@ -82,8 +82,6 @@ export function DiffPanel() {
   );
   const data = diff ?? sample;
 
-  const [splitView, setSplitView] = useState(false);
-  const [wrap, setWrap] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(
     data?.files[0]?.path ?? null,
   );
@@ -167,35 +165,20 @@ export function DiffPanel() {
               <Button variant="ghost" size="icon" className="size-7" aria-label="Next changed file" disabled={selectedIndex < 0 || selectedIndex >= flatFiles.length - 1} onClick={() => setSelectedPath(flatFiles[selectedIndex + 1]?.path ?? null)}><ChevronRight className="size-3.5" /></Button>
             </div>
           )}
-          <div role="group" aria-label="Diff layout" className="border-border flex rounded-md border p-0.5">
-            <Button variant={!splitView ? "secondary" : "ghost"} size="sm" className="h-6 px-2" aria-pressed={!splitView} onClick={() => setSplitView(false)}>Unified</Button>
-            <Button variant={splitView ? "secondary" : "ghost"} size="sm" className="h-6 px-2" aria-pressed={splitView} onClick={() => setSplitView(true)}>Split</Button>
-          </div>
-          <Button
-            variant={wrap ? "secondary" : "ghost"}
-            size="sm"
-            className="h-7 gap-1.5 px-2"
-            onClick={() => setWrap((v) => !v)}
-            aria-pressed={wrap}
-          >
-            <WrapText className="size-3.5" strokeWidth={1.5} />
-            Wrap
-          </Button>
         </div>
 
-        <ScrollArea className="min-h-0 flex-1">
+        {/* The diff region owns its own scrolling, bounded to the panel: it
+            scrolls vertically always, and horizontally only when a line runs
+            past the panel edge (wrap off). Widening the inspector removes the
+            horizontal scrollbar once every line fits. The scroll never leaks
+            to the rest of the inspector. */}
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto">
           {selectedFile ? (
-            <FileDiffView
-              key={selectedFile.path}
-              file={selectedFile}
-              splitView={splitView}
-              wrap={wrap}
-            />
+            <FileDiffView key={selectedFile.path} file={selectedFile} />
           ) : (
             <EmptyState icon={GitCompare} title="No file selected" />
           )}
-          {!wrap && <ScrollBar orientation="horizontal" />}
-        </ScrollArea>
+        </div>
       </div>
     </div>
   );

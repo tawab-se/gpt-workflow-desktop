@@ -39,11 +39,15 @@ export const DEFAULT_PROVIDER_BASE_URL = "https://api.openai.com/v1";
 export const RAIL_WIDTH_DEFAULT = 288;
 export const RAIL_WIDTH_MIN = 180;
 export const RAIL_WIDTH_MAX = 360;
-export const PANEL_WIDTH_DEFAULT = 480;
+export const PANEL_WIDTH_DEFAULT = 620;
 export const PANEL_WIDTH_MIN = 280;
-export const PANEL_WIDTH_MAX = 720;
+export const PANEL_WIDTH_MAX = 1100;
 export const RAIL_COLLAPSED_WIDTH = 48;
 export const CENTRE_WIDTH_MIN = 320;
+// Expanding the inspector widens it within the split (the centre chat column
+// shrinks to its minimum but stays visible); it does not overlay the chat.
+export const INSPECTOR_EXPANDED_WIDTH = 900;
+export const INSPECTOR_EXPANDED_MAX = 1200;
 
 /** How long a layout change sits before it is written to SQLite. */
 export const LAYOUT_PERSIST_DEBOUNCE_MS = 300;
