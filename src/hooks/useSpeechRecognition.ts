@@ -54,9 +54,20 @@ export function useSpeechRecognition() {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const committedRef = useRef("");
   const onUpdateRef = useRef<((text: string) => void) | null>(null);
+  /** True between the user pressing the mic and pressing it again. The engine
+   * ends a session on its own after silence, so this is what distinguishes
+   * "the user is done" from "the engine gave up and must be restarted". */
+  const wantsListeningRef = useRef(false);
+  /** Rebuilds and starts a recognizer; kept in a ref so `onend` can restart. */
+  const restartRef = useRef<(() => void) | null>(null);
+  /** Guards against a tight restart loop if the engine fails immediately. */
+  const lastRestartRef = useRef(0);
 
   useEffect(() => {
-    return () => recognitionRef.current?.stop();
+    return () => {
+      wantsListeningRef.current = false;
+      recognitionRef.current?.stop();
+    };
   }, []);
 
   const start = useCallback(
@@ -72,56 +83,97 @@ export function useSpeechRecognition() {
       // appends after it, in place, rather than replacing it.
       committedRef.current = baseText;
       onUpdateRef.current = onUpdate;
+      wantsListeningRef.current = true;
 
-      const recognition = new Ctor();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = navigator.language || "en-US";
+      /** Builds a fresh recognizer and starts it. The engine ends a session
+       * by itself after silence, so this runs again from `onend` for as long
+       * as the user still wants to dictate. */
+      const launch = () => {
+        const recognition = new Ctor();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = navigator.language || "en-US";
 
-      recognition.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const result = event.results[i];
-          const transcript = result[0].transcript;
-          if (result.isFinal) {
-            const needsSpace =
-              committedRef.current.length > 0 &&
-              !/\s$/.test(committedRef.current);
-            committedRef.current += (needsSpace ? " " : "") + transcript.trim();
-          } else {
-            interim += transcript;
+        recognition.onresult = (event) => {
+          let interim = "";
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const transcript = result[0].transcript;
+            if (result.isFinal) {
+              const needsSpace =
+                committedRef.current.length > 0 &&
+                !committedRef.current.endsWith(" ");
+              committedRef.current += (needsSpace ? " " : "") + transcript.trim();
+            } else {
+              interim += transcript;
+            }
           }
-        }
-        const needsSpace =
-          interim.length > 0 &&
-          committedRef.current.length > 0 &&
-          !/\s$/.test(committedRef.current);
-        onUpdateRef.current?.(committedRef.current + (needsSpace ? " " : "") + interim);
-      };
+          const needsSpace =
+            interim.length > 0 &&
+            committedRef.current.length > 0 &&
+            !committedRef.current.endsWith(" ");
+          onUpdateRef.current?.(committedRef.current + (needsSpace ? " " : "") + interim);
+        };
 
-      recognition.onerror = (event) => {
-        // "no-speech" and "aborted" fire routinely (silence, or our own
-        // stop()) — not real failures worth surfacing to the user.
-        if (event.error !== "no-speech" && event.error !== "aborted") {
+        recognition.onerror = (event) => {
+          // "no-speech" and "aborted" fire routinely (silence, or our own
+          // stop()) — not real failures worth surfacing to the user.
+          if (event.error === "no-speech" || event.error === "aborted") return;
+          // A permission or device failure cannot be recovered by restarting.
+          if (event.error === "not-allowed" || event.error === "audio-capture") {
+            wantsListeningRef.current = false;
+          }
           setError(`Voice input error: ${event.error}`);
-        }
+        };
+
+        recognition.onend = () => {
+          recognitionRef.current = null;
+          // The engine stops on its own after a stretch of silence. While the
+          // user still wants to dictate, start a new session immediately so
+          // speech never lands on a dead recognizer. The elapsed-time guard
+          // stops a failing engine from spinning in a tight restart loop.
+          if (wantsListeningRef.current) {
+            const now = Date.now();
+            if (now - lastRestartRef.current > 400) {
+              lastRestartRef.current = now;
+              try {
+                restartRef.current?.();
+                return;
+              } catch {
+                // Fall through and settle as stopped.
+              }
+            }
+          }
+          wantsListeningRef.current = false;
+          setListening(false);
+        };
+
+        recognitionRef.current = recognition;
+        recognition.start();
       };
 
-      recognition.onend = () => {
-        setListening(false);
-        recognitionRef.current = null;
-      };
-
-      recognitionRef.current = recognition;
+      restartRef.current = launch;
       setListening(true);
-      recognition.start();
+      launch();
     },
     [],
   );
 
   const stop = useCallback(() => {
+    // Mark intent first so `onend` settles instead of restarting.
+    wantsListeningRef.current = false;
     recognitionRef.current?.stop();
+    setListening(false);
   }, []);
 
-  return { supported, listening, error, start, stop };
+  /**
+   * Keeps the committed transcript in step with the textarea when the user
+   * edits it mid-dictation, so their typing is not overwritten by the next
+   * interim result.
+   */
+  const syncText = useCallback((text: string) => {
+    if (wantsListeningRef.current) committedRef.current = text;
+  }, []);
+
+  return { supported, listening, error, start, stop, syncText };
 }
