@@ -45,6 +45,10 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
 
+      # The Tauri build script embeds the pinned Probe sidecar as a bundled
+      # binary, so it must exist before clippy compiles the crate.
+      - run: pnpm fetch:sidecar
+
       - run: cargo fmt --all --check
         working-directory: src-tauri
       - run: cargo clippy --all-targets -- -D warnings
