@@ -73,10 +73,13 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # The Tauri build script embeds the pinned Probe sidecar as a bundled
+      # binary, so it must exist before anything compiles the crate — including
+      # clippy. Fetch it first.
+      - run: pnpm fetch:sidecar
+
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
-
-      - run: pnpm fetch:sidecar
 
       - run: pnpm tauri build
 
