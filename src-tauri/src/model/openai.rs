@@ -37,6 +37,72 @@ impl OpenAiProvider {
             .map_err(|e| ModelError::Provider(e.to_string()))?
             .ok_or(ModelError::MissingApiKey)
     }
+
+    /// One OpenAI-compatible Chat Completions tool-loop round. Values are
+    /// built by the Agent layer because only it owns tool-result history.
+    pub async fn stream_messages(
+        &self,
+        base_url: &str,
+        model: &str,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+        tool_choice: serde_json::Value,
+        sink: &mut dyn Sink,
+    ) -> Result<Completion, ModelError> {
+        let key = self.api_key()?;
+        let url = join_url(base_url, "chat/completions")?;
+        let body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": false,
+        });
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .await?;
+            let status = response.status();
+            if status.is_success() {
+                return consume_stream(response, sink).await;
+            }
+            let text = response.text().await.unwrap_or_default();
+            if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_RETRIES {
+                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt - 1))).await;
+                continue;
+            }
+            return Err(provider_error(status, &text));
+        }
+    }
+}
+
+/// Initial OpenAI-compatible message list for the bounded Agent loop.
+pub fn initial_messages(req: &ChatRequest) -> Result<Vec<serde_json::Value>, ModelError> {
+    let evidence = req.evidence_messages();
+    let mut messages = Vec::with_capacity(req.history.len() + evidence.len() + 2);
+    messages.push(serde_json::json!({"role":"system","content":req.system_prompt()}));
+    for message in &req.history {
+        messages.push(
+            serde_json::json!({"role":role_wire_name(message.role),"content":message.content}),
+        );
+    }
+    for message in evidence {
+        let content =
+            crate::model::prompt::render_message_content(message).map_err(ModelError::Parse)?;
+        messages.push(serde_json::json!({"role":"user","content":content}));
+    }
+    let current = user_message(req);
+    messages
+        .push(serde_json::to_value(current).map_err(|error| ModelError::Parse(error.to_string()))?);
+    Ok(messages)
 }
 
 impl Provider for OpenAiProvider {
@@ -143,6 +209,9 @@ async fn consume_stream(
                     });
                 }
                 let call = &mut tool_calls[index];
+                if let Some(id) = &delta.id {
+                    call.call_id.push_str(id);
+                }
                 if let Some(function) = &delta.function {
                     if let Some(name) = &function.name {
                         call.name.push_str(name);
@@ -376,6 +445,8 @@ struct ChunkDelta {
 struct ToolCallDelta {
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     function: Option<FunctionDelta>,
 }

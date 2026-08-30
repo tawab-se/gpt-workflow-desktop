@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Braces, ChevronRight, CircleAlert, FolderSearch, GitBranch, Globe2, Loader2, Search, Sparkles } from "lucide-react";
+import { BookOpen, Braces, Check, ChevronRight, Circle, CircleAlert, FileCheck2, FolderSearch, Gauge, GitBranch, Globe2, Hammer, ListChecks, Loader2, MessageCircleQuestion, PencilLine, ScanSearch, Search, Sparkles } from "lucide-react";
 
 import type { AgentToolCall } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -12,7 +12,16 @@ const LABEL: Record<string, string> = {
   read_project_files: "Read project files",
   get_git_context: "Checked Git changes",
   get_run_diagnostics: "Read run diagnostics",
+  inspect_project_paths: "Checked project paths",
+  search_project_text: "Searched exact text",
+  apply_patch_to_proposal: "Updated proposal draft",
+  inspect_proposal: "Reviewed proposal draft",
+  update_plan: "Updated plan",
+  request_user_input: "Requested input",
+  get_context_remaining: "Checked remaining capacity",
   web_search: "Searched the web",
+  verify_proposal: "Verified proposal",
+  propose_changeset: "Submitted proposal",
 };
 
 const ACTIVE_LABEL: Record<string, string> = {
@@ -22,7 +31,16 @@ const ACTIVE_LABEL: Record<string, string> = {
   read_project_files: "Reading project files…",
   get_git_context: "Checking Git changes…",
   get_run_diagnostics: "Reading run diagnostics…",
+  inspect_project_paths: "Checking project paths…",
+  search_project_text: "Searching exact text…",
+  apply_patch_to_proposal: "Updating proposal draft…",
+  inspect_proposal: "Reviewing proposal draft…",
+  update_plan: "Updating plan…",
+  request_user_input: "Waiting for your input…",
+  get_context_remaining: "Checking remaining capacity…",
   web_search: "Searching the web…",
+  verify_proposal: "Running the project build…",
+  propose_changeset: "Submitting proposal…",
 };
 
 const EMPTY_CALLS: AgentToolCall[] = [];
@@ -30,6 +48,7 @@ const EMPTY_CALLS: AgentToolCall[] = [];
 export function AgentActivity({ messageId }: { messageId: number }) {
   const [open, setOpen] = useState(false);
   const calls = useAgentActivityStore((s) => s.callsByMessage[messageId] ?? EMPTY_CALLS);
+  const plan = useAgentActivityStore((s) => s.plansByMessage[messageId]);
   const ensureLoaded = useAgentActivityStore((s) => s.ensureLoaded);
 
   useEffect(() => {
@@ -44,10 +63,11 @@ export function AgentActivity({ messageId }: { messageId: number }) {
       return active ? (ACTIVE_LABEL[active.toolName] ?? "Using agent tool…") : "Exploring project…";
     }
     if (failed > 0) return `Activity needs attention · ${failed} failed`;
+    if (calls.length === 0 && plan) return `Working plan · ${plan.steps.length} steps`;
     return `Explored context · ${calls.length} action${calls.length === 1 ? "" : "s"}`;
-  }, [calls, running, failed]);
+  }, [calls, running, failed, plan]);
 
-  if (calls.length === 0) return null;
+  if (calls.length === 0 && !plan) return null;
 
   return (
     <div className="border-border bg-tool-surface relative overflow-hidden rounded-lg border">
@@ -67,11 +87,23 @@ export function AgentActivity({ messageId }: { messageId: number }) {
       </button>
 
       {open && (
-        <ol className="border-activity-line mx-3 mb-2 ml-4 space-y-2 border-l py-1 pl-4" aria-label="Agent activity">
-          {calls.map((call) => (
-            <ActivityRow key={call.id} call={call} />
-          ))}
-        </ol>
+        <div className="mx-3 mb-2 space-y-2">
+          {plan && (
+            <ol className="space-y-1" aria-label="Agent plan">
+              {plan.steps.map((step, index) => (
+                <li key={`${index}-${step.step}`} className="text-muted-foreground flex items-center gap-1.5 text-[11px]">
+                  {step.status === "completed" ? <Check className="text-success size-3" /> : step.status === "in_progress" ? <Loader2 className="text-primary size-3 animate-spin" /> : <Circle className="size-3" />}
+                  <span>{step.step}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          {calls.length > 0 && (
+            <ol className="border-activity-line ml-1 space-y-2 border-l py-1 pl-4" aria-label="Agent activity">
+              {calls.map((call) => <ActivityRow key={call.id} call={call} />)}
+            </ol>
+          )}
+        </div>
       )}
     </div>
   );
@@ -85,7 +117,16 @@ function ActivityRow({ call }: { call: AgentToolCall }) {
     read_project_files: BookOpen,
     get_git_context: GitBranch,
     get_run_diagnostics: CircleAlert,
+    inspect_project_paths: FileCheck2,
+    search_project_text: ScanSearch,
+    apply_patch_to_proposal: PencilLine,
+    inspect_proposal: FileCheck2,
+    update_plan: ListChecks,
+    request_user_input: MessageCircleQuestion,
+    get_context_remaining: Gauge,
     web_search: Globe2,
+    verify_proposal: Hammer,
+    propose_changeset: FileCheck2,
   };
   const Icon = icons[call.toolName] ?? Sparkles;
   const detail = activityDetail(call);
@@ -120,6 +161,21 @@ function activityDetail(call: AgentToolCall): string | undefined {
     }
     if (call.toolName === "inspect_symbols") {
       return `${Number(meta.count ?? 0)} symbols in ${Number(meta.fileCount ?? 0)} files`;
+    }
+    if (call.toolName === "apply_patch_to_proposal") return "draft only · project unchanged";
+    if (call.toolName === "inspect_proposal") return `${Number(meta.fileCount ?? 0)} draft files`;
+    if (call.toolName === "verify_proposal") {
+      if (meta.ran !== true) return `not run · ${String(meta.reason ?? "unavailable")}`;
+      const stage = String(meta.stage ?? "build");
+      const seconds = Math.round(Number(meta.durationMs ?? 0) / 100) / 10;
+      if (meta.timedOut === true) return `${stage} · timed out after ${seconds}s`;
+      const verdict = meta.passed === true ? "passed" : `failed (exit ${String(meta.exitCode ?? "?")})`;
+      return `${stage} ${verdict} · ${seconds}s`;
+    }
+    if (call.toolName === "propose_changeset") {
+      const submitted = meta.submitted as { operations?: string[] } | undefined;
+      const ops = submitted?.operations ?? [];
+      return ops.length > 0 ? `${ops.length} edit${ops.length === 1 ? "" : "s"} · ${ops.join(", ")}` : "no edits";
     }
     if (typeof meta.count === "number") return String(meta.count);
     return undefined;

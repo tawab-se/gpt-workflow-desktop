@@ -1,22 +1,30 @@
 //! Strict, read-only local Agent tools. Every path and content result passes
 //! project-root, exclusion, denylist, token, and audit gates before dispatch.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::proposal::{ProposalWorkspace, MAX_DRAFT_DIFF_CHARS};
 use crate::changeset::paths;
+use crate::changeset::schema::{Changeset, Edit, ProposalSubmission};
 use crate::context::{
     denylist, git_context,
-    pins::{estimate_tokens, list_project_file_metadata},
+    pins::{estimate_tokens, list_project_file_metadata, ProjectFileMetadata},
     sidecar::Sidecar,
 };
+use crate::model::prompt::content_revision;
 use crate::secrets;
 use crate::store::context::{ExcludedReason, NewSelection, RuleKind, SelectionSource};
+use crate::store::messages::{self, Role};
+use crate::store::projects::Stage;
 use crate::store::{changesets as store_changesets, context as store_context, runs, Db};
 
 pub const LIST_PROJECT_FILES: &str = "list_project_files";
@@ -25,10 +33,149 @@ pub const INSPECT_SYMBOLS: &str = "inspect_symbols";
 pub const READ_PROJECT_FILES: &str = "read_project_files";
 pub const GET_GIT_CONTEXT: &str = "get_git_context";
 pub const GET_RUN_DIAGNOSTICS: &str = "get_run_diagnostics";
+pub const INSPECT_PROJECT_PATHS: &str = "inspect_project_paths";
+pub const SEARCH_PROJECT_TEXT: &str = "search_project_text";
+pub const APPLY_PATCH_TO_PROPOSAL: &str = "apply_patch_to_proposal";
+pub const INSPECT_PROPOSAL: &str = "inspect_proposal";
+pub const UPDATE_PLAN: &str = "update_plan";
+pub const REQUEST_USER_INPUT: &str = "request_user_input";
+pub const GET_CONTEXT_REMAINING: &str = "get_context_remaining";
+pub const VERIFY_PROPOSAL: &str = "verify_proposal";
 
 const MAX_LIST_RESULTS: i64 = 200;
 const MAX_EXTENSIONS: usize = 20;
 const MAX_SYMBOLS_PER_FILE: i64 = 100;
+const MAX_TEXT_QUERY_CHARS: usize = 500;
+const MAX_REGEX_CHARS: usize = 1_000;
+const MAX_TEXT_SEARCH_FILES: usize = 5_000;
+const MAX_TEXT_SEARCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTEXT_LINES: i64 = 5;
+const MAX_PLAN_STEPS: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAuthority {
+    ReadProject,
+    ReadExternal,
+    MutateProposalOverlay,
+    ControlTurn,
+    /// Runs the project's own saved build or test command against the draft in
+    /// an isolated export. It is the only authority that starts a process, and
+    /// it still may not choose one: the model names a stage, never a command.
+    VerifyProposal,
+    FinalizeProposal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetClass {
+    Metadata,
+    Content,
+    Hosted,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolDefinition {
+    pub name: &'static str,
+    pub authority: ToolAuthority,
+    pub budget_class: BudgetClass,
+    pub audit_content: bool,
+}
+
+pub const TOOL_CATALOG: &[ToolDefinition] = &[
+    definition(
+        LIST_PROJECT_FILES,
+        ToolAuthority::ReadProject,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        SEARCH_PROJECT,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        INSPECT_SYMBOLS,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        READ_PROJECT_FILES,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        GET_GIT_CONTEXT,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        GET_RUN_DIAGNOSTICS,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        INSPECT_PROJECT_PATHS,
+        ToolAuthority::ReadProject,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        SEARCH_PROJECT_TEXT,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        APPLY_PATCH_TO_PROPOSAL,
+        ToolAuthority::MutateProposalOverlay,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        INSPECT_PROPOSAL,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        UPDATE_PLAN,
+        ToolAuthority::ControlTurn,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        REQUEST_USER_INPUT,
+        ToolAuthority::ControlTurn,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        GET_CONTEXT_REMAINING,
+        ToolAuthority::ControlTurn,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        VERIFY_PROPOSAL,
+        ToolAuthority::VerifyProposal,
+        BudgetClass::Terminal,
+    ),
+    definition(
+        "web_search",
+        ToolAuthority::ReadExternal,
+        BudgetClass::Hosted,
+    ),
+    definition(
+        crate::changeset::schema::TOOL_NAME,
+        ToolAuthority::FinalizeProposal,
+        BudgetClass::Terminal,
+    ),
+];
+
+const fn definition(
+    name: &'static str,
+    authority: ToolAuthority,
+    budget_class: BudgetClass,
+) -> ToolDefinition {
+    ToolDefinition {
+        name,
+        authority,
+        budget_class,
+        audit_content: false,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Availability {
@@ -46,6 +193,7 @@ pub struct ToolRegistry {
     agent_enabled: bool,
     web_search_enabled: bool,
     proposal_enabled: bool,
+    interactive: bool,
 }
 
 impl ToolRegistry {
@@ -59,6 +207,7 @@ impl ToolRegistry {
             agent_enabled: false,
             web_search_enabled: false,
             proposal_enabled: true,
+            interactive: false,
         }
     }
 
@@ -69,38 +218,42 @@ impl ToolRegistry {
         agent_enabled: bool,
         web_search_enabled: bool,
         proposal_enabled: bool,
+        interactive: bool,
+    ) -> Self {
+        Self::from_parts(
+            availability(db, root, project_id),
+            agent_enabled,
+            web_search_enabled,
+            proposal_enabled,
+            interactive,
+        )
+    }
+
+    /// The registry for an already-resolved environment. Separated from
+    /// `for_request` so gating can be reasoned about — and tested — without a
+    /// database or a repository on disk.
+    pub fn from_parts(
+        availability: Availability,
+        agent_enabled: bool,
+        web_search_enabled: bool,
+        proposal_enabled: bool,
+        interactive: bool,
     ) -> Self {
         Self {
-            availability: availability(db, root, project_id),
+            availability,
             agent_enabled,
             web_search_enabled: agent_enabled && web_search_enabled,
             proposal_enabled,
+            interactive,
         }
     }
 
     pub fn available_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        if self.agent_enabled {
-            names.push(LIST_PROJECT_FILES.to_owned());
-            if self.availability.probe {
-                names.push(SEARCH_PROJECT.to_owned());
-                names.push(INSPECT_SYMBOLS.to_owned());
-            }
-            names.push(READ_PROJECT_FILES.to_owned());
-            if self.availability.git {
-                names.push(GET_GIT_CONTEXT.to_owned());
-            }
-            if self.availability.diagnostics {
-                names.push(GET_RUN_DIAGNOSTICS.to_owned());
-            }
-            if self.web_search_enabled {
-                names.push("web_search".to_owned());
-            }
-        }
-        if self.proposal_enabled {
-            names.push(crate::changeset::schema::TOOL_NAME.to_owned());
-        }
-        names
+        TOOL_CATALOG
+            .iter()
+            .filter(|definition| self.definition_enabled(definition))
+            .map(|definition| definition.name.to_owned())
+            .collect()
     }
 
     pub fn allows(&self, name: &str) -> bool {
@@ -117,11 +270,34 @@ impl ToolRegistry {
                 .into_iter()
                 .collect();
         }
-        specs(changeset, self.availability)
+        specs(
+            changeset,
+            self.availability,
+            self.interactive,
+            self.proposal_enabled,
+        )
     }
 
     pub fn web_search_enabled(&self) -> bool {
         self.web_search_enabled
+    }
+
+    fn definition_enabled(&self, definition: &ToolDefinition) -> bool {
+        match definition.authority {
+            ToolAuthority::FinalizeProposal => self.proposal_enabled,
+            ToolAuthority::ReadExternal => self.agent_enabled && self.web_search_enabled,
+            _ if !self.agent_enabled => false,
+            _ => match definition.name {
+                SEARCH_PROJECT | INSPECT_SYMBOLS => self.availability.probe,
+                GET_GIT_CONTEXT => self.availability.git,
+                GET_RUN_DIAGNOSTICS => self.availability.diagnostics,
+                REQUEST_USER_INPUT => self.interactive,
+                APPLY_PATCH_TO_PROPOSAL | INSPECT_PROPOSAL => self.proposal_enabled,
+                // Needs a draft to rehearse and a committed tree to export.
+                VERIFY_PROPOSAL => self.proposal_enabled && self.availability.git,
+                _ => true,
+            },
+        }
     }
 }
 
@@ -138,22 +314,25 @@ pub fn availability(db: &Db, root: &Path, project_id: i64) -> Availability {
 }
 
 pub fn is_local(name: &str) -> bool {
-    matches!(
-        name,
-        LIST_PROJECT_FILES
-            | SEARCH_PROJECT
-            | INSPECT_SYMBOLS
-            | READ_PROJECT_FILES
-            | GET_GIT_CONTEXT
-            | GET_RUN_DIAGNOSTICS
-    )
+    TOOL_CATALOG.iter().any(|definition| {
+        definition.name == name
+            && !matches!(
+                definition.authority,
+                ToolAuthority::ReadExternal | ToolAuthority::FinalizeProposal
+            )
+    })
 }
 
 pub fn supported_names() -> &'static str {
-    "Only the available read-only project tools and terminal propose_changeset are supported"
+    "Only tools selected by the active DevLoop capability registry are supported"
 }
 
-pub fn specs(include_changeset: Value, available: Availability) -> Vec<Value> {
+pub fn specs(
+    include_changeset: Value,
+    available: Availability,
+    interactive: bool,
+    proposal_enabled: bool,
+) -> Vec<Value> {
     let mut specs = vec![
         json!({"type":"function","name":LIST_PROJECT_FILES,"description":DESC_LIST_PROJECT_FILES,"strict":true,
           "parameters":{"type":"object","additionalProperties":false,"properties":{
@@ -189,7 +368,48 @@ pub fn specs(include_changeset: Value, available: Availability) -> Vec<Value> {
             "run_id":{"type":["integer","null"]},"failed_only":{"type":"boolean"},
             "max_excerpt_chars":{"type":["integer","null"]}},"required":["run_id","failed_only","max_excerpt_chars"]}}));
     }
-    specs.push(include_changeset);
+    specs.push(json!({"type":"function","name":INSPECT_PROJECT_PATHS,"description":DESC_INSPECT_PROJECT_PATHS,"strict":true,
+      "parameters":{"type":"object","additionalProperties":false,"properties":{
+        "paths":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
+          "properties":{"path":{"type":"string"},"intended_operation":{"type":["string","null"],"enum":["create","replace","patch","delete",null]}},
+          "required":["path","intended_operation"]}}},"required":["paths"]}}));
+    specs.push(json!({"type":"function","name":SEARCH_PROJECT_TEXT,"description":DESC_SEARCH_PROJECT_TEXT,"strict":true,
+      "parameters":{"type":"object","additionalProperties":false,"properties":{
+        "query":{"type":"string"},"mode":{"type":"string","enum":["literal","regex"]},
+        "path_prefix":{"type":["string","null"]},"include_globs":{"type":"array","items":{"type":"string"},"maxItems":20},
+        "case_sensitive":{"type":"boolean"},"context_lines":{"type":"integer"},"max_results":{"type":"integer"}},
+        "required":["query","mode","path_prefix","include_globs","case_sensitive","context_lines","max_results"]}}));
+    specs.push(json!({"type":"function","name":UPDATE_PLAN,"description":DESC_UPDATE_PLAN,"strict":true,
+      "parameters":{"type":"object","additionalProperties":false,"properties":{
+        "explanation":{"type":["string","null"]},"steps":{"type":"array","minItems":1,"maxItems":10,
+          "items":{"type":"object","additionalProperties":false,"properties":{
+            "step":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},
+            "required":["step","status"]}}},"required":["explanation","steps"]}}));
+    specs.push(json!({"type":"function","name":GET_CONTEXT_REMAINING,"description":DESC_GET_CONTEXT_REMAINING,"strict":true,
+      "parameters":{"type":"object","additionalProperties":false,"properties":{},"required":[]}}));
+    if interactive {
+        specs.push(json!({"type":"function","name":REQUEST_USER_INPUT,"description":DESC_REQUEST_USER_INPUT,"strict":true,
+          "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "question":{"type":"string"},"options":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,
+              "properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label","description"]}}},
+            "required":["question","options"]}}));
+    }
+    if proposal_enabled {
+        specs.push(json!({"type":"function","name":APPLY_PATCH_TO_PROPOSAL,"description":DESC_APPLY_PATCH_TO_PROPOSAL,"strict":true,
+          "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "summary":{"type":"string"},"edits":crate::changeset::schema::json_schema()["properties"]["edits"].clone()},
+            "required":["summary","edits"]}}));
+        specs.push(json!({"type":"function","name":INSPECT_PROPOSAL,"description":DESC_INSPECT_PROPOSAL,"strict":true,
+          "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "paths":{"type":"array","items":{"type":"string"}},"include_diff":{"type":"boolean"},"max_diff_chars":{"type":"integer"}},
+            "required":["paths","include_diff","max_diff_chars"]}}));
+        if available.git {
+            specs.push(json!({"type":"function","name":VERIFY_PROPOSAL,"description":DESC_VERIFY_PROPOSAL,"strict":true,
+              "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "stage":{"type":"string","enum":["build","test"]}},"required":["stage"]}}));
+        }
+        specs.push(include_changeset);
+    }
     specs
 }
 
@@ -211,11 +431,87 @@ pub const DESC_GET_GIT_CONTEXT: &str = "Purpose: read bounded Git working-tree s
 
 pub const DESC_GET_RUN_DIAGNOSTICS: &str = "Purpose: read the persisted diagnostics for the latest or a selected run. Trigger: when a run failure is relevant to the task. Returns `runId`, `status`, `attemptsUsed`/`attemptsLimit`, `costUsd`, `paths`, and `steps` ([{attempt, stage, status, exitCode, durationMs, excerpt, truncated}]); only bounded persisted excerpts are returned, never full log files or their paths, and excerpts may be truncated. Error (recover by omitting run_id for the latest run): `run_not_found`. Read-only; never executes or controls a run; safe to retry.";
 
+pub const DESC_INSPECT_PROJECT_PATHS: &str = "Purpose: check exact project-relative path existence, type, revision, and compatibility with a create/replace/patch/delete you intend. Trigger: before every proposal, once, for every path you intend to touch — required before a create, because a path you have not read is not thereby known to exist. Returns `paths` ([{path, state, sizeBytes, lineCount, revision, operationAllowed, validationCode}]); `state` is `file`, `directory`, `missing`, or `denied`, and when you pass `intended_operation` the result carries `operationAllowed` with `validationCode` `file_exists` (create over an existing path) or `file_missing` (replace/patch/delete of a path that is not there) — the same codes the Changeset validator would reject with. Never returns file content. It resolves the active proposal overlay before disk, so a path created earlier in this turn reads as `file`. Errors (recover by fixing the argument): `invalid_arguments`, `invalid_path`, `too_many_paths`. Read-only; it never creates a path; safe to retry.";
+
+pub const DESC_SEARCH_PROJECT_TEXT: &str = "Purpose: deterministic literal or bounded regular-expression search for identifiers, config keys, imports, and exact error text. Trigger: when you know the exact string and want every occurrence — prefer this over `search_project`, which ranks by meaning and may omit matches. Returns project-relative line matches with bounded context, revisions, and truncation flags. It searches draft content for touched paths and safe disk content elsewhere. Errors (recover by narrowing the query): `invalid_arguments`, `invalid_regex`, `invalid_path`, `search_timeout`, `result_token_limit`. Read-only; safe to retry only with changed input or changed proposal state.";
+
+pub const DESC_APPLY_PATCH_TO_PROPOSAL: &str = "Purpose: apply create/replace/patch/delete edits to the turn-local proposal workspace so dependent edits can be rehearsed. Trigger: when edits depend on one another — a later patch anchoring on text an earlier edit introduced, or a set large enough that you want it validated incrementally rather than all at once. Returns draft revision, paths, operation counts, validation, and diff statistics. Draft only: the registered project is unchanged and nothing is persisted. Errors (recover by correcting the edit): Changeset validation codes, `draft_limit`, `stale_source`, `no_effect`, `proposal_unavailable`.";
+
+pub const DESC_INSPECT_PROPOSAL: &str = "Purpose: validate and inspect the active proposal draft before terminal submission. Trigger: after building a draft and before calling propose_changeset, to confirm the operations and paths are the ones you intend. Returns draft revision, affected paths, operation counts, diff statistics, and an optional bounded unified diff. Read-only with respect to both proposal state and disk. Errors (recover by building a draft first or narrowing the request): `proposal_empty`, `invalid_path`, `stale_source`, `result_token_limit`.";
+
+pub const DESC_UPDATE_PLAN: &str = "Purpose: replace the concise turn-local plan for work with dependent steps. Trigger: when the work has several steps you will carry across rounds; skip it for single-step work. Accepts 1-10 steps with at most one in_progress step and emits a sanitized Agent Activity update. It does not modify the project or create a durable project-management object. Errors (recover by fixing the argument): `invalid_arguments`, `too_many_steps`, `invalid_plan_state`. A rejected call has not run; correct it and call again.";
+
+pub const DESC_REQUEST_USER_INPUT: &str = "Purpose: pause for one focused user decision only when the missing answer would materially change the result. Trigger: last resort, after retrieval has failed to recover the answer — never for something a read or a search would settle. Accepts one short question and zero or 2-3 options; free-form answers remain available. Unavailable during repair, reformat, and finalization. It does not loosen safety or modify the project. Errors: `invalid_arguments`, `input_already_pending`, `cancelled`, `interaction_unavailable`.";
+
+pub const DESC_VERIFY_PROPOSAL: &str = "Purpose: run this project's own saved build or test command against the current proposal draft and return the result. Trigger: after assembling a draft and before submitting it, whenever the change could fail to compile or break a test — this is the only way to find out before the user reviews it. Accepts a `stage` of `build` or `test`; you choose the stage, never the command, and the command is the one the user configured. Returns `ran`, `stage`, `passed`, `exitCode`, `timedOut`, `durationMs`, and a bounded `excerpt` of the output — read the excerpt, fix the draft with apply_patch_to_proposal, and verify again. When it cannot run it returns `ran: false` with `reason` `not_git`, `unborn_head`, `not_configured` (no command saved for that stage), or `budget_exhausted`; none of those means the draft is wrong, so proceed and say the change is unverified. The draft is rehearsed in a throwaway export of HEAD: the registered project is never written to. Strictly limited per turn because each call runs a real build.";
+
+pub const DESC_GET_CONTEXT_REMAINING: &str = "Purpose: report exact remaining harness ceilings for rounds, local calls, tool-result tokens, hosted web calls, and proposal capacity. Trigger: when deciding whether to spend another retrieval round or to finalize with what you have. It never guesses the provider context window and exposes no prompt content, secrets, or paths. Read-only. Error: `context_unavailable`.";
+
+/// One routing line per tool: the trigger, compressed. The full contract stays
+/// in each `DESC_*` above and reaches the model as the tool's schema
+/// description; this is the roster that gets rendered into the system prompt so
+/// the behavioural contracts and the available tools are visible in one place.
+///
+/// The runtime contract carries `available_tools` too, but it is deliberately
+/// not rendered (it is the only `cache_stable: false` section), so without this
+/// the prompt never names a tool and the model must infer routing from schemas
+/// alone.
+fn roster_line(name: &str) -> Option<&'static str> {
+    Some(match name {
+        LIST_PROJECT_FILES => "discover layout, or confirm a path exists, without reading contents",
+        SEARCH_PROJECT => "find code by meaning when you do not know which file holds it",
+        SEARCH_PROJECT_TEXT => "find every exact occurrence of a string you already know",
+        INSPECT_SYMBOLS => "read signatures and structure without file bodies",
+        READ_PROJECT_FILES => "read exact source, and the anchors a patch needs",
+        INSPECT_PROJECT_PATHS => {
+            "confirm a path's existence and its compatibility with the operation you \
+             intend; required before proposing a create"
+        }
+        GET_GIT_CONTEXT => "check for uncommitted user work on paths you plan to edit",
+        GET_RUN_DIAGNOSTICS => "read the persisted failure output of a run",
+        APPLY_PATCH_TO_PROPOSAL => "rehearse dependent edits in the draft workspace",
+        INSPECT_PROPOSAL => "review the assembled draft before submitting it",
+        UPDATE_PLAN => "record multi-step work as it progresses",
+        REQUEST_USER_INPUT => "ask one decisive question retrieval cannot answer",
+        GET_CONTEXT_REMAINING => "check remaining rounds and budget before spending another",
+        VERIFY_PROPOSAL => {
+            "run the project's own build or test against the draft before submitting it"
+        }
+        "web_search" => "consult external documentation",
+        crate::changeset::schema::TOOL_NAME => "submit the finished proposal; this ends the turn",
+        _ => return None,
+    })
+}
+
+/// The rendered roster for one resolved tool set. Empty when no tool is
+/// available, so a non-agent request adds nothing to the prompt.
+pub fn roster(available: &[String]) -> String {
+    let lines: Vec<String> = available
+        .iter()
+        .filter_map(|name| roster_line(name).map(|why| format!("- `{name}` — {why}")))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Available tools\n\nThese are the tools available on this request, and \
+         the only ones. Each tool's schema description states its full contract, \
+         arguments, result shape, and recoverable errors; consult it before calling. \
+         Prefer a tool over an assumption whenever one applies.\n\n{}",
+        lines.join("\n")
+    )
+}
+
 #[derive(Debug)]
 pub struct ToolOutput {
     pub provider_output: String,
     pub result_meta: Value,
     pub tokens: i64,
+}
+
+#[derive(Deserialize)]
+struct VerifyArgs {
+    stage: String,
 }
 
 #[derive(Deserialize)]
@@ -260,7 +556,69 @@ struct DiagnosticsArgs {
     max_excerpt_chars: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct InspectPathsArgs {
+    paths: Vec<InspectPath>,
+}
+
+#[derive(Deserialize)]
+struct InspectPath {
+    path: String,
+    intended_operation: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TextSearchArgs {
+    query: String,
+    mode: String,
+    path_prefix: Option<String>,
+    include_globs: Vec<String>,
+    case_sensitive: bool,
+    context_lines: i64,
+    max_results: i64,
+}
+
+#[derive(Deserialize)]
+struct ProposalApplyArgs {
+    summary: String,
+    edits: Option<Vec<Edit>>,
+}
+
+#[derive(Deserialize)]
+struct ProposalInspectArgs {
+    paths: Vec<String>,
+    include_diff: bool,
+    max_diff_chars: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+struct PlanStep {
+    step: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct PlanArgs {
+    explanation: Option<String>,
+    steps: Vec<PlanStep>,
+}
+
+#[derive(Debug, Default)]
+pub struct TurnPlan {
+    pub explanation: Option<String>,
+    pub steps: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct UserInputArgs {
+    question: String,
+    options: Vec<super::user_input::UserInputOption>,
+}
+
 pub struct ToolExecution<'a> {
+    pub app: &'a tauri::AppHandle,
+    pub call_id: &'a str,
+    pub cancellation: &'a tokio_util::sync::CancellationToken,
     pub db: &'a Db,
     pub root: &'a Path,
     pub project_id: i64,
@@ -273,6 +631,15 @@ pub struct ToolExecution<'a> {
     pub timeout_seconds: i64,
     pub remaining_tokens: i64,
     pub max_excerpt_chars: i64,
+    pub rounds_remaining: i64,
+    pub local_calls_remaining: i64,
+    pub web_calls_remaining: i64,
+    pub proposal: &'a Mutex<ProposalWorkspace>,
+    pub plan: &'a Mutex<TurnPlan>,
+    /// Verifications already spent this turn. Turn-local, like the draft.
+    pub verify_budget: &'a Mutex<super::verify::VerifyBudget>,
+    pub max_verify_calls: i64,
+    pub verify_timeout_seconds: i64,
     /// Request-local revisions already present in the model's context — seeded
     /// from the prompt bundle's evidence and grown as reads return new content
     /// (V3 Phase 3 dedupe/freshness). Never cached across turns. A `Mutex`
@@ -326,6 +693,14 @@ impl ToolExecution<'_> {
             READ_PROJECT_FILES => self.read(arguments),
             GET_GIT_CONTEXT => self.git(arguments),
             GET_RUN_DIAGNOSTICS => self.diagnostics(arguments),
+            INSPECT_PROJECT_PATHS => self.inspect_paths(arguments),
+            SEARCH_PROJECT_TEXT => self.text_search(arguments),
+            APPLY_PATCH_TO_PROPOSAL => self.apply_to_proposal(arguments),
+            INSPECT_PROPOSAL => self.inspect_proposal(arguments),
+            UPDATE_PLAN => self.update_plan(arguments),
+            REQUEST_USER_INPUT => self.request_user_input(arguments).await,
+            VERIFY_PROPOSAL => self.verify_proposal(arguments).await,
+            GET_CONTEXT_REMAINING => self.context_remaining(arguments),
             _ => Err(format!("unknown local tool `{name}`")),
         }
     }
@@ -359,13 +734,62 @@ impl ToolExecution<'_> {
             return Err("extensions must contain at most 20 simple extension names".into());
         }
         let requested = args.max_results.unwrap_or(80).clamp(1, MAX_LIST_RESULTS) as usize;
-        let candidates = list_project_file_metadata(
+        let mut candidates = list_project_file_metadata(
             self.root,
             &query,
             prefix.as_deref(),
             &extensions,
             requested.saturating_add(1),
         );
+        if let Ok(proposal) = self.proposal.lock() {
+            let mut by_path = candidates
+                .into_iter()
+                .map(|file| (file.path.clone(), file))
+                .collect::<BTreeMap<_, _>>();
+            for path in proposal.paths() {
+                match proposal.effective_content(&path) {
+                    Some(Some(content)) => {
+                        let extension = Path::new(&path)
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .map(str::to_ascii_lowercase);
+                        let matches_prefix = prefix.as_deref().is_none_or(|prefix| {
+                            path == prefix || path.starts_with(&format!("{prefix}/"))
+                        });
+                        let matches_query = query.is_empty()
+                            || path
+                                .to_ascii_lowercase()
+                                .contains(&query.to_ascii_lowercase());
+                        let matches_extension = extensions.is_empty()
+                            || extension.as_ref().is_some_and(|value| {
+                                extensions.iter().any(|item| {
+                                    item.trim()
+                                        .trim_start_matches('.')
+                                        .eq_ignore_ascii_case(value)
+                                })
+                            });
+                        if matches_prefix && matches_query && matches_extension {
+                            by_path.insert(
+                                path.clone(),
+                                ProjectFileMetadata {
+                                    path,
+                                    extension,
+                                    size_bytes: content.len() as u64,
+                                    denylist_pattern: None,
+                                },
+                            );
+                        }
+                    }
+                    Some(None) => {
+                        by_path.remove(&path);
+                    }
+                    None => {}
+                }
+            }
+            candidates = by_path.into_values().collect();
+            candidates.sort_by(|a, b| a.path.cmp(&b.path));
+            candidates.truncate(requested.saturating_add(1));
+        }
         let (excludes, denies) = self.rules()?;
         let mut files = Vec::new();
         let mut withheld = 0usize;
@@ -469,7 +893,13 @@ impl ToolExecution<'_> {
             paths_meta.push(relative.clone());
             results.push(json!({"path":relative,"start_line":hit.start,"end_line":hit.end,"rank":hit.score,"content":hit.code}));
         }
-        let value = json!({"results":results,"tokens":tokens});
+        let draft_paths = self
+            .proposal
+            .lock()
+            .map(|proposal| proposal.paths())
+            .unwrap_or_default();
+        let proposal_state = (!draft_paths.is_empty()).then_some("disk_snapshot");
+        let value = json!({"results":results,"tokens":tokens,"proposalState":proposal_state,"draftPaths":draft_paths});
         Ok(ToolOutput {
             provider_output: value.to_string(),
             result_meta: json!({"paths":paths_meta,"count":paths_meta.len(),"tokens":tokens}),
@@ -561,7 +991,13 @@ impl ToolExecution<'_> {
             total += symbols.len();
             files.push(section);
         }
-        let value = json!({"files":files,"tokens":tokens});
+        let draft_paths = self
+            .proposal
+            .lock()
+            .map(|proposal| proposal.paths())
+            .unwrap_or_default();
+        let proposal_state = (!draft_paths.is_empty()).then_some("disk_snapshot");
+        let value = json!({"files":files,"tokens":tokens,"proposalState":proposal_state,"draftPaths":draft_paths});
         Ok(ToolOutput {
             provider_output: value.to_string(),
             result_meta: json!({"count":total,"fileCount":files.len(),"tokens":tokens}),
@@ -580,12 +1016,22 @@ impl ToolExecution<'_> {
         let mut tokens = 0i64;
         for requested in args.files {
             let resolved = paths::resolve(self.root, &requested.path).map_err(|e| e.to_string())?;
-            if !resolved.absolute.is_file() {
-                return Err(format!("{} is not a readable file", resolved.relative));
-            }
             let mut selection = self.selection(&resolved.relative, SelectionSource::AgentRead);
-            let content = std::fs::read_to_string(&resolved.absolute)
-                .map_err(|error| format!("{}: {error}", resolved.relative))?;
+            let overlay = self.proposal.lock().ok().and_then(|proposal| {
+                proposal
+                    .effective_content(&resolved.relative)
+                    .map(|content| content.map(str::to_owned))
+            });
+            let from_proposal = overlay.is_some();
+            let content = match overlay {
+                Some(Some(content)) => content,
+                Some(None) => {
+                    return Err(format!("{} is deleted in the proposal", resolved.relative))
+                }
+                None if resolved.absolute.is_file() => std::fs::read_to_string(&resolved.absolute)
+                    .map_err(|error| format!("{}: {error}", resolved.relative))?,
+                None => return Err(format!("{} is not a readable file", resolved.relative)),
+            };
             if let Some((reason, pattern)) =
                 denied(&resolved.relative, &content, &excludes, &denies)
             {
@@ -615,7 +1061,12 @@ impl ToolExecution<'_> {
                 results.push(json!({"path":resolved.relative,"error":"range_required","line_count":lines.len()}));
                 continue;
             }
-            let revision = crate::model::prompt::content_revision(&content);
+            let content_hash = crate::model::prompt::content_revision(&content);
+            let revision = if from_proposal {
+                format!("proposal:{content_hash}")
+            } else {
+                content_hash
+            };
             // Dedupe/freshness: if this exact path+range is already present at
             // the same revision (seed context or a prior read this turn), return
             // a compact marker instead of the body. A changed revision is a new
@@ -793,6 +1244,552 @@ impl ToolExecution<'_> {
         })
     }
 
+    fn inspect_paths(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: InspectPathsArgs = parse_args(arguments)?;
+        if args.paths.is_empty() || args.paths.len() > self.max_files as usize {
+            return Err(format!(
+                "too_many_paths: paths must contain 1–{} entries",
+                self.max_files
+            ));
+        }
+        let (excludes, denies) = self.rules()?;
+        let proposal = self
+            .proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
+        let mut results = Vec::with_capacity(args.paths.len());
+        let mut paths_meta = Vec::new();
+        for requested in args.paths {
+            let resolved = paths::resolve(self.root, &requested.path)
+                .map_err(|error| format!("invalid_path: {error}"))?;
+            if denied(&resolved.relative, "", &excludes, &denies).is_some() {
+                results.push(json!({
+                    "path": resolved.relative,
+                    "state": "denied",
+                    "sizeBytes": null,
+                    "lineCount": null,
+                    "revision": null,
+                    "operationAllowed": false,
+                    "validationCode": "denied"
+                }));
+                continue;
+            }
+            let overlay = proposal.effective_content(&resolved.relative);
+            let (state, content, size, line_count) = match overlay {
+                Some(Some(content)) => (
+                    "file",
+                    Some(content.to_owned()),
+                    Some(content.len() as u64),
+                    Some(content.lines().count() as i64),
+                ),
+                Some(None) => ("missing", None, None, None),
+                None if resolved.absolute.is_file() => {
+                    let content = std::fs::read_to_string(&resolved.absolute)
+                        .map_err(|error| format!("invalid_path: {error}"))?;
+                    if denied(&resolved.relative, &content, &excludes, &denies).is_some() {
+                        results.push(json!({
+                            "path": resolved.relative,
+                            "state": "denied",
+                            "sizeBytes": null,
+                            "lineCount": null,
+                            "revision": null,
+                            "operationAllowed": false,
+                            "validationCode": "denied"
+                        }));
+                        continue;
+                    }
+                    let size = content.len() as u64;
+                    let lines = content.lines().count() as i64;
+                    ("file", Some(content), Some(size), Some(lines))
+                }
+                None if resolved.absolute.is_dir() => ("directory", None, None, None),
+                None => ("missing", None, None, None),
+            };
+            let revision = content.as_deref().map(content_revision);
+            let (operation_allowed, validation_code) =
+                operation_compatibility(state, requested.intended_operation.as_deref())?;
+            paths_meta.push(resolved.relative.clone());
+            results.push(json!({
+                "path": resolved.relative,
+                "state": state,
+                "sizeBytes": size,
+                "lineCount": line_count,
+                "revision": revision,
+                "operationAllowed": operation_allowed,
+                "validationCode": validation_code,
+            }));
+        }
+        output(
+            json!({"paths":results}),
+            json!({"paths":paths_meta,"count":results.len()}),
+        )
+    }
+
+    fn text_search(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: TextSearchArgs = parse_args(arguments)?;
+        let query = args.query.trim();
+        if query.is_empty() || query.chars().count() > MAX_TEXT_QUERY_CHARS {
+            return Err("invalid_arguments: query must contain 1–500 characters".into());
+        }
+        if args.mode == "regex" && query.chars().count() > MAX_REGEX_CHARS {
+            return Err("invalid_regex: expression is too large".into());
+        }
+        if !matches!(args.mode.as_str(), "literal" | "regex") {
+            return Err("invalid_arguments: mode must be literal or regex".into());
+        }
+        if !(0..=MAX_CONTEXT_LINES).contains(&args.context_lines) {
+            return Err("invalid_arguments: context_lines must be between 0 and 5".into());
+        }
+        let requested = args.max_results.clamp(1, self.max_results.max(1)) as usize;
+        let prefix = clean_optional(args.path_prefix)
+            .map(|raw| {
+                paths::resolve(self.root, &raw)
+                    .map(|resolved| resolved.relative)
+                    .map_err(|error| format!("invalid_path: {error}"))
+            })
+            .transpose()?;
+        let globs = build_globs(&args.include_globs)?;
+        let expression = if args.mode == "literal" {
+            regex::escape(query)
+        } else {
+            query.to_owned()
+        };
+        let matcher = RegexBuilder::new(&expression)
+            .case_insensitive(!args.case_sensitive)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+            .map_err(|_| "invalid_regex: expression could not be compiled".to_owned())?;
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_secs(self.timeout_seconds.max(1) as u64);
+        let (excludes, denies) = self.rules()?;
+        let proposal = self
+            .proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
+        let mut effective = BTreeMap::<String, String>::new();
+        let mut scanned_files = 0usize;
+        let mut scanned_bytes = 0usize;
+        let mut scan_limited = false;
+        let walker = WalkBuilder::new(self.root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .build();
+        for entry in walker {
+            if self.cancellation.is_cancelled() {
+                return Err("cancelled: lexical search cancelled".into());
+            }
+            if started.elapsed() > timeout {
+                return Err("search_timeout: lexical search timed out".into());
+            }
+            if scanned_files >= MAX_TEXT_SEARCH_FILES || scanned_bytes >= MAX_TEXT_SEARCH_BYTES {
+                scan_limited = true;
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            if entry.file_type().is_none_or(|kind| !kind.is_file()) {
+                continue;
+            }
+            let Ok(relative) = entry.path().strip_prefix(self.root) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if !path_selected(&relative, prefix.as_deref(), globs.as_ref()) {
+                continue;
+            }
+            if proposal.effective_content(&relative).is_some() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            scanned_files += 1;
+            scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+            let Ok(content) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if denied(&relative, &content, &excludes, &denies).is_none() {
+                effective.insert(relative, content);
+            }
+        }
+        for path in proposal.paths() {
+            if !path_selected(&path, prefix.as_deref(), globs.as_ref()) {
+                continue;
+            }
+            if let Some(Some(content)) = proposal.effective_content(&path) {
+                if denied(&path, content, &excludes, &denies).is_none() {
+                    effective.insert(path, content.to_owned());
+                }
+            } else {
+                effective.remove(&path);
+            }
+        }
+        drop(proposal);
+
+        let mut results = Vec::new();
+        let mut paths_meta = Vec::new();
+        let mut tokens = 0i64;
+        let mut truncated = scan_limited;
+        'files: for (path, content) in effective {
+            let lines = content.lines().collect::<Vec<_>>();
+            for (index, line) in lines.iter().enumerate() {
+                if self.cancellation.is_cancelled() {
+                    return Err("cancelled: lexical search cancelled".into());
+                }
+                if started.elapsed() > timeout {
+                    return Err("search_timeout: lexical search timed out".into());
+                }
+                if !matcher.is_match(line) {
+                    continue;
+                }
+                if results.len() >= requested {
+                    truncated = true;
+                    break 'files;
+                }
+                let radius = args.context_lines as usize;
+                let start = index.saturating_sub(radius);
+                let end = (index + radius + 1).min(lines.len());
+                let context = lines[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, value)| format!("{:>6} | {value}", start + offset + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let revision = content_revision(&content);
+                let result = json!({
+                    "path":path,
+                    "line":index + 1,
+                    "context":context,
+                    "revision":revision,
+                    "truncated":false,
+                });
+                let result_tokens = estimate_tokens(&result.to_string());
+                if tokens + result_tokens > self.remaining_tokens {
+                    truncated = true;
+                    break 'files;
+                }
+                tokens += result_tokens;
+                let mut selection = self.selection(&path, SelectionSource::AgentSearch);
+                selection.included = true;
+                selection.token_count = result_tokens;
+                self.record(&selection)?;
+                paths_meta.push(path.clone());
+                results.push(result);
+            }
+        }
+        let value = json!({"results":results,"tokens":tokens,"truncated":truncated});
+        Ok(ToolOutput {
+            provider_output: value.to_string(),
+            result_meta: json!({"paths":paths_meta,"count":results.len(),"tokens":tokens,"truncated":truncated}),
+            tokens,
+        })
+    }
+
+    fn apply_to_proposal(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: ProposalApplyArgs = parse_args(arguments)?;
+        let summary = args.summary.trim().to_owned();
+        if summary.is_empty() || summary.chars().count() > 500 {
+            return Err("invalid_arguments: summary must contain 1–500 characters".into());
+        }
+        let edits = args
+            .edits
+            .ok_or_else(|| "invalid_arguments: edits must be an array".to_owned())?;
+        let (excludes, denies) = self.rules()?;
+        for edit in &edits {
+            let resolved = paths::resolve(self.root, edit.path())
+                .map_err(|error| format!("invalid_path: {error}"))?;
+            let proposed_content = match edit {
+                Edit::Create { content, .. } | Edit::Replace { content, .. } => content.clone(),
+                Edit::Patch { blocks, .. } => blocks
+                    .iter()
+                    .map(|block| block.replace.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Edit::Delete { .. } => String::new(),
+            };
+            if denied(&resolved.relative, &proposed_content, &excludes, &denies).is_some() {
+                return Err(format!(
+                    "invalid_path: {} is excluded or denylisted",
+                    resolved.relative
+                ));
+            }
+        }
+        let result = self
+            .proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
+            .apply(self.root, summary, edits)?;
+        output(result.provider_output, result.result_meta)
+    }
+
+    fn inspect_proposal(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: ProposalInspectArgs = parse_args(arguments)?;
+        if args.paths.len() > self.max_files as usize {
+            return Err(format!(
+                "invalid_arguments: paths may contain at most {} entries",
+                self.max_files
+            ));
+        }
+        let max_chars = args
+            .max_diff_chars
+            .clamp(1, MAX_DRAFT_DIFF_CHARS as i64)
+            .min(self.remaining_tokens.saturating_mul(4).max(1)) as usize;
+        let result = self
+            .proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
+            .inspect(self.root, &args.paths, args.include_diff, max_chars)?;
+        output(result.provider_output, result.result_meta)
+    }
+
+    fn update_plan(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: PlanArgs = parse_args(arguments)?;
+        if args.steps.is_empty() || args.steps.len() > MAX_PLAN_STEPS {
+            return Err("too_many_steps: plan must contain 1–10 steps".into());
+        }
+        if args
+            .steps
+            .iter()
+            .filter(|step| step.status == "in_progress")
+            .count()
+            > 1
+        {
+            return Err("invalid_plan_state: at most one step may be in_progress".into());
+        }
+        if args.steps.iter().any(|step| {
+            step.step.trim().is_empty()
+                || step.step.chars().count() > 160
+                || !matches!(
+                    step.status.as_str(),
+                    "pending" | "in_progress" | "completed"
+                )
+        }) {
+            return Err("invalid_arguments: plan steps or statuses are invalid".into());
+        }
+        let explanation = args
+            .explanation
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if explanation
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 300)
+        {
+            return Err("invalid_arguments: explanation is too long".into());
+        }
+        let steps = args
+            .steps
+            .into_iter()
+            .map(|step| json!({"step":step.step.trim(),"status":step.status}))
+            .collect::<Vec<_>>();
+        {
+            let mut plan = self
+                .plan
+                .lock()
+                .map_err(|_| "invalid_plan_state: plan state is unavailable".to_owned())?;
+            plan.explanation = explanation.clone();
+            plan.steps = steps.clone();
+        }
+        use tauri::Emitter;
+        self.app
+            .emit(
+                "agent:plan_updated",
+                json!({"messageId":self.message_id,"explanation":explanation,"steps":steps}),
+            )
+            .ok();
+        output(
+            json!({"updated":true,"steps":steps}),
+            json!({"count":steps.len(),"statuses":steps.iter().filter_map(|step|step.get("status")).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// Rehearses the draft against the project's own build or test command.
+    /// The model chooses a stage; the command comes from `project_commands`,
+    /// exactly as the Runner reads it (section 12: the model may never propose,
+    /// modify, or supply a command).
+    async fn verify_proposal(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: VerifyArgs = parse_args(arguments)?;
+        let stage = match args.stage.as_str() {
+            "build" => Stage::Build,
+            "test" => Stage::Test,
+            other => {
+                return Err(format!(
+                    "invalid_arguments: stage must be build or test, not `{other}`"
+                ))
+            }
+        };
+
+        // Claimed before anything runs, so a call that dies mid-build still
+        // counts. Not held across the await below.
+        {
+            let mut budget = self
+                .verify_budget
+                .lock()
+                .map_err(|_| "verify_unavailable: verification state is unavailable".to_owned())?;
+            if !budget.claim(self.max_verify_calls) {
+                return output(
+                    json!({
+                        "ran": false,
+                        "stage": args.stage,
+                        "reason": "budget_exhausted",
+                        "message": format!(
+                            "the {} verification(s) allowed this turn are spent",
+                            self.max_verify_calls
+                        ),
+                    }),
+                    json!({"stage": args.stage, "ran": false, "reason": "budget_exhausted"}),
+                );
+            }
+        }
+
+        let command = self
+            .db
+            .with(|connection| crate::store::projects::commands_for(connection, self.project_id))
+            .map_err(|error| format!("verify_unavailable: {error}"))?
+            .into_iter()
+            .find(|candidate| candidate.stage == stage);
+
+        // The draft is resolved here, while the lock is held, and the guard is
+        // dropped before the build starts.
+        let draft: Vec<(String, Option<String>)> = {
+            let proposal = self
+                .proposal
+                .lock()
+                .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
+            proposal
+                .paths()
+                .into_iter()
+                .filter_map(|path| {
+                    proposal
+                        .effective_content(&path)
+                        .map(|content| (path, content.map(str::to_owned)))
+                })
+                .collect()
+        };
+        if draft.is_empty() {
+            return Err("proposal_empty: there is no draft to verify".into());
+        }
+
+        let runs_dir = crate::platform::runs_dir(self.app)
+            .map_err(|error| format!("verify_unavailable: {error}"))?;
+        let workspace = super::verify::workspace_dir(&runs_dir, self.message_id);
+
+        let verified = super::verify::verify(super::verify::VerifyRequest {
+            root: self.root,
+            // The registry only offers this tool when Git is available; this
+            // re-checks rather than trusting that, so a repository that went
+            // away mid-turn is a clean `not_git` result and not an error.
+            is_git: git2::Repository::open(self.root).is_ok(),
+            stage,
+            command: command.as_ref(),
+            draft: &draft,
+            workspace: &workspace,
+            timeout: std::time::Duration::from_secs(self.verify_timeout_seconds.max(1) as u64),
+            max_excerpt_chars: self.max_excerpt_chars.max(0) as usize,
+            cancel: self.cancellation.clone(),
+        })
+        .await
+        .map_err(|error| format!("verify_failed: {error}"))?;
+
+        match verified {
+            super::verify::Verified::Unavailable(reason) => output(
+                json!({
+                    "ran": false,
+                    "stage": args.stage,
+                    "reason": reason.code(),
+                    "message": reason.message(),
+                }),
+                json!({"stage": args.stage, "ran": false, "reason": reason.code()}),
+            ),
+            super::verify::Verified::Ran(ran) => output(
+                json!({
+                    "ran": true,
+                    "stage": args.stage,
+                    "passed": ran.passed,
+                    "exitCode": ran.exit_code,
+                    "timedOut": ran.timed_out,
+                    "durationMs": ran.duration_ms,
+                    "excerpt": ran.excerpt,
+                }),
+                json!({
+                    "stage": args.stage,
+                    "ran": true,
+                    "passed": ran.passed,
+                    "exitCode": ran.exit_code,
+                    "timedOut": ran.timed_out,
+                    "durationMs": ran.duration_ms,
+                    "linked": ran.linked,
+                }),
+            ),
+        }
+    }
+
+    async fn request_user_input(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: UserInputArgs = parse_args(arguments)?;
+        let question = args.question.trim().to_owned();
+        if question.is_empty() || question.chars().count() > 500 {
+            return Err("invalid_arguments: question must contain 1–500 characters".into());
+        }
+        if !(args.options.is_empty() || (2..=3).contains(&args.options.len()))
+            || args.options.iter().any(|option| {
+                option.label.trim().is_empty()
+                    || option.label.chars().count() > 80
+                    || option.description.chars().count() > 200
+            })
+        {
+            return Err(
+                "invalid_arguments: options must contain zero or 2–3 concise choices".into(),
+            );
+        }
+        let option_count = args.options.len();
+        let answer = super::user_input::request(
+            self.app,
+            self.conversation_id,
+            self.message_id,
+            self.call_id,
+            question,
+            args.options,
+            self.cancellation,
+        )
+        .await?;
+        let message = self
+            .db
+            .with(|connection| {
+                messages::create(connection, self.conversation_id, Role::User, &answer)
+            })
+            .map_err(|error| {
+                format!("interaction_unavailable: could not persist answer: {error}")
+            })?;
+        use tauri::Emitter;
+        self.app
+            .emit("message:created", json!({"message":message}))
+            .ok();
+        output(
+            json!({"answer":answer,"authority":"user"}),
+            json!({"answered":true,"optionCount":option_count}),
+        )
+    }
+
+    fn context_remaining(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let value: Value = parse_args(arguments)?;
+        if value.as_object().is_none_or(|object| !object.is_empty()) {
+            return Err("invalid_arguments: get_context_remaining accepts an empty object".into());
+        }
+        let proposal = self
+            .proposal
+            .lock()
+            .map_err(|_| "context_unavailable: proposal state is unavailable".to_owned())?;
+        output(
+            json!({
+                "roundsRemaining":self.rounds_remaining.max(0),
+                "localToolCallsRemaining":self.local_calls_remaining.max(0),
+                "toolResultTokensRemaining":self.remaining_tokens.max(0),
+                "webSearchCallsRemaining":self.web_calls_remaining.max(0),
+                "proposal":proposal.remaining(),
+            }),
+            json!({"countersReported":true,"proposalActive":proposal.is_active()}),
+        )
+    }
+
     fn selection<'a>(&self, path: &'a str, source: SelectionSource) -> NewSelection<'a> {
         NewSelection {
             conversation_id: self.conversation_id,
@@ -839,6 +1836,77 @@ impl ToolExecution<'_> {
 
 fn parse_args<T: for<'de> Deserialize<'de>>(arguments: &str) -> Result<T, String> {
     serde_json::from_str(arguments).map_err(|e| format!("invalid arguments: {e}"))
+}
+
+pub fn resolve_proposal_submission(
+    root: &Path,
+    proposal: &Mutex<ProposalWorkspace>,
+    arguments: &str,
+) -> Result<String, String> {
+    let submission: ProposalSubmission = parse_args(arguments)?;
+    let changeset = match (submission.edits, submission.draft_revision) {
+        (Some(edits), None) => Changeset {
+            summary: submission.summary,
+            edits,
+        },
+        (None, Some(revision)) => proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
+            .finalize(root, &revision)?,
+        (Some(_), Some(_)) => {
+            return Err("invalid_arguments: provide edits or draft_revision, not both".into())
+        }
+        (None, None) => return Err("invalid_arguments: provide edits or draft_revision".into()),
+    };
+    serde_json::to_string(&changeset).map_err(|error| format!("proposal_unavailable: {error}"))
+}
+
+fn operation_compatibility(
+    state: &str,
+    operation: Option<&str>,
+) -> Result<(Option<bool>, Option<&'static str>), String> {
+    let Some(operation) = operation else {
+        return Ok((None, None));
+    };
+    let file = state == "file";
+    let missing = state == "missing";
+    match operation {
+        "create" if missing => Ok((Some(true), None)),
+        "create" => Ok((Some(false), Some("file_exists"))),
+        "replace" | "patch" | "delete" if file => Ok((Some(true), None)),
+        "replace" | "patch" | "delete" => Ok((Some(false), Some("file_missing"))),
+        _ => Err("invalid_arguments: intended_operation is invalid".into()),
+    }
+}
+
+fn build_globs(patterns: &[String]) -> Result<Option<GlobSet>, String> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    if patterns.len() > MAX_EXTENSIONS {
+        return Err("invalid_arguments: include_globs may contain at most 20 patterns".into());
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        if pattern.trim().is_empty() || pattern.chars().count() > 120 {
+            return Err("invalid_arguments: include_globs contains an invalid pattern".into());
+        }
+        builder.add(
+            Glob::new(pattern)
+                .map_err(|error| format!("invalid_arguments: invalid glob: {error}"))?,
+        );
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|error| format!("invalid_arguments: invalid glob set: {error}"))
+}
+
+fn path_selected(path: &str, prefix: Option<&str>, globs: Option<&GlobSet>) -> bool {
+    if prefix.is_some_and(|prefix| path != prefix && !path.starts_with(&format!("{prefix}/"))) {
+        return false;
+    }
+    globs.is_none_or(|patterns| patterns.is_match(path))
 }
 fn clean_optional(value: Option<String>) -> Option<String> {
     value
@@ -895,5 +1963,147 @@ fn denied(
             Some((ExcludedReason::Denylisted, Some(pattern)))
         }
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    /// Drift guard: the roster is derived from the catalog, so a tool added to
+    /// `TOOL_CATALOG` without a routing line would be offered to the model in
+    /// the schemas and silently omitted from the prompt.
+    #[test]
+    fn every_catalog_tool_has_a_roster_line() {
+        let missing: Vec<&str> = TOOL_CATALOG
+            .iter()
+            .filter(|tool| roster_line(tool.name).is_none())
+            .map(|tool| tool.name)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "tools missing a roster line: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn roster_lists_only_the_available_tools() {
+        let available = vec![
+            LIST_PROJECT_FILES.to_owned(),
+            INSPECT_PROJECT_PATHS.to_owned(),
+        ];
+        let rendered = roster(&available);
+        assert!(rendered.contains("`list_project_files`"));
+        assert!(rendered.contains("`inspect_project_paths`"));
+        assert!(!rendered.contains("`read_project_files`"));
+        assert!(!rendered.contains("`web_search`"));
+        assert_eq!(rendered.lines().filter(|l| l.starts_with("- `")).count(), 2);
+    }
+
+    /// Verification needs both a draft to rehearse and a committed tree to
+    /// export; without either there is nothing it could do.
+    #[test]
+    fn verification_requires_a_proposal_and_a_git_tree() {
+        let git = Availability {
+            probe: false,
+            git: true,
+            diagnostics: false,
+        };
+        let no_git = Availability {
+            probe: false,
+            git: false,
+            diagnostics: false,
+        };
+
+        let with_both = ToolRegistry::from_parts(git, true, false, true, true);
+        assert!(with_both.allows(VERIFY_PROPOSAL));
+
+        let without_git = ToolRegistry::from_parts(no_git, true, false, true, true);
+        assert!(!without_git.allows(VERIFY_PROPOSAL));
+
+        let without_proposal = ToolRegistry::from_parts(git, true, false, false, true);
+        assert!(!without_proposal.allows(VERIFY_PROPOSAL));
+
+        // A non-agent request has no local tools at all.
+        let no_agent = ToolRegistry::from_parts(git, false, false, true, true);
+        assert!(!no_agent.allows(VERIFY_PROPOSAL));
+    }
+
+    /// The schema must offer exactly the two stages that exit. START runs
+    /// forever, so it has no place inside a turn.
+    #[test]
+    fn verification_offers_only_build_and_test() {
+        let git = Availability {
+            probe: false,
+            git: true,
+            diagnostics: false,
+        };
+        let specs = specs(json!({"name": "propose_changeset"}), git, true, true);
+        let verify = specs
+            .iter()
+            .find(|spec| spec["name"] == VERIFY_PROPOSAL)
+            .expect("verify_proposal must be offered");
+        assert_eq!(
+            verify["parameters"]["properties"]["stage"]["enum"],
+            json!(["build", "test"])
+        );
+        assert_eq!(verify["strict"], json!(true));
+    }
+
+    #[test]
+    fn the_verification_budget_runs_out() {
+        let mut budget = super::super::verify::VerifyBudget::default();
+        assert!(budget.claim(2));
+        assert!(budget.claim(2));
+        assert!(!budget.claim(2));
+        assert_eq!(budget.remaining(2), 0);
+
+        // A zero budget disables verification without removing the tool.
+        let mut none = super::super::verify::VerifyBudget::default();
+        assert!(!none.claim(0));
+    }
+
+    #[test]
+    fn roster_is_empty_without_tools() {
+        assert!(roster(&[]).is_empty());
+        assert!(roster(&["not_a_tool".to_owned()]).is_empty());
+    }
+
+    /// The create-before-proposing rule is the one routing fact the prompt
+    /// contracts never state; it has to survive here.
+    #[test]
+    fn path_inspection_line_requires_checking_before_a_create() {
+        let line = roster_line(INSPECT_PROJECT_PATHS).expect("line");
+        assert!(line.contains("before proposing a create"));
+    }
+
+    /// Every tool description states when to reach for it, not just what it
+    /// returns. The six original tools carried a `Trigger:` clause; the seven
+    /// V4 tools did not, and none of them was ever selected.
+    #[test]
+    fn every_description_states_a_trigger() {
+        let described = [
+            DESC_LIST_PROJECT_FILES,
+            DESC_SEARCH_PROJECT,
+            DESC_INSPECT_SYMBOLS,
+            DESC_READ_PROJECT_FILES,
+            DESC_GET_GIT_CONTEXT,
+            DESC_GET_RUN_DIAGNOSTICS,
+            DESC_INSPECT_PROJECT_PATHS,
+            DESC_SEARCH_PROJECT_TEXT,
+            DESC_APPLY_PATCH_TO_PROPOSAL,
+            DESC_INSPECT_PROPOSAL,
+            DESC_UPDATE_PLAN,
+            DESC_REQUEST_USER_INPUT,
+            DESC_GET_CONTEXT_REMAINING,
+            DESC_VERIFY_PROPOSAL,
+        ];
+        for description in described {
+            assert!(
+                description.contains("Trigger:"),
+                "description without a Trigger clause: {}",
+                &description[..60.min(description.len())]
+            );
+        }
     }
 }

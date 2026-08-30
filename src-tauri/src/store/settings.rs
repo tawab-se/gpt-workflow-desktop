@@ -13,8 +13,9 @@ use crate::constants::{
     DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS,
     MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS,
     MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS,
-    MAX_SEARCH_RESULTS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, RAIL_WIDTH_DEFAULT,
-    READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS,
+    MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT,
+    RAIL_WIDTH_DEFAULT, READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS,
+    TEST_TIMEOUT_SECONDS, VERIFY_TIMEOUT_SECONDS,
 };
 
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
@@ -23,6 +24,13 @@ const KEY_MODEL: &str = "model";
 const KEY_PROVIDER_TRANSPORT: &str = "provider_transport";
 const KEY_AGENTIC_RETRIEVAL_ENABLED: &str = "agentic_retrieval_enabled";
 const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
+/// Debug-only capture of the raw `propose_changeset` payload (see
+/// `debug_capture_raw_proposals`). Deliberately absent from `Settings` and the
+/// Settings UI: it writes file contents into the activity log, so turning it
+/// on is a deliberate act by whoever is debugging, not a user preference.
+const KEY_DEBUG_CAPTURE_RAW_PROPOSALS: &str = "debug_capture_raw_proposals";
+/// The environment escape hatch, for a session started from a terminal.
+const ENV_DEBUG_CAPTURE_RAW_PROPOSALS: &str = "DEVLOOP_DEBUG_RAW_PROPOSALS";
 const KEY_LAUNCH_COUNT: &str = "launch_count";
 const KEY_ACTIVE_PROJECT_ID: &str = "active_project_id";
 const KEY_BUDGET_WARNING_DAY: &str = "budget_warning_day";
@@ -51,6 +59,8 @@ const KEY_GUARD_DISCOVERY_TIMEOUT: &str = "guard_discovery_timeout_seconds";
 const KEY_GUARD_LOG_RETENTION_DAYS: &str = "guard_log_retention_days";
 const KEY_GUARD_MAX_AGENT_ROUNDS: &str = "guard_max_agent_rounds";
 const KEY_GUARD_MAX_LOCAL_TOOL_CALLS: &str = "guard_max_local_tool_calls";
+const KEY_GUARD_MAX_VERIFY_CALLS: &str = "guard_max_verify_calls";
+const KEY_GUARD_VERIFY_TIMEOUT: &str = "guard_verify_timeout_seconds";
 const KEY_GUARD_MAX_WEB_SEARCH_CALLS: &str = "guard_max_web_search_calls";
 const KEY_GUARD_MAX_AGENT_TOOL_TOKENS: &str = "guard_max_agent_tool_tokens";
 const KEY_GUARD_MAX_FILES_PER_TOOL_CALL: &str = "guard_max_files_per_tool_call";
@@ -110,7 +120,7 @@ impl Settings {
     }
 
     pub fn agent_enabled(&self) -> bool {
-        self.agentic_retrieval_enabled && (self.provider == "anthropic" || self.responses_enabled())
+        self.agentic_retrieval_enabled
     }
 }
 
@@ -176,6 +186,8 @@ pub struct GuardSettings {
     pub max_web_search_calls: i64,
     pub max_agent_tool_tokens: i64,
     pub max_files_per_tool_call: i64,
+    pub max_verify_calls: i64,
+    pub verify_timeout_seconds: i64,
 }
 
 impl Default for GuardSettings {
@@ -202,6 +214,8 @@ impl Default for GuardSettings {
             max_web_search_calls: MAX_WEB_SEARCH_CALLS,
             max_agent_tool_tokens: MAX_AGENT_TOOL_TOKENS,
             max_files_per_tool_call: MAX_FILES_PER_TOOL_CALL,
+            max_verify_calls: MAX_VERIFY_CALLS,
+            verify_timeout_seconds: VERIFY_TIMEOUT_SECONDS,
         }
     }
 }
@@ -275,6 +289,10 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
                 .unwrap_or(g.max_agent_rounds),
             max_local_tool_calls: read_i64(conn, KEY_GUARD_MAX_LOCAL_TOOL_CALLS)?
                 .unwrap_or(g.max_local_tool_calls),
+            max_verify_calls: read_i64(conn, KEY_GUARD_MAX_VERIFY_CALLS)?
+                .unwrap_or(g.max_verify_calls),
+            verify_timeout_seconds: read_i64(conn, KEY_GUARD_VERIFY_TIMEOUT)?
+                .unwrap_or(g.verify_timeout_seconds),
             max_web_search_calls: read_i64(conn, KEY_GUARD_MAX_WEB_SEARCH_CALLS)?
                 .unwrap_or(g.max_web_search_calls),
             max_agent_tool_tokens: read_i64(conn, KEY_GUARD_MAX_AGENT_TOOL_TOKENS)?
@@ -408,6 +426,16 @@ pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> 
     )?;
     write(
         conn,
+        KEY_GUARD_MAX_VERIFY_CALLS,
+        &g.max_verify_calls.to_string(),
+    )?;
+    write(
+        conn,
+        KEY_GUARD_VERIFY_TIMEOUT,
+        &g.verify_timeout_seconds.to_string(),
+    )?;
+    write(
+        conn,
         KEY_GUARD_MAX_WEB_SEARCH_CALLS,
         &g.max_web_search_calls.to_string(),
     )?;
@@ -453,6 +481,28 @@ pub fn launch_count(conn: &Connection) -> Result<i64, StoreError> {
                 value: raw,
             }),
     }
+}
+
+/// Whether to record the verbatim `propose_changeset` arguments alongside the
+/// metadata-only audit row.
+///
+/// Off unless explicitly asked for, by either the `debug_capture_raw_proposals`
+/// settings row or the `DEVLOOP_DEBUG_RAW_PROPOSALS` environment variable. The
+/// captured payload carries whole file bodies, which is exactly why the audit
+/// trail is metadata-only the rest of the time — but without it a malformed
+/// proposal cannot be diagnosed at all, only observed.
+///
+/// A corrupt row reads as "off": a debug aid must never break a turn.
+pub fn debug_capture_raw_proposals(conn: &Connection) -> bool {
+    if std::env::var(ENV_DEBUG_CAPTURE_RAW_PROPOSALS)
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+    {
+        return true;
+    }
+    read_bool(conn, KEY_DEBUG_CAPTURE_RAW_PROPOSALS)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// Stored as the literal strings `true` and `false`; anything else is a

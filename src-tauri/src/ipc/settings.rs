@@ -179,6 +179,8 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
         ("web search calls", g.max_web_search_calls, 0, 20),
         ("agent tool tokens", g.max_agent_tool_tokens, 1_000, 100_000),
         ("files per tool call", g.max_files_per_tool_call, 1, 10),
+        ("proposal verifications", g.max_verify_calls, 0, 5),
+        ("verification seconds", g.verify_timeout_seconds, 10, 900),
     ] {
         if !(min..=max).contains(&value) {
             return Err(IpcError::InvalidInput(format!(

@@ -8,6 +8,7 @@ import type {
   Conversation,
   UsageSummary,
 } from "@/lib/ipc";
+import { useAgentActivityStore } from "@/store/useAgentActivityStore";
 
 /**
  * Chat state (AGENTS.md §6/§19, phase-2-chat-and-diff.md W5).
@@ -245,6 +246,10 @@ export const useChatStore = create<ChatState>()((set, get) => {
     },
 
     selectConversation: async (id) => {
+      const pending = useAgentActivityStore.getState().pendingInput;
+      if (pending && pending.conversationId !== id) {
+        void ipc.cancelAgentInput(pending.messageId, pending.requestId).catch(() => {});
+      }
       set({
         loadingMessages: true,
         conversationError: null,

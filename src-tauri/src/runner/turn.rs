@@ -124,7 +124,8 @@ pub fn build_request(
     let summaries = changeset_summaries(db, conversation_id)?;
     let agent = crate::agent::AgentConfig {
         enabled: settings.agent_enabled(),
-        web_search_enabled: settings.web_search_enabled,
+        web_search_enabled: settings.web_search_enabled
+            && (settings.provider == "anthropic" || settings.responses_enabled()),
         max_rounds: settings.guards.max_agent_rounds,
         max_local_tool_calls: settings.guards.max_local_tool_calls,
         max_web_search_calls: settings.guards.max_web_search_calls,
@@ -133,6 +134,8 @@ pub fn build_request(
         max_search_results: settings.guards.max_search_results,
         timeout_seconds: settings.guards.discovery_timeout_seconds,
         max_excerpt_chars: settings.guards.max_excerpt_chars,
+        max_verify_calls: settings.guards.max_verify_calls,
+        verify_timeout_seconds: settings.guards.verify_timeout_seconds,
     };
     let agent_tools = crate::agent::tools::ToolRegistry::for_request(
         db,
@@ -141,6 +144,7 @@ pub fn build_request(
         agent.enabled,
         agent.web_search_enabled && agent.max_web_search_calls > 0,
         true,
+        prompt_mode == PromptMode::Interactive,
     );
     let runtime = prompt::runtime_contract(
         project,
@@ -196,6 +200,8 @@ pub fn build_request(
 
     Ok(ChatRequest {
         provider: settings.provider.clone(),
+        provider_transport: settings.provider_transport.clone(),
+        web_search_requested: settings.web_search_enabled,
         base_url: settings.provider_base_url.clone(),
         model: settings.model.clone(),
         prompt_bundle,

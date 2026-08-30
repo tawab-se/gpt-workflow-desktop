@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 
-use crate::agent::tools::ToolRegistry;
+use crate::agent::tools::{self, ToolRegistry};
 use crate::agent::AgentConfig;
 use crate::changeset::schema::{self, TOOL_NAME};
 use crate::model::ToolSpec;
@@ -22,7 +22,7 @@ const PROPOSAL_CONTRACT: &str = include_str!("prompts/proposal.md");
 const REPAIR_CONTRACT: &str = include_str!("prompts/repair.md");
 const REFORMAT_CONTRACT: &str = include_str!("prompts/reformat.md");
 const FINALIZE_CONTRACT: &str = include_str!("prompts/finalize.md");
-pub const PROMPT_VERSION: &str = "devloop-agent-v3.2";
+pub const PROMPT_VERSION: &str = "devloop-agent-v3.3";
 
 /// The provider-rendering contract version (V3 Phase 6). It advances only on an
 /// explicit code change to how logical sections/messages map to provider wire
@@ -47,6 +47,7 @@ pub enum PromptSectionKind {
     Core,
     TaskContract,
     ProposalContract,
+    ToolRoster,
     ProjectGuidance,
     RuntimeContract,
     ProjectOutline,
@@ -382,6 +383,23 @@ pub fn build_bundle(
         });
     }
 
+    // The roster of tools resolved for this request. It is derived from the
+    // same registry that builds the provider schemas, so the prompt cannot name
+    // a tool the model was not given. It sits in the cache-stable prefix: the
+    // set changes only when availability or settings change, not per turn —
+    // unlike the runtime contract below, which carries per-turn state and is
+    // therefore never rendered.
+    let roster = tools::roster(&runtime.available_tools);
+    if !roster.is_empty() {
+        sections.push(PromptSection {
+            kind: PromptSectionKind::ToolRoster,
+            content: roster,
+            trusted: true,
+            cache_stable: true,
+            reason: "names the tools resolved for this request and when to reach for each",
+        });
+    }
+
     sections.push(PromptSection {
         kind: PromptSectionKind::RuntimeContract,
         content: serde_json::to_string(&runtime).unwrap_or_default(),
@@ -489,7 +507,9 @@ pub fn render_system_instructions(bundle: &PromptBundle) -> String {
     for section in &bundle.sections {
         match section.kind {
             PromptSectionKind::Core => out.push_str(&section.content),
-            PromptSectionKind::ProposalContract | PromptSectionKind::TaskContract => {
+            PromptSectionKind::ProposalContract
+            | PromptSectionKind::TaskContract
+            | PromptSectionKind::ToolRoster => {
                 out.push_str("\n\n---\n\n");
                 out.push_str(section.content.trim_end());
             }
@@ -647,10 +667,131 @@ pub const CHANGESET_TOOL_DESCRIPTION: &str =
      whenever the user asks for a change to the project, as the single terminal call after \
      retrieval. Review-only: calling it writes nothing — it produces a proposal the user must \
      review as a diff and click Apply to apply. It is terminal and must be the only call in its \
-     round. Provide `summary` and `edits` in the exact structured schema; the schema is enforced \
+     round. Provide either direct `edits` with `draft_revision: null`, or submit the exact active \
+     proposal workspace revision with `edits: null`; never provide both. The harness expands a \
+     draft revision into the same validated Changeset before persistence. The schema is enforced \
      by the provider where supported and always re-validated locally, so malformed edits are \
      rejected and can be corrected in one forced reformat attempt. No side effect occurs until \
      the user applies it.";
 
 // Conversation history is assembled and compacted by `model::history` (V3
 // Phase 5). `ChangesetSummary` here remains the shared shape it consumes.
+
+#[cfg(test)]
+mod roster_section_tests {
+    use super::*;
+
+    fn contract(mode: PromptMode, available: &[&str]) -> RuntimeContract {
+        RuntimeContract {
+            mode,
+            agent_enabled: true,
+            may_read_project: true,
+            may_search_web: false,
+            may_propose_changes: available.contains(&TOOL_NAME),
+            may_write_project: false,
+            may_execute_commands: false,
+            available_tools: available.iter().map(|n| (*n).to_owned()).collect(),
+            limits: RuntimeLimits {
+                max_rounds: 6,
+                max_local_tool_calls: 12,
+                max_web_search_calls: 0,
+                max_tool_tokens: 20_000,
+                max_files_per_call: 8,
+                max_search_results: 12,
+                timeout_seconds: 30,
+                max_excerpt_chars: 4_000,
+                run_budget_usd: 1.0,
+                daily_budget_usd: 5.0,
+            },
+            project_state: ProjectPromptState {
+                id: 1,
+                name: "demo".to_owned(),
+                is_git: true,
+                discovery_enabled: true,
+            },
+            run_state: None,
+        }
+    }
+
+    fn bundle(mode: PromptMode, available: &[&str]) -> PromptBundle {
+        build_bundle("", None, &[], contract(mode, available))
+    }
+
+    #[test]
+    fn roster_reaches_the_rendered_instructions() {
+        let rendered = render_system_instructions(&bundle(
+            PromptMode::Interactive,
+            &["list_project_files", "inspect_project_paths", TOOL_NAME],
+        ));
+        assert!(rendered.contains("## Available tools"));
+        assert!(rendered.contains("`inspect_project_paths`"));
+        assert!(rendered.contains("before proposing a create"));
+    }
+
+    /// The runtime contract stays out of the rendered prefix: it is the only
+    /// `cache_stable: false` section, and rendering it would break the cached
+    /// prefix on every turn. The roster carries the tool names instead.
+    #[test]
+    fn runtime_contract_is_still_never_rendered() {
+        let bundle = bundle(PromptMode::Interactive, &["list_project_files"]);
+        let runtime = bundle
+            .sections
+            .iter()
+            .find(|s| s.kind == PromptSectionKind::RuntimeContract)
+            .expect("runtime section");
+        assert!(!runtime.cache_stable);
+        assert!(!render_system_instructions(&bundle).contains("maxLocalToolCalls"));
+    }
+
+    #[test]
+    fn roster_section_is_cache_stable() {
+        let bundle = bundle(PromptMode::Interactive, &["list_project_files"]);
+        let roster = bundle
+            .sections
+            .iter()
+            .find(|s| s.kind == PromptSectionKind::ToolRoster)
+            .expect("roster section");
+        assert!(roster.cache_stable);
+        assert!(roster.trusted);
+    }
+
+    /// Two turns with the same resolved tool set must produce a byte-identical
+    /// rendered prefix, or the roster costs the prompt cache what it saves.
+    #[test]
+    fn rendered_prefix_is_stable_across_turns() {
+        let tools = ["list_project_files", "read_project_files", TOOL_NAME];
+        let first = render_system_instructions(&bundle(PromptMode::Interactive, &tools));
+        let second = render_system_instructions(&bundle(PromptMode::Interactive, &tools));
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_toolless_request_adds_no_roster() {
+        let bundle = bundle(PromptMode::Interactive, &[]);
+        assert!(!bundle
+            .sections
+            .iter()
+            .any(|s| s.kind == PromptSectionKind::ToolRoster));
+        assert!(!render_system_instructions(&bundle).contains("## Available tools"));
+    }
+
+    /// Limit finalization is deliberately proposal-free and gets the core plus
+    /// the finalize contract only; it must not acquire a tool roster either.
+    #[test]
+    fn finalization_carries_no_roster() {
+        assert!(!finalization_system().contains("## Available tools"));
+    }
+
+    #[test]
+    fn manifest_reports_the_roster_as_rendered() {
+        let bundle = bundle(PromptMode::Interactive, &["list_project_files"]);
+        let entry = bundle
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.kind == PromptSectionKind::ToolRoster)
+            .expect("roster in manifest");
+        assert!(entry.rendered);
+        assert!(entry.estimated_tokens > 0);
+    }
+}

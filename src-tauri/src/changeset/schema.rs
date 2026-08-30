@@ -19,6 +19,19 @@ pub struct Changeset {
     pub edits: Vec<Edit>,
 }
 
+/// Provider-facing terminal submission. Existing direct changes remain
+/// compatible; agent turns may instead name the exact ephemeral proposal
+/// revision, which the harness expands before persistence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalSubmission {
+    pub summary: String,
+    #[serde(default)]
+    pub edits: Option<Vec<Edit>>,
+    #[serde(default)]
+    pub draft_revision: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
@@ -68,7 +81,23 @@ impl Edit {
 
 /// Local re-validation of the completed structured output.
 pub fn parse(json: &str) -> Result<Changeset, ChangesetError> {
-    serde_json::from_str(json).map_err(|e| ChangesetError::Parse(e.to_string()))
+    let submission: ProposalSubmission =
+        serde_json::from_str(json).map_err(|e| ChangesetError::Parse(e.to_string()))?;
+    match (submission.edits, submission.draft_revision) {
+        (Some(edits), None) => Ok(Changeset {
+            summary: submission.summary,
+            edits,
+        }),
+        (None, Some(_)) => Err(ChangesetError::Parse(
+            "draft_revision must be resolved by the active agent turn".into(),
+        )),
+        (Some(_), Some(_)) => Err(ChangesetError::Parse(
+            "provide either edits or draft_revision, not both".into(),
+        )),
+        (None, None) => Err(ChangesetError::Parse(
+            "provide edits or draft_revision".into(),
+        )),
+    }
 }
 
 /// The provider-level schema (section 9). Written to satisfy OpenAI strict
@@ -119,18 +148,74 @@ pub fn json_schema() -> serde_json::Value {
         "properties": {
             "summary": { "type": "string" },
             "edits": {
-                "type": "array",
-                "items": {
-                    "anyOf": [
-                        variant("create", content.clone()),
-                        variant("replace", content),
-                        variant("patch", blocks),
-                        variant("delete", serde_json::Map::new())
-                    ]
-                }
-            }
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [
+                                variant("create", content.clone()),
+                                variant("replace", content),
+                                variant("patch", blocks),
+                                variant("delete", serde_json::Map::new())
+                            ]
+                        }
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "draft_revision": { "type": ["string", "null"] }
         },
-        "required": ["summary", "edits"],
+        "required": ["summary", "edits", "draft_revision"],
         "additionalProperties": false
     })
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    /// The provider must be offered all four operations. If `create` ever
+    /// stops reaching the wire, every "add a file" request degrades into the
+    /// nearest op the model is still allowed to pick.
+    #[test]
+    fn offers_every_operation_to_the_provider() {
+        let schema = json_schema();
+        let variants = schema["properties"]["edits"]["anyOf"][0]["items"]["anyOf"]
+            .as_array()
+            .expect("edit variants");
+        let ops: Vec<&str> = variants
+            .iter()
+            .map(|v| v["properties"]["op"]["enum"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, vec!["create", "replace", "patch", "delete"]);
+    }
+
+    /// `create` must carry a required `content`; a create variant that only
+    /// required `op` and `path` would be indistinguishable from `delete`.
+    #[test]
+    fn create_requires_a_body() {
+        let schema = json_schema();
+        let create = &schema["properties"]["edits"]["anyOf"][0]["items"]["anyOf"][0];
+        let required: Vec<&str> = create["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(required.contains(&"content"), "create must require content");
+        assert_eq!(create["additionalProperties"], false);
+    }
+
+    #[test]
+    fn parses_a_create_edit_round_trip() {
+        let changeset = parse(
+            r#"{"summary":"add ping route",
+                "edits":[{"op":"create","path":"app/routes/ping.ts","content":"export const x=1"}],
+                "draft_revision":null}"#,
+        )
+        .expect("a well-formed create must parse");
+        assert_eq!(changeset.edits.len(), 1);
+        assert_eq!(changeset.edits[0].op(), EditOp::Create);
+        assert_eq!(changeset.edits[0].path(), "app/routes/ping.ts");
+    }
 }

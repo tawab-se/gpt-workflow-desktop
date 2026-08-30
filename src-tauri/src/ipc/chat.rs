@@ -532,6 +532,29 @@ pub fn cancel_message(
 }
 
 #[tauri::command]
+pub fn respond_to_agent_input(
+    requests: tauri::State<'_, crate::agent::user_input::UserInputRequests>,
+    message_id: i64,
+    request_id: String,
+    answer: String,
+) -> Result<(), IpcError> {
+    requests
+        .respond(message_id, &request_id, answer)
+        .map_err(IpcError::InvalidInput)
+}
+
+#[tauri::command]
+pub fn cancel_agent_input(
+    requests: tauri::State<'_, crate::agent::user_input::UserInputRequests>,
+    message_id: i64,
+    request_id: String,
+) -> Result<(), IpcError> {
+    requests
+        .cancel(message_id, &request_id)
+        .map_err(IpcError::InvalidInput)
+}
+
+#[tauri::command]
 pub async fn list_models(provider: String, base_url: String) -> Result<Vec<String>, IpcError> {
     if !crate::constants::PROVIDERS.contains(&provider.as_str()) {
         return Err(IpcError::InvalidInput(format!(

@@ -236,7 +236,14 @@ fn validation_for(app: &AppHandle, loaded: &Loaded) -> Result<Validation, IpcErr
         Some(sha) => {
             let root = root.to_path_buf();
             let sha = sha.clone();
-            Box::new(move |relative, _| checkpoint::read_at_commit(&root, &sha, relative))
+            // A path inside a nested repository is not in the checkpoint tree;
+            // it was snapshotted beside the commit. Fall back to that, or the
+            // Diff tab reports an edited file as newly created.
+            let dir = checkpoint::snapshot_dir(&platform::runs_dir(app)?, run.id);
+            Box::new(move |relative, _| {
+                checkpoint::read_at_commit(&root, &sha, relative)
+                    .or_else(|| checkpoint::read_snapshot(&dir, relative))
+            })
         }
         None => {
             let dir = checkpoint::snapshot_dir(&platform::runs_dir(app)?, run.id);

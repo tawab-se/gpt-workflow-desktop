@@ -1,12 +1,14 @@
 import { create } from "zustand";
 
 import * as ipc from "@/lib/ipc";
-import type { AgentToolCall } from "@/lib/ipc";
+import type { AgentInputRequestEvent, AgentPlanEvent, AgentToolCall } from "@/lib/ipc";
 
 interface AgentActivityState {
   callsByMessage: Record<number, AgentToolCall[]>;
   loaded: Record<number, boolean>;
   errors: Record<number, string | undefined>;
+  plansByMessage: Record<number, AgentPlanEvent>;
+  pendingInput: AgentInputRequestEvent | null;
   ensureLoaded: (messageId: number) => Promise<void>;
   refresh: (messageId: number) => Promise<void>;
   clear: () => void;
@@ -32,16 +34,29 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
 
   void ipc.onAgentToolStarted(({ messageId }) => void refresh(messageId));
   void ipc.onAgentToolCompleted(({ messageId }) => void refresh(messageId));
+  void ipc.onAgentPlanUpdated((plan) => set((state) => ({
+    plansByMessage: { ...state.plansByMessage, [plan.messageId]: plan },
+  })));
+  void ipc.onAgentInputRequested((request) => set({ pendingInput: request }));
+  void ipc.onAgentInputResolved(({ requestId }) => set((state) => ({
+    pendingInput: state.pendingInput?.requestId === requestId ? null : state.pendingInput,
+  })));
 
   return {
     callsByMessage: {},
     loaded: {},
     errors: {},
+    plansByMessage: {},
+    pendingInput: null,
     ensureLoaded: async (messageId) => {
       if (get().loaded[messageId]) return;
       await refresh(messageId);
     },
     refresh,
-    clear: () => set({ callsByMessage: {}, loaded: {}, errors: {} }),
+    clear: () => {
+      const pending = get().pendingInput;
+      if (pending) void ipc.cancelAgentInput(pending.messageId, pending.requestId).catch(() => {});
+      set({ callsByMessage: {}, loaded: {}, errors: {}, plansByMessage: {}, pendingInput: null });
+    },
   };
 });

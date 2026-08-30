@@ -1,7 +1,10 @@
 //! Bounded read-only agent orchestration.
 
 pub mod orchestrator;
+pub mod proposal;
 pub mod tools;
+pub mod user_input;
+pub mod verify;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,4 +83,6 @@ pub struct AgentConfig {
     pub max_search_results: i64,
     pub timeout_seconds: i64,
     pub max_excerpt_chars: i64,
+    pub max_verify_calls: i64,
+    pub verify_timeout_seconds: i64,
 }
