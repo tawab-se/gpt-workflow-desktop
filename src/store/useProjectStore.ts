@@ -335,6 +335,18 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
   },
 }));
 
+// A start command reports the address it actually bound to, and the backend
+// has already saved it. Mirror it here so the preview and the project settings
+// follow the running server without a reload. Registered once at module scope,
+// like the other run listeners.
+void ipc.onAppUrlDetected(({ projectId, appUrl }) => {
+  const apply = (list: Project[]) =>
+    list.map((p) => (p.id === projectId ? { ...p, appUrl } : p));
+  const state = useProjectStore.getState();
+  if (!state.projects.some((p) => p.id === projectId)) return;
+  useProjectStore.setState({ projects: apply(state.projects) });
+});
+
 /** The active project, or null. A selector so the rail and top bar agree. */
 export function useActiveProject(): Project | null {
   return useProjectStore(

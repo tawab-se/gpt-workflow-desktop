@@ -61,6 +61,9 @@ pub const RAIL_WIDTH_MAX: i64 = 360;
 pub const PANEL_WIDTH_DEFAULT: i64 = 620;
 pub const PANEL_WIDTH_MIN: i64 = 280;
 pub const PANEL_WIDTH_MAX: i64 = 1100;
+pub const CANVAS_WIDTH_DEFAULT: i64 = 720;
+pub const CANVAS_WIDTH_MIN: i64 = 360;
+pub const CANVAS_WIDTH_MAX: i64 = 1600;
 
 /// The side panel tabs of section 20, in order. Also the accepted values of
 /// the persisted `ui_panel_tab` setting.

@@ -128,7 +128,8 @@ pub async fn check_app_url(url: String) -> Result<bool, IpcError> {
 }
 ```
 
-Do not log the result — this is polled, and section 18 keeps the log meaningful.
+Do not log the result — an address being down is a normal condition, and
+section 18 keeps the log meaningful.
 
 ### 2.2 `src-tauri/src/lib.rs`
 
@@ -233,10 +234,20 @@ A header bar and a frame area, matching `SidePanel`'s header exactly
 title on the left, `ml-auto flex items-center gap-0.5` action cluster).
 
 Header contents, left to right: the title `Preview`, the app URL as muted
-truncated text, then the actions — reload, three width presets, open externally,
-and close. The close button copies `SidePanel`'s pattern verbatim: `X` icon,
+truncated text, then a single action — close. The close button copies
+`SidePanel`'s pattern verbatim: `X` icon,
 `variant="ghost" size="icon" className="text-muted-foreground size-7"`, with both
-`aria-label` and `title` set to `Close canvas`.
+`aria-label` and `title` set to `Close preview`.
+
+The preview is desktop only, confirmed with the client: the frame fills the pane
+and there are no device-width presets.
+
+There is deliberately no reload button and no open-in-browser button in this
+header. The client's brief is "just meant to be a preview screen" with the
+explicit goal to "avoid over engineering"; navigation controls were not approved
+and are still open for discussion. Opening the real browser already has one home,
+the top bar's `Open in browser` button, and duplicating it here would give the
+same action two places to live.
 
 ### 5.2 URL safety
 
@@ -260,12 +271,9 @@ iframe.
 
 ```tsx
 <iframe
-  key={reloadKey}
-  ref={frameRef}
   src={url}
   title="Project preview"
-  className="h-full border-0 bg-white"
-  style={{ width: presetWidth }}
+  className="block h-full w-full border-0 bg-white"
   onLoad={() => setLoading(false)}
 />
 ```
@@ -276,31 +284,29 @@ Notes that must hold:
   `tauri.localhost`), so the browser already isolates it, and Tauri ≥2.0.0-beta.20
   prevents iframes reaching IPC. A sandbox would break fonts, storage and popups
   in the user's own app for no gain here.
-- **Reload by changing `key`**, not by rewriting `src` with a cache-busting query.
-  A query string changes the URL the framed router sees; a remount does not.
 - `onLoad` clears the loading state only. It is not proof of health — it fires for
   404s too. Health comes from Step 2.
-- The frame's own width is the viewport width for the framed document, so width
-  presets make the site's media queries respond. Presets: `Desktop` (`100%`),
-  `Tablet` (`768px`), `Mobile` (`375px`), centred, with the non-desktop presets on
-  a `bg-muted` ground so the frame edge is visible.
+- The frame fills the pane. Resizing the pane resizes the framed viewport, so
+  the site's own media queries respond to the pane width.
 
-### 5.4 Health polling
+### 5.4 The address check
 
-Poll `ipc.checkAppUrl(url)` on mount and every 3 seconds while the canvas is
-open, and once immediately on each `run:complete`. Clear the interval on unmount.
-Store the result as `reachable: boolean | null` (`null` while first checking).
+Call `ipc.checkAppUrl(url)` once when the pane opens and whenever the app URL
+changes. Store the result as `reachable: boolean | null` (`null` while the first
+check is in flight). Its only job is to tell an honest story when the dev server
+is not running, instead of showing a blank white frame.
+
+There is no polling interval and no `run:complete` subscription. Both were built
+and then removed as over-engineering under the client's brief. The `Try again`
+button on the unreachable state re-runs the same single check, which is the
+user-driven recovery path and costs nothing while idle.
 
 ### 5.5 Refresh behaviour
 
-Do not reload on every applied changeset. Vite HMR and Next Fast Refresh already
-update the page and preserve state a reload would destroy.
-
-Reload only when the dev server itself restarted, which HMR cannot bridge:
-subscribe to `ipc.onRunComplete`, and when the run succeeded, re-check health and
-bump `reloadKey` only if the page was previously unreachable and is now
-reachable. Register in a `useEffect` and call the returned `UnlistenFn` on
-cleanup.
+Nothing in the app reloads the frame. Vite HMR and Next Fast Refresh already
+update the page in place on a change and preserve state a reload would destroy,
+so an automatic reload would be a regression rather than a feature. If a user
+ever needs a hard reload, closing and reopening the pane remounts the iframe.
 
 ### 5.6 The four required states (section 20)
 
@@ -439,30 +445,30 @@ No migration. No new dependency. No new capability.
 
 - An app URL that is missing, malformed, or not `http`/`https` renders the
   matching empty state and never reaches the iframe.
-- An unreachable address renders the unreachable state with a retry, and the
-  poll keeps running so it recovers on its own once the server starts.
+- An unreachable address renders the unreachable state with a `Try again`
+  button, which re-runs the check once the server has been started.
 - A health-check transport error is a plain `false`, never an error banner —
   the address being down is a normal condition, not a fault.
 - A framed page that refuses to be framed still fires `load`; the frame appears
-  blank and the user has the external Preview button as the honest fallback.
-- Closing the canvas unmounts the iframe, which stops the framed app's timers
+  blank and the user has the top bar's `Open in browser` button as the honest
+  fallback.
+- Closing the preview unmounts the iframe, which stops the framed app's timers
   and sockets. Nothing about the run or the dev server is affected.
 
 ## Manual acceptance
 
-1. With no app URL set, the canvas shows the no-URL state and its button opens
+1. With no app URL set, the preview shows the no-URL state and its button opens
    project settings at the General section.
 2. With an app URL set but nothing running, it shows the unreachable state;
-   starting the dev server clears it within one poll with no interaction.
+   starting the dev server and pressing `Try again` clears it.
 3. With the project running, the site renders, is scrollable, and is clickable.
 4. Typing in a form inside the preview, then applying a change through chat,
    leaves the typed value intact — HMR updated the page rather than reloading it.
-5. A change to a file visibly updates the preview without pressing reload.
-6. The reload button re-renders the page and returns it to its initial route.
-7. Tablet and mobile presets change the site's own layout, proving the frame's
-   width is the framed viewport.
-8. Opening the canvas closes the inspector; opening the inspector closes the
-   canvas; the chat is never below its 320 px minimum and never hidden.
+5. A change to a file visibly updates the preview on its own, with no reload.
+6. Dragging the preview narrower changes the site's own layout, proving the
+   frame's width is the framed viewport.
+7. Opening the preview closes the inspector; opening the inspector closes the
+   preview; the chat is never below its 320 px minimum and never hidden.
 9. Canvas width survives a restart. So does its open/closed state.
 10. Ctrl+E toggles the canvas.
 11. The `Preview` button still opens the system browser and is unchanged
@@ -485,9 +491,9 @@ build, because the parent origin differs there from development.
 
 - The running project renders beside the chat and updates as changes are applied.
 - Opening the browser is a deliberate check, not part of the loop.
-- The canvas has an empty, loading, and error state for every condition it can be
-  in, and never claims a page is healthy on the strength of `onLoad`.
-- Layout state persists, and the canvas never squeezes the chat below its floor.
+- The preview has an empty, loading, and error state for every condition it can
+  be in, and never claims a page is healthy on the strength of `onLoad`.
+- Layout state persists, and the preview never squeezes the chat below its floor.
 - No new dependency, capability, migration, or model authority.
 - The static checks and the production build pass, and the Windows pass is
   recorded here with its result.

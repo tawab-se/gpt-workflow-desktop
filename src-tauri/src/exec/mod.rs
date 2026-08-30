@@ -11,6 +11,7 @@
 //! tree ever survives `taskkill`.
 
 pub mod capture;
+pub mod detect_url;
 pub mod excerpt;
 pub mod kill;
 pub mod spawn;
@@ -35,6 +36,14 @@ impl Processes {
         if let Ok(mut map) = self.start_by_project.lock() {
             map.insert(project_id, pid);
         }
+    }
+
+    /// Whether a START process for this project is still tracked. Read-only,
+    /// so a caller can tell the user the app is up without disturbing it.
+    pub fn has_start(&self, project_id: i64) -> bool {
+        self.start_by_project
+            .lock()
+            .is_ok_and(|map| map.contains_key(&project_id))
     }
 
     /// Kills the project's tracked START process, if any. Returns its pid.

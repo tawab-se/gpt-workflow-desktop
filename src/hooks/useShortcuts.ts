@@ -25,6 +25,7 @@ function shortcuts(): Shortcut[] {
   return [
     { key: "b", description: "Toggle the rail", run: layout.toggleRail },
     { key: ".", description: "Toggle the side panel", run: layout.togglePanel },
+    { key: "e", description: "Toggle the preview", run: layout.toggleCanvas },
     ...AVAILABLE_PANEL_TABS.map((tab, index) => ({
       key: String(index + 1),
       description: `Show the ${tab} tab`,

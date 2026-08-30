@@ -135,9 +135,6 @@ export function ProjectSettingsWindow() {
   }
 
   const nameProblem = name.trim() ? null : "Project name is required.";
-  const appUrlProblem = appUrl.trim() && !/^https?:\/\//i.test(appUrl.trim())
-    ? "App URL must start with http:// or https://."
-    : null;
   const commandProblems = Object.fromEntries(
     commands.map((command) => [command.stage, validateCommand(command)]),
   ) as Record<ProjectStage, string[]>;
@@ -145,8 +142,8 @@ export function ProjectSettingsWindow() {
 
   async function handleSave() {
     if (!project) return;
-    if (nameProblem || appUrlProblem) {
-      setError(nameProblem ?? appUrlProblem);
+    if (nameProblem) {
+      setError(nameProblem);
       openProjectSettings(project.id, "general", target?.prefill ?? null);
       return;
     }
@@ -160,7 +157,11 @@ export function ProjectSettingsWindow() {
     const generalOk = await update({
       id: project.id,
       name: name.trim(),
-      appUrl: appUrl.trim() || null,
+      // Never edited here. Read from the store at save time rather than from
+      // the copy taken when the window opened, so a URL detected by a run
+      // while this window sat open is not written back stale.
+      appUrl:
+        useProjectStore.getState().projects.find((p) => p.id === project.id)?.appUrl ?? null,
       instructions,
       discoveryEnabled,
     });
@@ -294,19 +295,22 @@ export function ProjectSettingsWindow() {
                 </Button>
               </div>
             </div>
+            {/* Read-only: the dev server picks its own port and moves when the
+                preferred one is busy, so this is detected from the start
+                command's output rather than typed. */}
             <div className="space-y-1.5">
-              <Label htmlFor="settings-app-url">App URL</Label>
-              <Input
-                id="settings-app-url"
-                aria-invalid={Boolean(appUrlProblem)}
-                value={appUrl}
-                onChange={(e) => markDirty(setAppUrl)(e.target.value)}
-                placeholder="http://localhost:3000"
-              />
-              <p className="text-muted-foreground text-xs">
-                Opened by the Open App button after a successful run. Never guessed.
+              <Label>App URL</Label>
+              <p className="text-foreground text-ui font-mono">
+                {appUrl || (
+                  <span className="text-muted-foreground font-sans">
+                    Detected the first time you run this project
+                  </span>
+                )}
               </p>
-              {appUrlProblem && <p role="alert" className="text-destructive text-xs">{appUrlProblem}</p>}
+              <p className="text-muted-foreground text-xs">
+                Read from the address your start command reports, so the preview always
+                follows the port the server actually used.
+              </p>
             </div>
           </SettingsGroup>
 

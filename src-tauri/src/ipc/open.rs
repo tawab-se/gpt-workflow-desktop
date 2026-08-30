@@ -44,6 +44,28 @@ pub fn open_app_url(app: AppHandle, db: State<'_, Db>, url: String) -> Result<()
     Ok(())
 }
 
+/// Whether the project's app URL currently answers. The canvas cannot learn
+/// this from an iframe: a cross-origin frame reports `load` even for a 404 and
+/// its location cannot be read. Any HTTP response means something is serving;
+/// a transport error means nothing is.
+///
+/// Deliberately unlogged: this is polled while the canvas is open, and section
+/// 18 keeps the activity log meaningful.
+#[tauri::command]
+pub async fn check_app_url(url: String) -> Result<bool, IpcError> {
+    let url = url.trim().to_owned();
+    if !is_http_url(&url) {
+        return Err(IpcError::InvalidInput(
+            "Only http:// and https:// addresses can be checked.".into(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|error| IpcError::InvalidInput(error.to_string()))?;
+    Ok(client.get(&url).send().await.is_ok())
+}
+
 /// Reveal a file DevLoop produced — a stage's full log under the runs
 /// directory — or a file inside a registered project. Anything else is
 /// refused (section 22).

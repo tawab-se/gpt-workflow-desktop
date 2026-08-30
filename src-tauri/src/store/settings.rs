@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use super::StoreError;
 use crate::constants::{
-    BUILD_TIMEOUT_SECONDS, DAILY_BUDGET_USD, DEFAULT_PROVIDER, DEFAULT_PROVIDER_BASE_URL,
-    DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS, MAX_AGENT_TOOL_TOKENS,
-    MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS, MAX_FILES_PER_TOOL_CALL,
-    MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS,
-    MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, RAIL_WIDTH_DEFAULT,
+    BUILD_TIMEOUT_SECONDS, CANVAS_WIDTH_DEFAULT, DAILY_BUDGET_USD, DEFAULT_PROVIDER,
+    DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS,
+    MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS,
+    MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS,
+    MAX_SEARCH_RESULTS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, RAIL_WIDTH_DEFAULT,
     READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS,
 };
 
@@ -31,6 +31,8 @@ const KEY_UI_PANEL_OPEN: &str = "ui_panel_open";
 const KEY_UI_PANEL_TAB: &str = "ui_panel_tab";
 const KEY_UI_RAIL_WIDTH: &str = "ui_rail_width";
 const KEY_UI_PANEL_WIDTH: &str = "ui_panel_width";
+const KEY_UI_CANVAS_OPEN: &str = "ui_canvas_open";
+const KEY_UI_CANVAS_WIDTH: &str = "ui_canvas_width";
 const KEY_GUARD_MAX_REPAIR_ATTEMPTS: &str = "guard_max_repair_attempts";
 const KEY_GUARD_CONFIRM_EACH_REPAIR: &str = "guard_confirm_each_repair";
 const KEY_GUARD_STOP_ON_REPEATED_ERROR: &str = "guard_stop_on_repeated_error";
@@ -127,6 +129,8 @@ pub struct UiSettings {
     pub panel_tab: String,
     pub rail_width: i64,
     pub panel_width: i64,
+    pub canvas_open: bool,
+    pub canvas_width: i64,
 }
 
 impl Default for UiSettings {
@@ -137,6 +141,8 @@ impl Default for UiSettings {
             panel_tab: PANEL_TABS[0].to_owned(),
             rail_width: RAIL_WIDTH_DEFAULT,
             panel_width: PANEL_WIDTH_DEFAULT,
+            canvas_open: false,
+            canvas_width: CANVAS_WIDTH_DEFAULT,
         }
     }
 }
@@ -231,6 +237,8 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
             panel_tab: read(conn, KEY_UI_PANEL_TAB)?.unwrap_or(defaults.ui.panel_tab),
             rail_width: read_i64(conn, KEY_UI_RAIL_WIDTH)?.unwrap_or(defaults.ui.rail_width),
             panel_width: read_i64(conn, KEY_UI_PANEL_WIDTH)?.unwrap_or(defaults.ui.panel_width),
+            canvas_open: read_bool(conn, KEY_UI_CANVAS_OPEN)?.unwrap_or(defaults.ui.canvas_open),
+            canvas_width: read_i64(conn, KEY_UI_CANVAS_WIDTH)?.unwrap_or(defaults.ui.canvas_width),
         },
         guards: GuardSettings {
             max_repair_attempts: read_i64(conn, KEY_GUARD_MAX_REPAIR_ATTEMPTS)?
@@ -304,6 +312,8 @@ pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> 
     write(conn, KEY_UI_PANEL_TAB, &ui.panel_tab)?;
     write(conn, KEY_UI_RAIL_WIDTH, &ui.rail_width.to_string())?;
     write(conn, KEY_UI_PANEL_WIDTH, &ui.panel_width.to_string())?;
+    write(conn, KEY_UI_CANVAS_OPEN, bool_to_str(ui.canvas_open))?;
+    write(conn, KEY_UI_CANVAS_WIDTH, &ui.canvas_width.to_string())?;
 
     let g = &settings.guards;
     write(

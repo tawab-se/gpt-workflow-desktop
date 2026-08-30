@@ -255,6 +255,11 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
     match outcome {
         Outcome::Ready { pid, text_so_far } => {
             ctx.processes().track_start(ctx.project.id, pid);
+            // The server has just announced the address it actually bound to,
+            // which is the only reliable source for it: a busy port makes both
+            // Next.js and Vite move silently. Record it so the preview follows
+            // the running server instead of a stale hand-typed value.
+            record_detected_url(ctx, app, db, &text_so_far);
             let excerpt = exec::excerpt::excerpt(&text_so_far, ceiling);
             pass(ctx, db, step, stage, started, Some(&excerpt));
             Ok(true)
@@ -495,4 +500,85 @@ fn parse_env(env_json: &str) -> Vec<(String, String)> {
     serde_json::from_str::<HashMap<String, String>>(env_json)
         .map(|m| m.into_iter().collect())
         .unwrap_or_default()
+}
+
+/// Save the address the dev server reported, and tell the UI.
+///
+/// The app URL is not user input: a dev server picks its own port at startup
+/// and moves when the preferred one is busy, so the only trustworthy source is
+/// what the server just printed. Writing it back on every successful START
+/// keeps the preview pointed at the process that is actually running.
+///
+/// Every failure here is deliberately silent to the run. The stage has already
+/// succeeded and the app is up; not having parsed a URL is a smaller problem
+/// than failing a good start over it.
+fn record_detected_url(ctx: &RunContext, app: &tauri::AppHandle, db: &Db, output: &str) {
+    let Some(found) = exec::detect_url::detect(output) else {
+        return;
+    };
+
+    // Nothing to do when it already matches, so an unchanged restart stays
+    // silent in the log and causes no UI churn.
+    if ctx.project.app_url.as_deref() == Some(found.url.as_str()) {
+        return;
+    }
+
+    let project_id = ctx.project.id;
+    let url = found.url.clone();
+    let saved = db.with(|conn| {
+        let Some(project) = crate::store::projects::get(conn, project_id)? else {
+            return Ok(false);
+        };
+        crate::store::projects::update(
+            conn,
+            project.id,
+            &project.name,
+            Some(url.as_str()),
+            &project.instructions,
+            project.discovery_enabled,
+        )?;
+        Ok(true)
+    });
+
+    match saved {
+        Ok(true) => {
+            logging::audit(
+                db,
+                Level::Info,
+                "exec",
+                "detected the app URL from the start output",
+                Some(
+                    &serde_json::json!({
+                        "runId": ctx.run_id,
+                        "projectId": project_id,
+                        "appUrl": found.url,
+                    })
+                    .to_string(),
+                ),
+            );
+            // The preview and the project settings both read this, so they
+            // refresh without the user reopening anything.
+            let _ = app.emit(
+                "project:app-url",
+                &serde_json::json!({ "projectId": project_id, "appUrl": found.url }),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            logging::audit(
+                db,
+                Level::Warn,
+                "exec",
+                "the detected app URL could not be saved",
+                Some(
+                    &serde_json::json!({
+                        "runId": ctx.run_id,
+                        "projectId": project_id,
+                        "error": error.to_string(),
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+    }
 }

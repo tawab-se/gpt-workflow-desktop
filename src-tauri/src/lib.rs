@@ -141,6 +141,7 @@ pub fn run() {
             ipc::logs::get_logs,
             ipc::logs::export_logs,
             ipc::open::open_app_url,
+            ipc::open::check_app_url,
             ipc::secrets::set_api_key,
             ipc::secrets::has_api_key,
             ipc::secrets::clear_api_key,

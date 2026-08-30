@@ -24,6 +24,8 @@ export interface UiSettings {
   panelTab: string;
   railWidth: number;
   panelWidth: number;
+  canvasOpen: boolean;
+  canvasWidth: number;
 }
 
 /** Mirrors src-tauri/src/store/settings.rs::Settings, which serialises camelCase. */
@@ -175,6 +177,15 @@ export async function exportLogs(filter: LogFilter): Promise<string | null> {
 
 export async function openAppUrl(url: string): Promise<void> {
   await invoke("open_app_url", { url });
+}
+
+/**
+ * Whether the project's app URL answers right now. A cross-origin iframe
+ * cannot report this — it fires `load` even for a 404 — so the check is made
+ * in Rust and the canvas reads the result.
+ */
+export async function checkAppUrl(url: string): Promise<boolean> {
+  return await invoke<boolean>("check_app_url", { url });
 }
 
 // Secrets: the key value crosses this boundary once, inbound, and never returns.
@@ -1068,4 +1079,16 @@ export function onRunComplete(
   handler: (event: RunCompleteEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<RunCompleteEvent>("run:complete", (e) => handler(e.payload));
+}
+
+/** A start command announced the address it bound to, and it was saved. */
+export interface AppUrlEvent {
+  projectId: number;
+  appUrl: string;
+}
+
+export function onAppUrlDetected(
+  handler: (event: AppUrlEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AppUrlEvent>("project:app-url", (e) => handler(e.payload));
 }
