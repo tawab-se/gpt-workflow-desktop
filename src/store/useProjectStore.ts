@@ -233,7 +233,10 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           archivedProjects: archived
             ? [{ ...archived, archived: true }, ...s.archivedProjects]
             : s.archivedProjects,
-          importStatus: archived ? `Project “${archived.name}” archived.` : s.importStatus,
+          // Archiving is silent: the row leaves the rail and nothing is
+          // announced. `lastArchivedProject` is still tracked so a caller
+          // that wants to offer an undo can, but the rail does not.
+          importStatus: s.importStatus,
           lastArchivedProject: archived ?? null,
         };
       });
