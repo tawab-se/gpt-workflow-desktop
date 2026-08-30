@@ -204,6 +204,7 @@ pub fn build_request(
         web_search_requested: settings.web_search_enabled,
         base_url: settings.provider_base_url.clone(),
         model: settings.model.clone(),
+        utility_model: settings.utility_model().to_owned(),
         prompt_bundle,
         reformat_prompt_bundle: prompt::build_bundle(
             &project.instructions,
@@ -591,9 +592,17 @@ pub async fn run_turn(
     retry.agent.enabled = false;
     retry.agent.web_search_enabled = false;
     retry.agent_tools = crate::agent::tools::ToolRegistry::proposal_only();
+    // The reformat returns every valid edit unchanged and drops the
+    // inapplicable ones; there is no judgement in it, so it runs on the
+    // utility model when one is configured. `spec` carries the name used for
+    // pricing and the usage row, so both move together or the accounting
+    // would name a model that was never called.
+    retry.model = req.utility_model.clone();
+    let mut retry_spec = spec.clone();
+    retry_spec.model_name = req.utility_model.clone();
 
-    audit_prompt_manifest(&app, &spec, second_row.id, &retry);
-    let (outcome, _) = stream_one(&app, &spec, second_row.id, &retry, &token).await;
+    audit_prompt_manifest(&app, &retry_spec, second_row.id, &retry);
+    let (outcome, _) = stream_one(&app, &retry_spec, second_row.id, &retry, &token).await;
     let result = match outcome {
         CallOutcome::Cancelled => TurnResult::Cancelled,
         CallOutcome::Failed(failure) => TurnResult::Failed(failure),

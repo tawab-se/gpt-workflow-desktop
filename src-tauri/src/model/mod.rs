@@ -111,6 +111,10 @@ pub struct ChatRequest {
     pub web_search_requested: bool,
     pub base_url: String,
     pub model: String,
+    /// The model for this turn's mechanical steps (reformat). Already
+    /// resolved: it equals `model` when the user configured no utility model,
+    /// so callers never repeat the blank check.
+    pub utility_model: String,
     pub prompt_bundle: prompt::PromptBundle,
     /// Built from the same inputs as `prompt_bundle`, but selected with the
     /// typed reformat mode. It replaces the active bundle only for section 9's

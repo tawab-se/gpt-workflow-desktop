@@ -227,7 +227,7 @@ mod tests {
         let cost = cost_usd(&usage(10_000, 8_000, 1_000, 0), &SONNET);
         let expected = 1_000.0 * 2e-6                     // uncached remainder
             + 8_000.0 * 2e-7                              // read at 0.1x
-            + 1_000.0 * 2e-6 * CACHE_WRITE_MULTIPLIER;    // write at 1.25x
+            + 1_000.0 * 2e-6 * CACHE_WRITE_MULTIPLIER; // write at 1.25x
         assert!((cost - expected).abs() < 1e-12, "{cost} != {expected}");
     }
 
@@ -243,6 +243,9 @@ mod tests {
         // 30k prefix. Uncached it is billed in full; cached it is a read.
         let uncached = cost_usd(&usage(30_000, 0, 0, 100), &SONNET);
         let cached = cost_usd(&usage(30_000, 29_000, 1_000, 100), &SONNET);
-        assert!(cached < uncached * 0.25, "cached {cached} vs uncached {uncached}");
+        assert!(
+            cached < uncached * 0.25,
+            "cached {cached} vs uncached {uncached}"
+        );
     }
 }

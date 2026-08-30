@@ -305,13 +305,8 @@ async fn consume_stream(
         {
             "message_start" => {
                 let usage = value.pointer("/message/usage").unwrap_or(&Value::Null);
-                let field = |name: &str| {
-                    usage
-                        .get(name)
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0)
-                };
+                let field =
+                    |name: &str| usage.get(name).and_then(Value::as_i64).unwrap_or(0).max(0);
                 // Anthropic reports `input_tokens` as the *uncached remainder*
                 // only, so the prompt total has to be reassembled from all
                 // three counters. The Cost layer's contract — shared with the
@@ -596,8 +591,14 @@ mod tests {
         ];
         let cached = cached_messages(&messages);
         assert!(marker_count(&cached[0]) == 0, "oldest turn stays unmarked");
-        assert_eq!(cached[1]["content"][0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(cached[2]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            cached[1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            cached[2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 
     #[test]
@@ -605,7 +606,10 @@ mod tests {
         let cached = cached_messages(&[json!({"role":"user","content":"continue"})]);
         assert_eq!(cached[0]["content"][0]["type"], "text");
         assert_eq!(cached[0]["content"][0]["text"], "continue");
-        assert_eq!(cached[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            cached[0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 
     #[test]
@@ -615,7 +619,10 @@ mod tests {
             {"type":"thinking","thinking":"..."}
         ]})];
         let cached = cached_messages(&messages);
-        assert_eq!(cached[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            cached[0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
         assert!(cached[0]["content"][1].get("cache_control").is_none());
     }
 
@@ -630,6 +637,9 @@ mod tests {
         let total = marker_count(&json!(cached_tools(&tools)))
             + marker_count(&cached_system("core"))
             + marker_count(&json!(cached_messages(&messages)));
-        assert!(total <= 4, "{total} breakpoints exceeds the API ceiling of 4");
+        assert!(
+            total <= 4,
+            "{total} breakpoints exceeds the API ceiling of 4"
+        );
     }
 }

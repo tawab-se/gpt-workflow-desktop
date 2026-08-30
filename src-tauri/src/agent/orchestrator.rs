@@ -442,29 +442,35 @@ async fn run_chat_completions(
             } else {
                 AgentLimitKind::LocalToolCalls
             };
-            let message = limit_message(kind);
-            round_sink.inner.on_delta(&message);
-            return Ok(limit_reached(
+            // Sealing decides the wording, so the completion is built first
+            // and its own message is what streams to the user.
+            let completion = limit_reached(
                 &proposal,
                 ctx.root,
                 kind,
-                message,
+                LimitProse::Describe,
                 "",
                 Vec::new(),
-            ));
+            );
+            if let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome {
+                round_sink.inner.on_delta(final_message);
+            }
+            return Ok(completion);
         }
     }
     let kind = AgentLimitKind::AgentRounds;
-    let message = limit_message(kind);
-    round_sink.inner.on_delta(&message);
-    Ok(limit_reached(
+    let completion = limit_reached(
         &proposal,
         ctx.root,
         kind,
-        message,
+        LimitProse::Describe,
         "",
         Vec::new(),
-    ))
+    );
+    if let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome {
+        round_sink.inner.on_delta(final_message);
+    }
+    Ok(completion)
 }
 
 fn chat_tools_unsupported(error: &ModelError) -> bool {
@@ -619,18 +625,33 @@ fn limit_reached(
     proposal: &Mutex<super::proposal::ProposalWorkspace>,
     root: &Path,
     kind: AgentLimitKind,
-    final_message: String,
+    final_message: LimitProse,
     summary: &str,
     citations: Vec<Citation>,
 ) -> AgentCompletion {
+    // Sealed before the message is chosen, so a message that describes the
+    // kept work cannot disagree with whether any was kept.
+    let changeset_call = seal_unsubmitted_draft(proposal, root, summary);
+    let final_message = match final_message {
+        LimitProse::Model(text) => text,
+        LimitProse::Describe => limit_message(changeset_call.is_some()),
+    };
     AgentCompletion {
         outcome: AgentTurnOutcome::LimitReached {
             kind,
-            changeset_call: seal_unsubmitted_draft(proposal, root, summary),
+            changeset_call,
             final_message,
         },
         citations,
     }
+}
+
+/// What a limit turn says. Finalization prose is the model's own; without it
+/// the message is derived from whether a draft was sealed, which is only known
+/// after sealing.
+enum LimitProse {
+    Model(String),
+    Describe,
 }
 
 /// What a finalization call that could not run returns.
@@ -648,12 +669,14 @@ fn limit_fallback(
         Some(changeset_call) => Ok(AgentCompletion {
             outcome: AgentTurnOutcome::LimitReached {
                 kind,
-                final_message: limit_message(kind),
+                final_message: limit_message(true),
                 changeset_call: Some(changeset_call),
             },
             citations,
         }),
-        None => Err(limit_error(kind.code(), &limit_message(kind))),
+        // The kind stays on the error for the log; the sentence does not
+        // name it, because an implementation detail suggests no next step.
+        None => Err(limit_error(kind.code(), &limit_message(false))),
     }
 }
 
@@ -1128,7 +1151,9 @@ async fn finalize_responses(
     let provider = ResponsesProvider::new(ctx.provider);
     let request = ResponsesRequest {
         base_url: req.base_url.clone(),
-        model: req.model.clone(),
+        // Finalization turns a structured ceiling into readable prose. It
+        // decides nothing, so it runs on the utility model when one is set.
+        model: req.utility_model.clone(),
         instructions: crate::model::prompt::finalization_system(),
         input: final_input,
         tools: Vec::new(),
@@ -1146,14 +1171,17 @@ async fn finalize_responses(
         Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
     };
     // One usage event for the finalization call, like any provider call.
-    let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
+    // Finalization ran on the utility model, so the usage row names it.
+    let cost = record_usage_for(app, db, ctx, &req.utility_model, completed.usage)
+        .ok()
+        .flatten();
     audit_round_completed(db, ctx, 0, started, completed.usage, cost);
     let final_message = round_sink.take_final();
     Ok(limit_reached(
         proposal,
         ctx.root,
         kind,
-        final_message.clone(),
+        LimitProse::Model(final_message.clone()),
         &final_message,
         citations,
     ))
@@ -1370,11 +1398,16 @@ fn recovery_hint(code: &str) -> &'static str {
 
 /// The user-facing message for a deterministic limit error when finalization
 /// cannot run.
-fn limit_message(kind: AgentLimitKind) -> String {
-    format!(
-        "Reached {} before a final answer, and a summary could not be generated.",
-        kind.description()
-    )
+fn limit_message(sealed: bool) -> String {
+    if sealed {
+        "This turn ran long and stopped before writing a summary. The files it \
+         staged are in the diff — review them, or send a follow-up to continue."
+            .to_owned()
+    } else {
+        "This turn ran long and stopped before proposing any changes. Try \
+         narrowing the request."
+            .to_owned()
+    }
 }
 
 async fn run_anthropic(
@@ -1836,7 +1869,8 @@ async fn finalize_anthropic(
     let provider = AnthropicProvider::new(ctx.provider);
     let request = AnthropicRequest {
         base_url: req.base_url.clone(),
-        model: req.model.clone(),
+        // As above: prose over an already-decided outcome.
+        model: req.utility_model.clone(),
         system: crate::model::prompt::finalization_system(),
         messages: final_messages,
         tools: Vec::new(),
@@ -1853,14 +1887,17 @@ async fn finalize_anthropic(
         Ok(completed) => completed,
         Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
     };
-    let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
+    // Finalization ran on the utility model, so the usage row names it.
+    let cost = record_usage_for(app, db, ctx, &req.utility_model, completed.usage)
+        .ok()
+        .flatten();
     audit_round_completed(db, ctx, 0, started, completed.usage, cost);
     let final_message = round_sink.take_final();
     Ok(limit_reached(
         proposal,
         ctx.root,
         kind,
-        final_message.clone(),
+        LimitProse::Model(final_message.clone()),
         &final_message,
         citations,
     ))
@@ -2167,6 +2204,21 @@ fn record_usage(
     ctx: &AgentRunContext<'_>,
     u: crate::model::Usage,
 ) -> Result<Option<f64>, ModelError> {
+    record_usage_for(app, db, ctx, ctx.model, u)
+}
+
+/// Usage for a call that did not run on the turn's main model.
+///
+/// Finalization may be routed to the utility model, and the row has to name
+/// the model that was actually called: pricing reads it, and a row naming the
+/// wrong model would report the utility call at the main model's rate.
+fn record_usage_for(
+    app: &AppHandle,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    model: &str,
+    u: crate::model::Usage,
+) -> Result<Option<f64>, ModelError> {
     let stored = StoreUsage {
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,
@@ -2176,7 +2228,7 @@ fn record_usage(
     };
     let prices = app.state::<crate::cost::PriceTable>();
     let cost = prices
-        .price_for(ctx.model)
+        .price_for(model)
         .map(|p| crate::cost::cost_usd(&stored, &p));
     db.with_mut(|connection| {
         let transaction = connection.transaction()?;
@@ -2185,7 +2237,7 @@ fn record_usage(
             ctx.conversation_id,
             ctx.run_id,
             ctx.provider,
-            ctx.model,
+            model,
             &stored,
             cost,
         )?;
@@ -2522,7 +2574,7 @@ mod sanitize_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_fallback, limit_reached, proposal_shape};
+    use super::{limit_fallback, limit_message, limit_reached, proposal_shape, LimitProse};
     use crate::agent::proposal::ProposalWorkspace;
     use crate::agent::{AgentLimitKind, AgentTurnOutcome};
     use crate::changeset::schema::Edit;
@@ -2568,7 +2620,7 @@ mod tests {
             &proposal,
             &root,
             AgentLimitKind::AgentRounds,
-            "I ran out of rounds.".to_owned(),
+            LimitProse::Model("I ran out of rounds.".to_owned()),
             "Add the FlowPilot landing page",
             Vec::new(),
         );
@@ -2587,7 +2639,7 @@ mod tests {
             &proposal,
             &root,
             AgentLimitKind::AgentRounds,
-            "I ran out of rounds.".to_owned(),
+            LimitProse::Model("I ran out of rounds.".to_owned()),
             "",
             Vec::new(),
         );
@@ -2604,6 +2656,88 @@ mod tests {
             limit_fallback(&proposal, &root, AgentLimitKind::AgentRounds, Vec::new()).unwrap();
         assert!(sealed_call(&completion.outcome).is_some());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_sealed_limit_names_the_kept_work_and_the_diff() {
+        let message = limit_message(true);
+        assert!(
+            message.contains("diff"),
+            "points at where the work is: {message}"
+        );
+        assert!(
+            !message.contains("could not be generated"),
+            "must not claim nothing was produced when a draft was kept: {message}"
+        );
+    }
+
+    #[test]
+    fn an_unsealed_limit_gives_a_next_step() {
+        let message = limit_message(false);
+        assert!(
+            message.contains("narrowing"),
+            "names something the user can do: {message}"
+        );
+    }
+
+    #[test]
+    fn no_limit_message_uses_internal_vocabulary() {
+        // "round limit" is an implementation detail that suggests no action.
+        // It belongs in the audit record, which keeps the kind either way.
+        for message in [limit_message(true), limit_message(false)] {
+            assert!(!message.contains("round limit"), "{message}");
+            assert!(!message.contains("tool-call limit"), "{message}");
+        }
+    }
+
+    /// The message is derived after sealing, so the two cannot disagree.
+    #[test]
+    fn a_described_limit_with_a_draft_names_the_kept_work() {
+        let (root, proposal) = drafted("described");
+        let completion = limit_reached(
+            &proposal,
+            &root,
+            AgentLimitKind::AgentRounds,
+            LimitProse::Describe,
+            "Add the FlowPilot landing page",
+            Vec::new(),
+        );
+        let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome else {
+            panic!("expected a limit outcome");
+        };
+        assert!(
+            sealed_call(&completion.outcome).is_some(),
+            "a draft was kept"
+        );
+        assert!(
+            final_message.contains("diff"),
+            "the sentence points at the kept work: {final_message}"
+        );
+    }
+
+    #[test]
+    fn a_described_limit_with_no_draft_gives_a_next_step() {
+        let root = std::env::temp_dir();
+        let proposal = Mutex::new(ProposalWorkspace::default());
+        let completion = limit_reached(
+            &proposal,
+            &root,
+            AgentLimitKind::AgentRounds,
+            LimitProse::Describe,
+            "",
+            Vec::new(),
+        );
+        let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome else {
+            panic!("expected a limit outcome");
+        };
+        assert!(
+            sealed_call(&completion.outcome).is_none(),
+            "nothing to keep"
+        );
+        assert!(
+            final_message.contains("narrowing"),
+            "the sentence names a next step: {final_message}"
+        );
     }
 
     #[test]

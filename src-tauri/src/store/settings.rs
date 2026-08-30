@@ -22,6 +22,7 @@ use crate::constants::{
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
 const KEY_PROVIDER: &str = "provider";
 const KEY_MODEL: &str = "model";
+const KEY_UTILITY_MODEL: &str = "utility_model";
 const KEY_PROVIDER_TRANSPORT: &str = "provider_transport";
 const KEY_AGENTIC_RETRIEVAL_ENABLED: &str = "agentic_retrieval_enabled";
 const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
@@ -85,6 +86,11 @@ pub struct Settings {
     pub provider_base_url: String,
     /// Selected from bundled and provider-discovered dropdown choices.
     pub model: String,
+    /// The model for mechanical steps — reformat, repair, finalization —
+    /// which transform something already decided rather than reasoning about
+    /// the project. Empty means "use the main model", so an untouched install
+    /// behaves exactly as before. It uses the same provider as `model`.
+    pub utility_model: String,
     pub provider_transport: String,
     pub agentic_retrieval_enabled: bool,
     pub web_search_enabled: bool,
@@ -103,6 +109,7 @@ impl Default for Settings {
             provider: DEFAULT_PROVIDER.to_owned(),
             provider_base_url: DEFAULT_PROVIDER_BASE_URL.to_owned(),
             model: "gpt-5.6".to_owned(),
+            utility_model: String::new(),
             provider_transport: provider_transport_for(DEFAULT_PROVIDER).to_owned(),
             agentic_retrieval_enabled: true,
             web_search_enabled: true,
@@ -120,6 +127,20 @@ impl Settings {
 
     pub fn agent_enabled(&self) -> bool {
         self.agentic_retrieval_enabled
+    }
+
+    /// The mechanical steps — reformat, repair, finalization — do not reason
+    /// about the project, they transform something already decided. Routing
+    /// them to the utility model keeps the top model for the work that needs
+    /// it. Blank means the user has not configured one, so the main model
+    /// stands.
+    pub fn utility_model(&self) -> &str {
+        let configured = self.utility_model.trim();
+        if configured.is_empty() {
+            &self.model
+        } else {
+            configured
+        }
     }
 }
 
@@ -236,6 +257,7 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
         provider_transport: provider_transport_for(&provider).to_owned(),
         provider,
         model: read(conn, KEY_MODEL)?.unwrap_or(defaults.model),
+        utility_model: read(conn, KEY_UTILITY_MODEL)?.unwrap_or(defaults.utility_model),
         agentic_retrieval_enabled: read_bool(conn, KEY_AGENTIC_RETRIEVAL_ENABLED)?
             .unwrap_or(defaults.agentic_retrieval_enabled),
         // Always on. Kept in the struct because the Agent and the prompt both
@@ -312,6 +334,7 @@ pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> 
         provider_base_url(&settings.provider),
     )?;
     write(conn, KEY_MODEL, &settings.model)?;
+    write(conn, KEY_UTILITY_MODEL, &settings.utility_model)?;
     write(
         conn,
         KEY_PROVIDER_TRANSPORT,
@@ -620,5 +643,47 @@ mod tests {
         crate::store::migrate(&conn).unwrap();
         write(&conn, KEY_WEB_SEARCH_ENABLED, "false").unwrap();
         assert!(get(&conn).unwrap().web_search_enabled);
+    }
+
+    #[test]
+    fn an_unset_utility_model_means_the_main_model() {
+        let settings = Settings {
+            model: "gpt-5.6".to_owned(),
+            utility_model: String::new(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.utility_model(), "gpt-5.6");
+    }
+
+    #[test]
+    fn a_blank_utility_model_is_not_treated_as_a_model_name() {
+        // Whitespace is what a user leaves behind after clearing the field.
+        let settings = Settings {
+            model: "gpt-5.6".to_owned(),
+            utility_model: "   ".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.utility_model(), "gpt-5.6");
+    }
+
+    #[test]
+    fn a_configured_utility_model_is_used() {
+        let settings = Settings {
+            model: "gpt-5.6".to_owned(),
+            utility_model: "gpt-4.1-mini".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.utility_model(), "gpt-4.1-mini");
+    }
+
+    #[test]
+    fn the_utility_model_round_trips() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        let mut settings = get(&conn).unwrap();
+        assert_eq!(settings.utility_model, "", "defaults to the main model");
+        settings.utility_model = "gpt-4.1-mini".to_owned();
+        update(&conn, &settings).unwrap();
+        assert_eq!(get(&conn).unwrap().utility_model, "gpt-4.1-mini");
     }
 }

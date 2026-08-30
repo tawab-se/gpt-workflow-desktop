@@ -88,14 +88,16 @@ export function AgentActivity({ messageId }: { messageId: number }) {
     if (running) {
       const active = [...calls].reverse().find((call) => call.status === "running" || call.status === "requested");
       const doing = active ? (ACTIVE_LABEL[active.toolName] ?? "Using agent tool…") : "Thinking…";
-      // Naming the round is what tells the user a long turn is progressing
-      // rather than stuck.
-      return round && round.round > 1 ? `${doing} · round ${round.round} of ${round.maxRounds}` : doing;
+      // No round number. `round N of 16` reads as a quota with N left, but 16
+      // is a crash barrier that almost never fires, so the label showed
+      // progress toward a failure the user was not approaching. The narration
+      // beside this already says what is happening, and says it better.
+      return doing;
     }
     if (failed > 0) return `Activity needs attention · ${failed} failed`;
     if (calls.length === 0 && plan) return `Working plan · ${plan.steps.length} steps`;
     return `Explored context · ${calls.length} action${calls.length === 1 ? "" : "s"}`;
-  }, [calls, running, failed, plan, round]);
+  }, [calls, running, failed, plan]);
 
   if (calls.length === 0 && !plan && !thinking && !round) return null;
 

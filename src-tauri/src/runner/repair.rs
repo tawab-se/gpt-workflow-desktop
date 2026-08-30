@@ -162,6 +162,15 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
         Ok(req) => req,
         Err(e) => return RepairOutcome::Failed(e.to_string()),
     };
+    // A repair is a numbered diagnosis procedure over a build log, not
+    // reasoning about the project, so it runs on the utility model when one is
+    // configured. `build_request` has already resolved the blank case, so this
+    // equals the main model otherwise. The budget check, the audit line, and
+    // the spec below all read this one name: they must agree, or the run is
+    // priced against a model that was never called.
+    let mut req = req;
+    req.model = req.utility_model.clone();
+    let turn_model = req.model.clone();
 
     // Section 14 / Phase 7 G4: the budget check happens here, with the
     // request in hand, before the call is made.
@@ -171,7 +180,7 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
         crate::cost::budget::check_run(
             conn,
             &prices,
-            &settings.model,
+            &turn_model,
             prompt_tokens,
             ctx.run_id,
             &ctx.guards,
@@ -200,10 +209,7 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
                 crate::store::logs::Level::Warn,
                 "cost",
                 "guard triggered: budget not enforceable for unpriced model",
-                Some(
-                    &serde_json::json!({ "runId": ctx.run_id, "model": settings.model })
-                        .to_string(),
-                ),
+                Some(&serde_json::json!({ "runId": ctx.run_id, "model": turn_model }).to_string()),
             );
         }
         Ok(crate::cost::budget::Verdict::Ok { .. }) => {}
@@ -225,7 +231,7 @@ pub async fn propose(ctx: &RunContext, fail: &StageFail, attempt: i64) -> Repair
         conversation_id: ctx.conversation_id,
         project_id: ctx.project.id,
         root: ctx.project.root_path.clone(),
-        model_name: settings.model.clone(),
+        model_name: turn_model.clone(),
         origin: Origin::Repair,
         repair_attempt: attempt,
         run_id: Some(ctx.run_id),
