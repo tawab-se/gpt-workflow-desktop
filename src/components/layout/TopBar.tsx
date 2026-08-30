@@ -60,7 +60,7 @@ export function TopBar() {
           className="text-foreground flex min-w-0 items-center gap-1 truncate font-medium enabled:hover:underline"
           title={project ? "Project settings" : undefined}
         >
-          <span className="truncate">{project?.name ?? "DevLoop"}</span>
+          <span className="truncate">{project?.name ?? "DevAssist"}</span>
           {project && <ChevronDown className="size-3 shrink-0" aria-hidden="true" />}
         </button>
         {conversationTitle && (

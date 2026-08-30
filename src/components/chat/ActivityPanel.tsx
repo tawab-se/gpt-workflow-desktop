@@ -99,7 +99,7 @@ export function ActivityPanel() {
       <EmptyState
         icon={Sparkles}
         title="No agent activity yet"
-        description="Project searches, file reads, and web searches appear here while DevLoop works on a request."
+        description="Project searches, file reads, and web searches appear here while DevAssist works on a request."
       />
     );
   }

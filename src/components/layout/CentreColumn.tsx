@@ -53,7 +53,7 @@ export function CentreColumn() {
         <EmptyState
           icon={FolderPlus}
           title="Add a project to begin"
-          description="Choose a local project folder. DevLoop detects Git and your build, start, and test commands, and you confirm them before anything runs."
+          description="Choose a local project folder. DevAssist detects Git and your build, start, and test commands, and you confirm them before anything runs."
           action={
             <div className="flex flex-col items-center gap-2">
               <Button size="sm" disabled={importing} onClick={() => void importProject()}>
@@ -80,7 +80,7 @@ export function CentreColumn() {
         <EmptyState
           icon={MessagesSquare}
           title={project.name}
-          description="Start a conversation to ask for a change. DevLoop proposes it as a reviewable diff — nothing is written until you click Apply."
+          description="Start a conversation to ask for a change. DevAssist proposes it as a reviewable diff — nothing is written until you click Apply."
           action={
             <div className="w-80 space-y-3">
               <ReadinessChecklist
@@ -120,7 +120,7 @@ export function CentreColumn() {
                 What do you want to change?
               </h1>
               <p className="text-muted-foreground mx-auto max-w-xl text-sm leading-relaxed">
-                DevLoop can explore {project.name}, propose a reviewable diff, and run your saved pipeline after you approve it.
+                DevAssist can explore {project.name}, propose a reviewable diff, and run your saved pipeline after you approve it.
               </p>
             </div>
             <Composer

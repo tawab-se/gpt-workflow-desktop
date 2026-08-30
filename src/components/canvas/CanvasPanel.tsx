@@ -10,7 +10,7 @@ import { useLayoutStore } from "@/store/useLayoutStore";
 /**
  * Mirrors `is_http_url` in `src-tauri/src/ipc/open.rs`. The app URL is
  * free-form user input, and an iframe `src` never passes through the Rust
- * validator, so a `javascript:` value would run inside DevLoop's own webview.
+ * validator, so a `javascript:` value would run inside DevAssist's own webview.
  * Split on the scheme separator rather than testing a prefix, so `https:/@x`
  * is rejected and `HTTPS://` is accepted.
  */

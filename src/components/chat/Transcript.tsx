@@ -50,7 +50,7 @@ export function Transcript({ messages, streamingMessageId, loading }: Transcript
       <EmptyState
         icon={MessageSquare}
         title="What do you want to change?"
-        description="Describe the task. DevLoop explores the project and returns a reviewable proposal before writing anything."
+        description="Describe the task. DevAssist explores the project and returns a reviewable proposal before writing anything."
       />
     );
   }

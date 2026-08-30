@@ -51,8 +51,8 @@ export function UtilityRail() {
     <div className="bg-nav-rail border-border flex h-full w-12 shrink-0 flex-col items-center border-r py-2">
       <div
         className="bg-primary/15 text-primary mb-3 grid size-8 place-items-center rounded-lg font-mono text-[11px] font-semibold"
-        aria-label="DevLoop"
-        title="DevLoop"
+        aria-label="DevAssist"
+        title="DevAssist"
       >
         DL
       </div>

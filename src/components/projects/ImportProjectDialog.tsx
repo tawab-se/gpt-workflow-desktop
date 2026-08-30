@@ -24,7 +24,7 @@ export function ImportProjectDialog() {
         <DialogHeader>
           <DialogTitle>Add this project?</DialogTitle>
           <DialogDescription>
-            Review what DevLoop detected. Commands remain editable and are never run until you save them and approve a changeset.
+            Review what DevAssist detected. Commands remain editable and are never run until you save them and approve a changeset.
           </DialogDescription>
         </DialogHeader>
         {pending && (
