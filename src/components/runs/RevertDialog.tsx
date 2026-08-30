@@ -45,8 +45,9 @@ export function RevertDialog({ run, onOpenChange }: RevertDialogProps) {
         <DialogHeader>
           <DialogTitle>Revert to checkpoint?</DialogTitle>
           <DialogDescription>
-            The project will be reset to {target}. Every change since that checkpoint will
-            be lost, including anything you edited by hand. This cannot be undone.
+            Your files go back to {target}. Every change since that checkpoint is lost,
+            including anything you edited by hand, and this cannot be undone. A running
+            dev server picks the restored files up on its own.
           </DialogDescription>
         </DialogHeader>
 

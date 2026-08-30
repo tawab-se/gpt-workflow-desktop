@@ -20,6 +20,9 @@ pub enum ChangesetStatus {
     Rejected,
     Superseded,
     Invalid,
+    /// Applied, then undone by a revert to the run's checkpoint. Distinct from
+    /// `rejected`: the user did approve this, and the edits were on disk.
+    Reverted,
 }
 
 impl ChangesetStatus {
@@ -30,6 +33,7 @@ impl ChangesetStatus {
             ChangesetStatus::Rejected => "rejected",
             ChangesetStatus::Superseded => "superseded",
             ChangesetStatus::Invalid => "invalid",
+            ChangesetStatus::Reverted => "reverted",
         }
     }
 
@@ -40,6 +44,7 @@ impl ChangesetStatus {
             "rejected" => Ok(ChangesetStatus::Rejected),
             "superseded" => Ok(ChangesetStatus::Superseded),
             "invalid" => Ok(ChangesetStatus::Invalid),
+            "reverted" => Ok(ChangesetStatus::Reverted),
             _ => Err(malformed("changesets.status", raw)),
         }
     }

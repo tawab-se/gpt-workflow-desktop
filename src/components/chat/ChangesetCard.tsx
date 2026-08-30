@@ -35,6 +35,7 @@ const STATUS_META: Record<
   rejected: { label: "Rejected", badge: "default" },
   superseded: { label: "Superseded", badge: "default" },
   invalid: { label: "Invalid", badge: "destructive" },
+  reverted: { label: "Reverted", badge: "default" },
 };
 
 /** Same letters and colours as the Diff tab's file list. */
@@ -281,6 +282,8 @@ function outcomeLine(
       return "Superseded by a newer proposal.";
     case "invalid":
       return "Not applied.";
+    case "reverted":
+      return "Reverted — the files are back at the checkpoint.";
     default:
       return "";
   }

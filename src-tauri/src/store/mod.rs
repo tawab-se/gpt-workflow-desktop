@@ -69,6 +69,14 @@ const MIGRATIONS: &[(u32, &str)] = &[
         19,
         include_str!("../../migrations/0019_usage_cache_writes.sql"),
     ),
+    (
+        20,
+        include_str!("../../migrations/0020_changeset_reverted.sql"),
+    ),
+    (
+        21,
+        include_str!("../../migrations/0021_restore_changeset_run_id.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -143,4 +151,76 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
 
 pub fn schema_version(conn: &Connection) -> Result<u32, StoreError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn migrated() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn
+    }
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// 0020 rebuilt `changesets` from 0005's column list and dropped `run_id`,
+    /// which 0008 had added. Every proposal then failed to insert. A rebuild
+    /// must carry every column the table has grown, so this asserts the whole
+    /// shape rather than only the column that was lost.
+    #[test]
+    fn the_changesets_table_keeps_every_column_it_has_grown() {
+        let conn = migrated();
+        let found = columns(&conn, "changesets");
+        for expected in [
+            "id",
+            "conversation_id",
+            "project_id",
+            "status",
+            "summary",
+            "origin",
+            "repair_attempt",
+            "created_at",
+            "applied_at",
+            "run_id",
+        ] {
+            assert!(
+                found.iter().any(|name| name == expected),
+                "`{expected}` is missing; found {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changeset_row_accepts_every_status_the_code_can_write() {
+        let conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, root_path) VALUES (1, 'p', '/p');
+             INSERT INTO conversations (id, project_id, title) VALUES (1, 1, 't');",
+        )
+        .unwrap();
+        for status in [
+            "proposed",
+            "applied",
+            "rejected",
+            "superseded",
+            "invalid",
+            "reverted",
+        ] {
+            conn.execute(
+                "INSERT INTO changesets (conversation_id, project_id, status, summary, origin, run_id)
+                 VALUES (1, 1, ?1, 's', 'user_request', NULL)",
+                [status],
+            )
+            .unwrap_or_else(|e| panic!("status `{status}` rejected: {e}"));
+        }
+    }
 }

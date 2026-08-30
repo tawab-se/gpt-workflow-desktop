@@ -457,6 +457,136 @@ pub fn recover_interrupted(db: &Db) {
     }
 }
 
+/// Every path this revert will restore, across the run's changesets.
+///
+/// The same set the revert itself walks, so the decision to keep a server
+/// running is made against exactly the files that are about to change.
+fn reverted_paths(db: &Db, run: &Run) -> Vec<String> {
+    let mut ids = vec![run.changeset_id];
+    if let Ok(repairs) = db.with(|conn| cs_store::list_for_run(conn, run.id)) {
+        ids.extend(
+            repairs
+                .into_iter()
+                .filter(|c| c.status == ChangesetStatus::Applied)
+                .map(|c| c.id),
+        );
+    }
+    let mut paths = Vec::new();
+    for id in ids {
+        match db.with(|conn| cs_store::list_edits(conn, id)) {
+            Ok(edits) => paths.extend(edits.into_iter().map(|edit| edit.path)),
+            // Unreadable paths must not be read as "nothing needs a restart",
+            // so a sentinel that always forces one is pushed instead.
+            Err(_) => paths.push("package.json".to_owned()),
+        }
+    }
+    paths
+}
+
+/// Whether this run's START stage can leave the running server alone.
+///
+/// True only when a server is actually up for this project and nothing the run
+/// changed needs a restart. Every other case falls through to the normal
+/// kill-and-respawn, so a first run, a stopped server, or a config edit all
+/// behave exactly as before.
+pub(crate) fn reuse_running_server(ctx: &RunContext) -> bool {
+    if !ctx.processes().has_start(ctx.project.id) {
+        return false;
+    }
+    let db = ctx.db();
+
+    // Every changeset this run applied: the initial proposal and any repairs.
+    let mut ids = vec![ctx.changeset_id];
+    if let Ok(repairs) = db.with(|conn| cs_store::list_for_run(conn, ctx.run_id)) {
+        ids.extend(repairs.into_iter().map(|c| c.id));
+    }
+
+    for id in ids {
+        let Ok(edits) = db.with(|conn| cs_store::list_edits(conn, id)) else {
+            // The paths could not be read, so the safe answer is the old one.
+            return false;
+        };
+        if edits.iter().any(|edit| needs_restart(&edit.path)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a changed file forces the dev server to restart.
+///
+/// A dev server watches the project and applies most edits itself, which is
+/// the whole point of running one: a component change should appear in the
+/// preview immediately, keeping scroll position and form state, rather than
+/// costing a rebuild and a restart. Killing a healthy server for an edit it
+/// would have hot-reloaded throws that away for nothing.
+///
+/// These are the files it cannot pick up, because they are read once when the
+/// process boots: its own configuration, the dependency manifest and lockfile,
+/// and the environment. Matched on the file name so a config in a workspace
+/// package is caught as well as one at the root.
+fn needs_restart(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_lowercase();
+
+    // `.env`, `.env.local`, `.env.production` — all read at boot.
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "cargo.toml"
+            | "go.mod"
+            | "requirements.txt"
+            | "pyproject.toml"
+            | "gemfile"
+            | "composer.json"
+            | "dockerfile"
+    ) {
+        return true;
+    }
+
+    // Framework and tooling configuration: `next.config.js`, `vite.config.ts`,
+    // `tailwind.config.cjs`, `angular.json`, and the rest of that family.
+    let stem = lower.split('.').next().unwrap_or("");
+    let is_config = lower.contains(".config.") || lower.ends_with(".config");
+    if is_config
+        && matches!(
+            stem,
+            "next"
+                | "vite"
+                | "nuxt"
+                | "svelte"
+                | "astro"
+                | "remix"
+                | "webpack"
+                | "rollup"
+                | "rspack"
+                | "tailwind"
+                | "postcss"
+                | "babel"
+                | "vue"
+                | "metro"
+                | "craco"
+                | "jest"
+                | "vitest"
+        )
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "angular.json" | "nx.json" | "svelte.config.js"
+    )
+}
+
 /// Revert to the run's checkpoint. AGENTS.md section 11; Phase 4 D1/D2/D8,
 /// Phase 5 E12 (kill first).
 pub fn revert_run(app: &AppHandle, run_id: i64) -> Result<Run, RunnerError> {
@@ -514,6 +644,10 @@ pub fn revert_run(app: &AppHandle, run_id: i64) -> Result<Run, RunnerError> {
     result?;
 
     db.with(|conn| runs::mark_reverted(conn, run_id))?;
+    // The edits are no longer on disk, so the changeset must stop claiming
+    // they are. Without this the interface keeps an Applied badge over a file
+    // that no longer contains the change.
+    db.with(|conn| cs_store::set_status(conn, run.changeset_id, ChangesetStatus::Reverted))?;
     emit_state(app, run_id, run.changeset_id, "reverted");
     db.with(|conn| runs::get(conn, run_id))?
         .ok_or(RunnerError::RunNotFound(run_id))
@@ -524,16 +658,38 @@ fn do_revert(app: &AppHandle, db: &Db, run: &Run, project: &Project) -> Result<(
 
     // Section 11: kill every process this run started before touching the
     // tree (Phase 5 E12 — Phase 4's insertion point, now real).
-    let killed = app
-        .state::<Processes>()
-        .kill_run_processes(run.id, project.id);
+    //
+    // Restoring a checkpoint is more file writes, and a dev server watches for
+    // exactly that: undoing an edit reaches the preview the same way making it
+    // did. So a server that can hot-reload what is about to change is left
+    // running, and only one facing a config change is stopped and started
+    // again.
+    let serving = app.state::<Processes>().has_start(project.id);
+    let reload_in_place = serving
+        && reverted_paths(db, run)
+            .iter()
+            .all(|path| !needs_restart(path));
+    let killed = if reload_in_place {
+        app.state::<Processes>().kill_run_only(run.id)
+    } else {
+        app.state::<Processes>()
+            .kill_run_processes(run.id, project.id)
+    };
+    let was_serving = serving && !reload_in_place;
     if !killed.is_empty() {
         logging::audit(
             db,
             Level::Info,
             "exec",
             "processes killed before revert",
-            Some(&serde_json::json!({ "runId": run.id, "pids": killed }).to_string()),
+            Some(
+                &serde_json::json!({
+                    "runId": run.id,
+                    "pids": killed,
+                    "keptServer": reload_in_place,
+                })
+                .to_string(),
+            ),
         );
     }
 
@@ -575,7 +731,86 @@ fn do_revert(app: &AppHandle, db: &Db, run: &Run, project: &Project) -> Result<(
             git::restore_snapshot(root, &dir)?;
         }
     }
+
+    // The tree is back; put the user's server back with it.
+    if was_serving {
+        restart_start_command(app, db, project);
+    }
     Ok(())
+}
+
+/// Start the project's saved start command again after a revert.
+///
+/// Only ever called when a server was running before the revert killed it, so
+/// this restores what the user had rather than starting something they never
+/// asked for. Failure is logged and otherwise ignored: the revert itself
+/// succeeded, and refusing to report that because a dev server did not come
+/// back would be the wrong trade.
+fn restart_start_command(app: &AppHandle, db: &Db, project: &Project) {
+    let command = db
+        .with(|conn| projects::commands_for(conn, project.id))
+        .ok()
+        .and_then(|commands| {
+            commands
+                .into_iter()
+                .find(|c| c.stage == projects::Stage::Start && c.enabled)
+                .filter(|c| {
+                    c.command
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+        });
+    let Some(config) = command else { return };
+    let text = config.command.clone().unwrap_or_default();
+
+    let root = Path::new(&project.root_path);
+    let cwd = match config.working_dir.trim().trim_start_matches(['/', '\\']) {
+        "" | "." => root.to_path_buf(),
+        relative => root.join(relative),
+    };
+    let env: Vec<(String, String)> =
+        serde_json::from_str::<std::collections::HashMap<String, String>>(&config.env_json)
+            .map(|map| map.into_iter().collect())
+            .unwrap_or_default();
+
+    match crate::exec::spawn(&crate::exec::StageCommand {
+        command: &text,
+        shell: config.shell,
+        cwd: &cwd,
+        env: &env,
+    }) {
+        Ok(running) => {
+            let pid = running.pid;
+            app.state::<Processes>().track_start(project.id, pid);
+            // The child's output must be consumed or the process blocks once
+            // the pipe fills. Nothing reads it here, so it is drained and
+            // discarded on a detached task.
+            tauri::async_runtime::spawn(async move {
+                let mut lines = running.lines;
+                while lines.recv().await.is_some() {}
+            });
+            logging::audit(
+                db,
+                Level::Info,
+                "exec",
+                "start command restarted after revert",
+                Some(
+                    &serde_json::json!({ "projectId": project.id, "pid": pid, "command": text })
+                        .to_string(),
+                ),
+            );
+        }
+        Err(error) => logging::audit(
+            db,
+            Level::Warn,
+            "exec",
+            "the start command could not be restarted after revert",
+            Some(
+                &serde_json::json!({ "projectId": project.id, "error": error.to_string() })
+                    .to_string(),
+            ),
+        ),
+    }
 }
 
 fn build_context(
@@ -901,4 +1136,82 @@ fn log_edits(db: &Db, run_id: i64, project_id: i64, applied: &Applied) {
 /// Is this proposal the one a paused run is waiting on?
 pub fn is_paused_repair(changeset: &Changeset) -> bool {
     changeset.origin == Origin::Repair && changeset.run_id.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_restart;
+
+    #[test]
+    fn ordinary_source_edits_are_left_to_hot_reload() {
+        for path in [
+            "src/components/layout/Header.tsx",
+            "app/page.tsx",
+            "src/App.vue",
+            "styles/globals.css",
+            "src/main.rs",
+            "lib/util.ts",
+            "public/logo.svg",
+            "README.md",
+        ] {
+            assert!(!needs_restart(path), "{path} would hot-reload");
+        }
+    }
+
+    #[test]
+    fn configuration_the_server_reads_at_boot_forces_a_restart() {
+        for path in [
+            "next.config.js",
+            "next.config.mjs",
+            "vite.config.ts",
+            "tailwind.config.cjs",
+            "postcss.config.js",
+            "svelte.config.js",
+            "angular.json",
+            "package.json",
+            "pnpm-lock.yaml",
+            "tsconfig.json",
+            ".env",
+            ".env.local",
+            ".env.production",
+        ] {
+            assert!(needs_restart(path), "{path} cannot be hot-reloaded");
+        }
+    }
+
+    #[test]
+    fn a_nested_config_is_caught_as_well_as_a_root_one() {
+        // A workspace package has its own config the server also reads.
+        assert!(needs_restart("apps/web/next.config.js"));
+        assert!(needs_restart("packages/ui/package.json"));
+        assert!(
+            needs_restart("apps\\web\\vite.config.ts"),
+            "windows separator"
+        );
+    }
+
+    /// The decision the revert path makes: keep the server when every restored
+    /// path hot-reloads, restart when any one of them does not.
+    #[test]
+    fn one_config_among_many_source_edits_still_forces_a_restart() {
+        let source_only = ["src/a.tsx", "src/b.css", "app/page.tsx"];
+        assert!(
+            source_only.iter().all(|p| !needs_restart(p)),
+            "a run of source edits keeps the server"
+        );
+
+        let with_config = ["src/a.tsx", "next.config.js", "src/b.css"];
+        assert!(
+            with_config.iter().any(|p| needs_restart(p)),
+            "one config edit is enough to require a restart"
+        );
+    }
+
+    #[test]
+    fn a_source_file_merely_named_like_a_config_is_not_one() {
+        // `config.ts` exporting constants is ordinary source, hot-reloadable.
+        assert!(!needs_restart("src/config.ts"));
+        assert!(!needs_restart("src/lib/config/theme.ts"));
+        assert!(!needs_restart("src/components/EnvBanner.tsx"));
+    }
 }

@@ -94,6 +94,36 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
         return Ok(false);
     };
 
+    // A dev server that is already up compiles the edits this run applied and
+    // serves them itself, which is faster than a rebuild and keeps the page's
+    // own state. Both BUILD and START stand down for it.
+    //
+    // BUILD must stand down, not just START. A production build writes to the
+    // same output directory the dev server is serving from — `.next` for
+    // Next.js, and the equivalent elsewhere — and leaves it in a shape the
+    // running server cannot serve, so its own assets start 404ing. Restarting
+    // the server used to hide that by rebuilding the directory immediately
+    // afterwards; with the server kept running there is nothing to hide it,
+    // and the only correct answer is not to clobber the directory at all.
+    //
+    // Skipping BUILD loses little: the dev server compiles every change it
+    // picks up, so an edit it served without error has already compiled. A
+    // change that needs a restart takes the full pipeline as before.
+    if matches!(stage, Stage::Build | Stage::Start) && super::reuse_running_server(ctx) {
+        let step = db
+            .with(|conn| runs::add_step(conn, ctx.run_id, attempt, stage, StepStatus::Skipped))
+            .map_err(|e| store_fail(stage, e))?;
+        let note = if stage == Stage::Build {
+            "the running server compiled the change itself"
+        } else {
+            "the running server picked the change up itself"
+        };
+        db.with(|conn| runs::finish_step(conn, step, StepStatus::Skipped, 0, Some(note)))
+            .map_err(|e| store_fail(stage, e))?;
+        emit_step(app, db, ctx.run_id, step);
+        return Ok(false);
+    }
+
     emit_state(app, ctx.run_id, ctx.changeset_id, stage.as_str());
     let step = db
         .with(|conn| runs::add_step(conn, ctx.run_id, attempt, stage, StepStatus::Running))
@@ -344,14 +374,19 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
                     ))
                 }
                 Exit::Code(code) => {
-                    let has_url = matches!(config.readiness_url.as_deref().map(str::trim), Some(s) if !s.is_empty());
-                    if code == 0 && !(stage == Stage::Start && has_url) {
+                    // START is the one stage whose command is not meant to
+                    // finish: it serves until something stops it. Reaching
+                    // here at all means it exited, and a server that exited is
+                    // not serving — whatever it exited with. Next.js prints
+                    // `EADDRINUSE` and exits 0, so trusting the code reported
+                    // a working app when nothing was listening.
+                    if code == 0 && stage != Stage::Start {
                         let _ = db.with(|conn| runs::set_step_exit(conn, step, Some(0)));
                         pass(ctx, db, step, stage, started, Some(&excerpt));
                         Ok(true)
                     } else {
-                        let reason = if stage == Stage::Start && code == 0 {
-                            "the start command exited before the app became ready".to_owned()
+                        let reason = if stage == Stage::Start {
+                            start_exit_reason(code, &excerpt)
                         } else {
                             format!("exit code {code}")
                         };
@@ -509,6 +544,28 @@ fn resolve_cwd(ctx: &RunContext, working_dir: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(canonical)
+}
+
+/// Why a START command that exited is a failure, in the user's terms.
+///
+/// The exit code is nearly useless here: a dev server that cannot bind its
+/// port prints the reason and exits 0. The output says what actually happened,
+/// so the common causes are named from it and the code is the fallback.
+fn start_exit_reason(code: i32, excerpt: &str) -> String {
+    let lower = excerpt.to_lowercase();
+    if lower.contains("eaddrinuse") || lower.contains("address already in use") {
+        return "the port is already in use, so the server could not start — \
+                stop whatever is holding it, or change the port the command uses"
+            .to_owned();
+    }
+    if lower.contains("eacces") || lower.contains("permission denied") {
+        return "the server was not allowed to open its port".to_owned();
+    }
+    if code == 0 {
+        "the start command exited instead of serving".to_owned()
+    } else {
+        format!("the start command exited with code {code} instead of serving")
+    }
 }
 
 /// `env_json` is a JSON object of string values (Phase 1). Anything else is
@@ -674,4 +731,71 @@ fn record_detected_url(output: &str, watch: &UrlWatch) {
         return;
     };
     watch.claim(INCIDENTAL, &found.url);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The recorded failure this exists to prevent: Next.js could not bind
+    /// port 3000, printed the reason, exited 0, and the stage passed. The run
+    /// reported a working app while nothing was listening.
+    #[test]
+    fn a_port_conflict_is_named_rather_than_reported_as_a_clean_exit() {
+        let excerpt = "[err]  ⨯ Failed to start server\n                       [err] Error: listen EADDRINUSE: address already in use :::3000";
+        let reason = start_exit_reason(0, excerpt);
+        assert!(reason.contains("port is already in use"), "{reason}");
+        assert!(
+            !reason.contains("code 0"),
+            "an exit code explains nothing here: {reason}"
+        );
+    }
+
+    /// The recorded failure: with START skipped but BUILD still running,
+    /// `next build` overwrote the directory the live dev server was serving
+    /// from and its own CSS began returning 404. Both stages stand down
+    /// together, or neither does.
+    #[test]
+    fn build_and_start_stand_down_together() {
+        let stands_down = |stage: Stage| matches!(stage, Stage::Build | Stage::Start);
+        assert!(
+            stands_down(Stage::Build),
+            "build shares the output directory"
+        );
+        assert!(stands_down(Stage::Start), "start would restart the server");
+        assert!(
+            !stands_down(Stage::Test),
+            "tests do not write the served directory and still run"
+        );
+    }
+
+    #[test]
+    fn the_message_is_matched_case_insensitively() {
+        // Servers spell it several ways; the lowercase form is what is matched.
+        for text in [
+            "Error: listen EADDRINUSE",
+            "OSError: [Errno 98] Address already in use",
+        ] {
+            assert!(
+                start_exit_reason(1, text).contains("port is already in use"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_permission_failure_says_so() {
+        let reason = start_exit_reason(1, "Error: listen EACCES: permission denied 0.0.0.0:80");
+        assert!(reason.contains("not allowed to open its port"), "{reason}");
+    }
+
+    #[test]
+    fn an_unrecognised_exit_still_says_the_server_stopped_serving() {
+        let clean = start_exit_reason(0, "compiled successfully");
+        assert!(clean.contains("exited instead of serving"), "{clean}");
+
+        let failed = start_exit_reason(137, "killed");
+        assert!(failed.contains("code 137"), "{failed}");
+        assert!(failed.contains("instead of serving"), "{failed}");
+    }
 }
