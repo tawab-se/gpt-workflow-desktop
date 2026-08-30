@@ -15,6 +15,8 @@ import {
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   CENTRE_WIDTH_MIN,
+  INSPECTOR_EXPANDED_MAX,
+  INSPECTOR_EXPANDED_WIDTH,
   PANEL_WIDTH_MAX,
   PANEL_WIDTH_MIN,
   RAIL_COLLAPSED_WIDTH,
@@ -91,15 +93,20 @@ export function AppShell() {
               <CentreColumn />
             </ResizablePanel>
 
-            {panelOpen && !inspectorExpanded && <ResizableHandle />}
-            {panelOpen && !inspectorExpanded && (
+            {panelOpen && <ResizableHandle />}
+            {panelOpen && (
               <ResizablePanel
                 id="panel"
-                defaultSize={panelWidth}
+                // Expand widens the inspector within the split so the diff has
+                // room; the centre chat column shrinks to its minimum but stays
+                // fully visible, and the left rail is untouched. Collapsing
+                // restores the user's chosen width.
+                key={inspectorExpanded ? "panel-expanded" : "panel-docked"}
+                defaultSize={inspectorExpanded ? INSPECTOR_EXPANDED_WIDTH : panelWidth}
                 minSize={PANEL_WIDTH_MIN}
-                maxSize={PANEL_WIDTH_MAX}
+                maxSize={inspectorExpanded ? INSPECTOR_EXPANDED_MAX : PANEL_WIDTH_MAX}
                 onResize={(size) => {
-                  panelPx.current = size.inPixels;
+                  if (!inspectorExpanded) panelPx.current = size.inPixels;
                 }}
               >
                 <SidePanel />
@@ -107,11 +114,6 @@ export function AppShell() {
             )}
           </ResizableGroup>
 
-          {panelOpen && inspectorExpanded && (
-            <div className="bg-background border-border absolute inset-y-0 right-0 z-20 w-[min(78vw,64rem)] border-l">
-              <SidePanel />
-            </div>
-          )}
         </div>
 
         {/* The two settings windows (UX change U1) read their open state

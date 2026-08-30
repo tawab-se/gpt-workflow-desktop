@@ -1,15 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import ReactDiffViewer from "react-diff-viewer-continued";
+import ReactDiffViewer, { defaultDarkHighlightTheme } from "react-diff-viewer-continued";
 
-import { DIFF_HIGHLIGHT_MAX_LINES, DIFF_LARGE_FILE_LINES } from "@/lib/constants";
+import { DIFF_HIGHLIGHT_LANGS, DIFF_HIGHLIGHT_MAX_LINES, DIFF_LARGE_FILE_LINES } from "@/lib/constants";
 import type { FileDiff } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
-
-import { highlightInline } from "./highlighter";
 
 function countLines(text: string): number {
   return text.length === 0 ? 0 : text.split("\n").length;
+}
+
+/**
+ * Map a `FileDiff.language` to a language the diff viewer's built-in Prism
+ * highlighter recognises, or `undefined` to render plain. The viewer maps
+ * common aliases itself (`tsx`/`ts` → typescript, `html`/`xml` → markup), so
+ * the pinned set from `DIFF_HIGHLIGHT_LANGS` passes straight through.
+ */
+function highlightLanguage(language: string): string | undefined {
+  const normalized = language.trim().toLowerCase();
+  return (DIFF_HIGHLIGHT_LANGS as readonly string[]).includes(normalized)
+    ? normalized
+    : undefined;
 }
 
 /**
@@ -18,15 +28,7 @@ function countLines(text: string): number {
  * library's own documented seam for a custom highlighter — see its README's
  * "Syntax Highlighting" section, which does the same thing with Prism).
  */
-export function FileDiffView({
-  file,
-  splitView,
-  wrap,
-}: {
-  file: FileDiff;
-  splitView: boolean;
-  wrap: boolean;
-}) {
+export function FileDiffView({ file }: { file: FileDiff }) {
   const lineCount = useMemo(
     () => Math.max(countLines(file.oldText), countLines(file.newText)),
     [file.oldText, file.newText],
@@ -38,76 +40,11 @@ export function FileDiffView({
   // state, so a small file can still be tucked away by hand.
   const [expanded, setExpanded] = useState(!isLarge);
 
-  const canHighlight = lineCount <= DIFF_HIGHLIGHT_MAX_LINES;
-  // Text -> queue of rendered HTML for every line with that exact text,
-  // across both sides. `renderContent` receives only the line's text (the
-  // library's `renderLine` knows the side and line number, but its public
-  // render-prop contract does not forward either), so a duplicated line
-  // (blank lines, a lone `}`, ...) is matched FIFO instead of by position.
-  // Since duplicate text tokenises identically, consuming the "wrong" queue
-  // slot for a repeated line is never visible.
-  const [highlighted, setHighlighted] = useState<Map<string, string[]> | null>(
-    null,
-  );
-
-  useEffect(() => {
-    if (!expanded || !canHighlight) {
-      setHighlighted(null);
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      const [oldHtml, newHtml] = await Promise.all([
-        highlightInline(file.oldText, file.language),
-        highlightInline(file.newText, file.language),
-      ]);
-      if (cancelled) return;
-      if (oldHtml === null && newHtml === null) {
-        setHighlighted(null);
-        return;
-      }
-      // Shiki tokenises the whole side at once (so multi-line constructs
-      // still lex correctly) and separates lines with real `\n` in the
-      // inline-structure output; zip that back up against the plain-text
-      // lines to build the text -> html queues.
-      const byText = new Map<string, string[]>();
-      const zip = (plain: string, html: string) => {
-        const plainLines = plain.length ? plain.split("\n") : [];
-        const htmlLines = html.split("\n");
-        plainLines.forEach((text, i) => {
-          const rendered = htmlLines[i];
-          if (rendered === undefined) return;
-          const queue = byText.get(text);
-          if (queue) queue.push(rendered);
-          else byText.set(text, [rendered]);
-        });
-      };
-      if (oldHtml !== null) zip(file.oldText, oldHtml);
-      if (newHtml !== null) zip(file.newText, newHtml);
-      setHighlighted(byText);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [expanded, canHighlight, file.oldText, file.newText, file.language]);
-
-  // `renderContent` runs during render, so it must not mutate shared state —
-  // each render gets its own copy of the per-text queues to consume via
-  // `.shift()`, discarded when the render is done.
-  const renderContent = useMemo(() => {
-    if (!highlighted) return undefined;
-    const queues = new Map<string, string[]>(
-      Array.from(highlighted, ([text, htmls]) => [text, [...htmls]]),
-    );
-    return (source: string) => {
-      const html = queues.get(source)?.shift();
-      if (html === undefined) {
-        return <span>{source}</span>;
-      }
-      // Trusted output from our own Shiki call, never user-supplied HTML.
-      return <span dangerouslySetInnerHTML={{ __html: html }} />;
-    };
-  }, [highlighted]);
+  // Only highlight up to a size cap; a huge file renders plain so a single
+  // diff never blocks on tokenising tens of thousands of lines.
+  const language = lineCount <= DIFF_HIGHLIGHT_MAX_LINES
+    ? highlightLanguage(file.language)
+    : undefined;
 
   return (
     <div className="border-border border-b last:border-b-0">
@@ -130,7 +67,11 @@ export function FileDiffView({
       </button>
 
       {expanded && (
-        <div className={cn("text-ui", !wrap && "overflow-x-auto")}>
+        // Unified, single-line rendering. The diff region's own scroll
+        // container (in DiffPanel) supplies the horizontal scrollbar when a
+        // line runs past the panel edge, and removes it once the inspector is
+        // wide enough that every line fits.
+        <div className="text-ui">
           {isLarge && (
             <p className="text-muted-foreground border-border border-t px-3 py-1.5 text-[11px]">
               {lineCount.toLocaleString()} lines — expanded on request.
@@ -139,17 +80,22 @@ export function FileDiffView({
           <ReactDiffViewer
             oldValue={file.oldText}
             newValue={file.newText}
-            splitView={splitView}
+            splitView={false}
             useDarkTheme
             hideLineNumbers={false}
-            renderContent={renderContent}
+            // Built-in Prism highlighting merges token colours with the diff
+            // correctly, including on lines with word-level changes — so TSX,
+            // HTML, CSS, etc. render in colour, not plain text.
+            highlightLanguage={language}
+            highlightTheme={defaultDarkHighlightTheme}
             styles={{
-              contentText: wrap
-                ? { whiteSpace: "pre-wrap" }
-                : { whiteSpace: "pre", lineBreak: "normal", wordBreak: "normal" },
-              diffContainer: wrap
-                ? { fontSize: "var(--text-ui)" }
-                : { fontSize: "var(--text-ui)", width: "max-content", minWidth: "100%", tableLayout: "auto" },
+              contentText: { whiteSpace: "pre", lineBreak: "normal", wordBreak: "normal" },
+              diffContainer: {
+                fontSize: "var(--text-ui)",
+                width: "max-content",
+                minWidth: "100%",
+                tableLayout: "auto",
+              },
               variables: {
                 dark: {
                   diffViewerBackground: "#0d0f12",
