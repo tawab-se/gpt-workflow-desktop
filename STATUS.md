@@ -4,70 +4,55 @@ Last updated: 2026-08-29
 
 ## Current status
 
-V3 Phase 1 — Prompt bundle and runtime contract is implemented.
+V4 capability toolset and ephemeral proposal workspace are implemented.
 
-- Request assembly now produces a versioned, typed `PromptBundle`.
-- `RuntimeContract` records effective permissions, limits, project state, run
-  state, and available tools without containing secrets, commands, absolute
-  paths, logs, or file bodies.
-- Prompt version is `devloop-agent-v3.1`.
-- One request-level `ToolRegistry` controls provider-exposed tools, hosted web
-  availability, runtime tool names, prompt-manifest tool names, and agent budget
-  estimation.
-- Interactive, repair, reformat, and limit-finalization modes are typed.
-- Reformat retries construct a separate typed bundle and use proposal-only
-  tools.
-- A safe debug manifest is recorded before each provider dispatch. It contains
-  metadata and estimates only, not prompt or project content.
-- The compatibility renderer intentionally preserves the current
-  provider-visible system prompt. The runtime contract is not sent to providers
-  in Phase 1.
-- No migration, frontend change, setting, or dependency was added for Phase 1.
+- The typed registry now contains 15 total capabilities: 13 bounded
+  local/control tools, optional hosted `web_search`, and terminal
+  `propose_changeset`.
+- New tools are `inspect_project_paths`, `search_project_text`,
+  `apply_patch_to_proposal`, `inspect_proposal`, `update_plan`,
+  `request_user_input`, and `get_context_remaining`.
+- Proposal edits accumulate only in a turn-local in-memory overlay. Compatible
+  list/read/path/text operations see draft content, but no project file is
+  written before Review diff → Apply.
+- Terminal proposals accept direct edits or the exact active draft revision;
+  both enter the existing validated Changeset and Runner flow.
+- Stale sources, no-op drafts, path escapes, denylists, draft size, rounds,
+  calls, tokens, cancellation, and duplicate calls are guarded.
+- Plan progress and focused user questions are visible in chat. Questions
+  pause/resume the matching turn; audit rows contain metadata only.
+- OpenAI Responses and Anthropic keep native loops. Tool-capable Custom Chat
+  Completions endpoints get sequential local tools; endpoints rejecting
+  function calls receive one visible proposal-only fallback. Hosted web search
+  remains unavailable on Custom Chat Completions.
+- Migration 14 expands the tool-call audit vocabulary while preserving rows.
 
 The authoritative implementation record is
-`prompts/v3-phase-1-prompt-bundle-and-runtime-contract.md`.
+`prompts/v4-capability-toolset-and-proposal-workspace.md`.
 
 ## Verification
 
-The final Phase 1 state passed:
+Completed on Linux:
 
 ```text
 pnpm typecheck
 pnpm lint
-cargo fmt --all --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo check
+cargo test (the project intentionally contains no automated tests)
+cargo clippy --all-targets -- -D warnings
+pnpm verify:sidecar
 git diff --check
 pnpm tauri build
 ```
 
-The Linux build host produced the optimized application binary and `.deb`,
-`.rpm`, and `.AppImage` packages under `src-tauri/target/release/`.
-
-Live OpenAI, Anthropic, and Custom-provider streaming acceptance has not been
-run because it requires configured provider credentials. This is the remaining
-Phase 1 manual verification item; it is not a compile or packaging blocker.
-
-The worktree also contains earlier approved V2 toolset, comprehensive-prompt,
-UI, migration, and documentation changes. Phase 1 was implemented without
-discarding or resetting those changes. No commit was created.
+Migration 14 also passed a clean SQLite migration-chain integrity check. The
+Linux production build produced the optimized binary plus `.deb`, `.rpm`, and
+`.AppImage` bundles. Real OpenAI, Anthropic, Custom/Mistral, and Windows
+acceptance remain pending configured credentials and Windows hardware. Do not
+infer provider acceptance from static checks.
 
 ## Next step
 
-Proceed with V3 Phase 2 — Lean prompt contracts, using
-`prompts/v3-phase-2-lean-prompt-contracts.md` as the implementation prompt.
-
-Before implementation:
-
-1. Review Phase 2 against the completed Phase 1 types and compatibility
-   boundary.
-2. Confirm that Phase 2 is explicitly approved for execution.
-3. Re-read the approved Phase 2 prompt and inspect the final Phase 1 diff.
-
-Phase 2 should then move behavioral prompt prose into the lean typed contract
-structure while preserving the Apply gate, bounded tool authority, provider
-parity, budget enforcement, and failure handling. It must not silently begin
-Phase 3 or later work.
-
-After Phase 2 implementation, repeat the static checks and full production
-Tauri build listed above, then update this file and the Phase 2 prompt with the
-actual result.
+Use the manual cases in `docs/prompt-evaluation.md` on disposable Git/non-Git
+projects with real provider credentials. Complete the Windows 10/11
+production-package matrix before release.

@@ -3,6 +3,7 @@ import { Check, Circle, FolderPlus, MessagesSquare } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Composer } from "@/components/chat/Composer";
+import { AgentInteraction } from "@/components/chat/AgentInteraction";
 import { Transcript } from "@/components/chat/Transcript";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/useAppStore";
@@ -151,6 +152,8 @@ export function CentreColumn() {
           loading={loadingMessages}
         />
       </div>
+
+      <AgentInteraction />
 
       <Composer
         key={activeConversationId}

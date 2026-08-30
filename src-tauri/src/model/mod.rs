@@ -107,6 +107,8 @@ pub struct ImageAttachment {
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub provider: String,
+    pub provider_transport: String,
+    pub web_search_requested: bool,
     pub base_url: String,
     pub model: String,
     pub prompt_bundle: prompt::PromptBundle,

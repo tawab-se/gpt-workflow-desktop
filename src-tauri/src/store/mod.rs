@@ -48,6 +48,15 @@ const MIGRATIONS: &[(u32, &str)] = &[
         include_str!("../../migrations/0012_message_attachments.sql"),
     ),
     (13, include_str!("../../migrations/0013_v2_agent_tools.sql")),
+    (14, include_str!("../../migrations/0014_v4_agent_tools.sql")),
+    (
+        15,
+        include_str!("../../migrations/0015_audit_terminal_proposal.sql"),
+    ),
+    (
+        16,
+        include_str!("../../migrations/0016_audit_verify_proposal.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

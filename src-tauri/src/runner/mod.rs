@@ -559,6 +559,16 @@ fn do_revert(app: &AppHandle, db: &Db, run: &Run, project: &Project) -> Result<(
                 );
             }
             git::revert_to_commit(root, sha, &created)?;
+
+            // A checkpoint commit cannot contain paths inside a nested
+            // repository, so `reset --hard` leaves them untouched. Those were
+            // snapshotted alongside the commit; restore them if this run has
+            // one. Presence on disk is the signal, so a revert still works
+            // after a restart with nothing in hand.
+            let dir = checkpoint::snapshot_dir(&platform::runs_dir(app)?, run.id);
+            if dir.join(checkpoint::MANIFEST_FILE).is_file() {
+                git::restore_snapshot(root, &dir)?;
+            }
         }
         None => {
             let dir = checkpoint::snapshot_dir(&platform::runs_dir(app)?, run.id);

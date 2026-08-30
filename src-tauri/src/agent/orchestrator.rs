@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use base64::Engine;
@@ -16,7 +17,7 @@ use crate::model::anthropic::{
     anthropic_tool, initial_messages, AnthropicProvider, AnthropicRequest,
 };
 use crate::model::responses::{Citation, ResponsesProvider, ResponsesRequest};
-use crate::model::{ChatRequest, ModelError, Sink, ToolCall};
+use crate::model::{ChatRequest, ModelError, Provider, Sink, ToolCall};
 use crate::store::agent_tools::{self, NewAgentToolCall};
 use crate::store::messages::Role;
 use crate::store::settings;
@@ -84,6 +85,347 @@ impl<'a> RoundSink<'a> {
     }
 }
 
+/// Conservative OpenAI-compatible tool loop. Hosted provider tools are not
+/// advertised on this transport; every local call is still guarded and
+/// audited by the same executor used by native Responses and Anthropic.
+async fn run_chat_completions(
+    app: &AppHandle,
+    ctx: AgentRunContext<'_>,
+    req: &ChatRequest,
+    sink: &mut dyn Sink,
+    token: &CancellationToken,
+) -> Result<AgentCompletion, ModelError> {
+    let db = app.state::<Db>();
+    let provider = crate::model::openai::OpenAiProvider::new(ctx.provider);
+    let mut round_sink = RoundSink::new(sink);
+    let mut messages = crate::model::openai::initial_messages(req)?;
+    let changeset = req
+        .provider_tools()
+        .find(|tool| tool.name == crate::changeset::schema::TOOL_NAME)
+        .map(response_function)
+        .unwrap_or_else(|| json!({}));
+    let tools = req
+        .agent_tools
+        .response_specs(changeset)
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "type":"function",
+                "function":{
+                    "name":tool.get("name"),
+                    "description":tool.get("description"),
+                    "parameters":tool.get("parameters")
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut local_calls = 0i64;
+    let mut tool_tokens = 0i64;
+    let mut seen = HashSet::new();
+    let seen_revisions = tools::seed_revisions(req);
+    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
+    let plan = Mutex::new(tools::TurnPlan::default());
+    let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
+    let mut corrected_unsupported = false;
+
+    if req.web_search_requested {
+        app.emit("agent:fallback", json!({
+            "conversationId":ctx.conversation_id,
+            "message":"Hosted web search is not available through Custom Chat Completions. Local project tools remain enabled; use OpenAI Responses or Anthropic for hosted search."
+        })).ok();
+    }
+
+    for round in 1..=req.agent.max_rounds {
+        if token.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        enforce_budget(&db, app, &ctx, req, &messages)?;
+        app.emit(
+            "agent:round",
+            json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"round":round}),
+        )
+        .ok();
+        let started = Instant::now();
+        audit_round_started(&db, &ctx, round);
+        let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(ModelError::Cancelled),
+            result = provider.stream_messages(&req.base_url, &req.model, &messages, &tools, json!("auto"), &mut round_sink) => result,
+        };
+        let completed = match response {
+            Ok(value) => value,
+            Err(error) => {
+                if round == 1 && chat_tools_unsupported(&error) {
+                    app.emit("agent:fallback", json!({
+                        "conversationId":ctx.conversation_id,
+                        "message":"This custom provider rejected function tools. DevLoop is continuing once with proposal-only Chat Completions; project exploration tools are unavailable for this turn."
+                    })).ok();
+                    round_sink.discard();
+                    let fallback = provider.stream_chat(req, &mut round_sink).await?;
+                    let cost = record_usage(app, &db, &ctx, fallback.usage)?;
+                    audit_round_completed(&db, &ctx, round, started, fallback.usage, cost);
+                    if let Some(change) = fallback
+                        .tool_calls
+                        .iter()
+                        .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
+                    {
+                        round_sink.commit();
+                        let arguments = audit_terminal_proposal(
+                            app,
+                            &db,
+                            &ctx,
+                            ctx.root,
+                            &proposal,
+                            round,
+                            &change.call_id,
+                            &change.name,
+                            &change.arguments,
+                        )?;
+                        return Ok(AgentCompletion {
+                            outcome: AgentTurnOutcome::Proposed {
+                                changeset_call: ToolCall {
+                                    call_id: change.call_id.clone(),
+                                    name: change.name.clone(),
+                                    arguments,
+                                },
+                            },
+                            citations: Vec::new(),
+                        });
+                    }
+                    round_sink.commit();
+                    return Ok(AgentCompletion {
+                        outcome: AgentTurnOutcome::Responded,
+                        citations: Vec::new(),
+                    });
+                }
+                audit_round_failed(&db, &ctx, round, started, &error);
+                return Err(error);
+            }
+        };
+        let cost = record_usage(app, &db, &ctx, completed.usage)?;
+        audit_round_completed(&db, &ctx, round, started, completed.usage, cost);
+        if completed.tool_calls.is_empty() {
+            round_sink.commit();
+            return Ok(AgentCompletion {
+                outcome: AgentTurnOutcome::Responded,
+                citations: Vec::new(),
+            });
+        }
+        if let Some(change) = completed
+            .tool_calls
+            .iter()
+            .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
+        {
+            if completed.tool_calls.len() != 1 {
+                return Err(ModelError::Parse(
+                    "propose_changeset must be the only tool call in its terminal round".into(),
+                ));
+            }
+            round_sink.commit();
+            let arguments = audit_terminal_proposal(
+                app,
+                &db,
+                &ctx,
+                ctx.root,
+                &proposal,
+                round,
+                &change.call_id,
+                &change.name,
+                &change.arguments,
+            )?;
+            return Ok(AgentCompletion {
+                outcome: AgentTurnOutcome::Proposed {
+                    changeset_call: ToolCall {
+                        call_id: change.call_id.clone(),
+                        name: change.name.clone(),
+                        arguments,
+                    },
+                },
+                citations: Vec::new(),
+            });
+        }
+
+        round_sink.discard();
+        messages.push(json!({
+            "role":"assistant",
+            "content": Value::Null,
+            "tool_calls": completed.tool_calls.iter().map(|call| json!({
+                "id":call.call_id,"type":"function","function":{"name":call.name,"arguments":call.arguments}
+            })).collect::<Vec<_>>()
+        }));
+        for (index, call) in completed.tool_calls.into_iter().enumerate() {
+            let output = if !tools::is_local(&call.name) {
+                if corrected_unsupported {
+                    return Err(ModelError::Parse(format!(
+                        "unsupported function call `{}` repeated after correction",
+                        call.name
+                    )));
+                }
+                corrected_unsupported = true;
+                protocol_error("unsupported_tool", tools::supported_names())
+            } else {
+                local_calls += 1;
+                let sanitized = sanitize_arguments(&call.name, &call.arguments);
+                let audit_id = db
+                    .with(|connection| {
+                        agent_tools::create(
+                            connection,
+                            &NewAgentToolCall {
+                                conversation_id: ctx.conversation_id,
+                                message_id: ctx.message_id,
+                                run_id: ctx.run_id,
+                                attempt: ctx.attempt,
+                                round_index: round,
+                                call_index: index as i64 + 1,
+                                provider_call_id: &call.call_id,
+                                tool_name: &call.name,
+                                arguments_json: &sanitized,
+                            },
+                        )
+                    })
+                    .map_err(|error| ModelError::Persistence(error.to_string()))?;
+                // See the note at the Responses site: the key is claimed on
+                // success, not on dispatch, so a failed call stays retryable.
+                let duplicate_key = format!("{}:{sanitized}", call.name);
+                let duplicate = seen.contains(&duplicate_key);
+                if duplicate || local_calls > req.agent.max_local_tool_calls {
+                    let (code, message) = if duplicate {
+                        (
+                            "duplicate_tool_call",
+                            "This unchanged tool call already ran in this turn",
+                        )
+                    } else {
+                        ("tool_call_limit", "Local tool call limit reached")
+                    };
+                    db.with(|connection| {
+                        agent_tools::finish(
+                            connection,
+                            audit_id,
+                            "blocked",
+                            None,
+                            Some(code),
+                            Some(message),
+                            0,
+                        )
+                    })
+                    .ok();
+                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
+                    protocol_error(code, message)
+                } else {
+                    db.with(|connection| agent_tools::set_running(connection, audit_id))
+                        .map_err(|error| ModelError::Persistence(error.to_string()))?;
+                    app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
+                    let tool_started = Instant::now();
+                    let executor = ToolExecution {
+                        app,
+                        call_id: &call.call_id,
+                        cancellation: token,
+                        db: &db,
+                        root: ctx.root,
+                        project_id: ctx.project_id,
+                        conversation_id: ctx.conversation_id,
+                        message_id: ctx.message_id,
+                        run_id: ctx.run_id,
+                        attempt: ctx.attempt,
+                        max_results: req.agent.max_search_results,
+                        max_files: req.agent.max_files_per_call,
+                        timeout_seconds: req.agent.timeout_seconds,
+                        remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
+                        max_excerpt_chars: req.agent.max_excerpt_chars,
+                        rounds_remaining: req.agent.max_rounds - round,
+                        local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
+                        web_calls_remaining: 0,
+                        proposal: &proposal,
+                        plan: &plan,
+                        verify_budget: &verify_budget,
+                        max_verify_calls: req.agent.max_verify_calls,
+                        verify_timeout_seconds: req.agent.verify_timeout_seconds,
+                        seen_revisions: &seen_revisions,
+                    };
+                    let result = executor.execute(&call.name, &call.arguments).await;
+                    let duration = tool_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                    match result {
+                        Ok(value) => {
+                            tool_tokens += value.tokens;
+                            let meta = value.result_meta.to_string();
+                            db.with(|connection| {
+                                agent_tools::finish(
+                                    connection,
+                                    audit_id,
+                                    "completed",
+                                    Some(&meta),
+                                    None,
+                                    None,
+                                    duration,
+                                )
+                            })
+                            .ok();
+                            app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":value.result_meta})).ok();
+                            seen.insert(duplicate_key);
+                            value.provider_output
+                        }
+                        Err(error) => {
+                            let audit_error = audit_error_message(&error);
+                            db.with(|connection| {
+                                agent_tools::finish(
+                                    connection,
+                                    audit_id,
+                                    "failed",
+                                    None,
+                                    Some(tool_error_code(&error)),
+                                    Some(&audit_error),
+                                    duration,
+                                )
+                            })
+                            .ok();
+                            app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration})).ok();
+                            tool_failure_output(&error)
+                        }
+                    }
+                }
+            };
+            messages.push(json!({"role":"tool","tool_call_id":call.call_id,"content":output}));
+        }
+        if local_calls >= req.agent.max_local_tool_calls || tool_tokens >= req.agent.max_tool_tokens
+        {
+            let kind = if tool_tokens >= req.agent.max_tool_tokens {
+                AgentLimitKind::ToolResultTokens
+            } else {
+                AgentLimitKind::LocalToolCalls
+            };
+            let message = limit_message(kind);
+            round_sink.inner.on_delta(&message);
+            return Ok(AgentCompletion {
+                outcome: AgentTurnOutcome::LimitReached {
+                    kind,
+                    final_message: message,
+                },
+                citations: Vec::new(),
+            });
+        }
+    }
+    let kind = AgentLimitKind::AgentRounds;
+    let message = limit_message(kind);
+    round_sink.inner.on_delta(&message);
+    Ok(AgentCompletion {
+        outcome: AgentTurnOutcome::LimitReached {
+            kind,
+            final_message: message,
+        },
+        citations: Vec::new(),
+    })
+}
+
+fn chat_tools_unsupported(error: &ModelError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("tool")
+        && (text.contains("unsupported")
+            || text.contains("not support")
+            || text.contains("unknown"))
+        || text.contains("function calling") && text.contains("not")
+        || text.contains("parallel_tool_calls")
+}
+
 impl Sink for RoundSink<'_> {
     fn on_delta(&mut self, text: &str) {
         self.round_text.push_str(text);
@@ -99,6 +441,9 @@ pub async fn run(
 ) -> Result<AgentCompletion, ModelError> {
     if ctx.provider == "anthropic" {
         return run_anthropic(app, ctx, req, sink, token).await;
+    }
+    if req.provider_transport == "chat_completions" {
+        return run_chat_completions(app, ctx, req, sink, token).await;
     }
     let db = app.state::<Db>();
     let provider = ResponsesProvider::new(ctx.provider);
@@ -118,6 +463,9 @@ pub async fn run(
     let mut protocol_correction_used = false;
     let mut seen_local_calls = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
+    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
+    let plan = Mutex::new(tools::TurnPlan::default());
+    let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
     let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
@@ -245,12 +593,23 @@ pub async fn run(
             }
             // Terminal proposal round: keep any concise prose it emitted.
             round_sink.commit();
+            let arguments = audit_terminal_proposal(
+                app,
+                &db,
+                &ctx,
+                ctx.root,
+                &proposal,
+                round,
+                &change.call_id,
+                &change.name,
+                &change.arguments,
+            )?;
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Proposed {
                     changeset_call: ToolCall {
                         call_id: change.call_id.clone(),
                         name: change.name.clone(),
-                        arguments: change.arguments.clone(),
+                        arguments,
                     },
                 },
                 citations,
@@ -293,8 +652,12 @@ pub async fn run(
                     )
                 })
                 .map_err(|e| ModelError::Persistence(e.to_string()))?;
+            // A call is only "already ran" once it actually produced a result.
+            // Claiming the key up front made a failed call unrepeatable: the
+            // identical corrected retry came back `duplicate_tool_call`, which
+            // is how a recoverable `invalid_arguments` turned terminal.
             let duplicate_key = format!("{}:{sanitized}", call.name);
-            if !seen_local_calls.insert(duplicate_key) {
+            if seen_local_calls.contains(&duplicate_key) {
                 db.with(|c| {
                     agent_tools::finish(
                         c,
@@ -339,6 +702,9 @@ pub async fn run(
             app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
             let started = Instant::now();
             let executor = ToolExecution {
+                app,
+                call_id: &call.call_id,
+                cancellation: token,
                 db: &db,
                 root: ctx.root,
                 project_id: ctx.project_id,
@@ -351,6 +717,14 @@ pub async fn run(
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
                 max_excerpt_chars: req.agent.max_excerpt_chars,
+                rounds_remaining: req.agent.max_rounds - round,
+                local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
+                web_calls_remaining: req.agent.max_web_search_calls - web_calls,
+                proposal: &proposal,
+                plan: &plan,
+                verify_budget: &verify_budget,
+                max_verify_calls: req.agent.max_verify_calls,
+                verify_timeout_seconds: req.agent.verify_timeout_seconds,
                 seen_revisions: &seen_revisions,
             };
             let result = tokio::select! {
@@ -397,9 +771,11 @@ pub async fn run(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":out.result_meta})).ok();
+                    seen_local_calls.insert(duplicate_key);
                     out.provider_output
                 }
                 Err(error) => {
+                    let audit_error = audit_error_message(&error);
                     db.with(|c| {
                         agent_tools::finish(
                             c,
@@ -407,7 +783,7 @@ pub async fn run(
                             "failed",
                             None,
                             Some(tool_error_code(&error)),
-                            Some(&error),
+                            Some(&audit_error),
                             duration,
                         )
                     })
@@ -524,6 +900,186 @@ async fn finalize_responses(
 
 /// A structured tool-failure result with a stable code and a short recovery
 /// hint pointing at a different safe call when one could succeed (V3 Phase 4).
+/// Audit the terminal `propose_changeset` call and resolve it into the
+/// changeset arguments the turn will persist.
+///
+/// Every other call the model makes has an `agent_tool_calls` row; the one
+/// that decides what lands on disk did not, because its name was not legal in
+/// the table's CHECK constraint (fixed by migration 0015). That gap made a
+/// malformed proposal impossible to diagnose from the audit trail alone.
+///
+/// The recorded metadata deliberately carries the operations **twice**:
+/// `submitted` is what came off the wire, `resolved` is what survived
+/// `resolve_proposal_submission`. When a proposal comes out wrong, the pair
+/// localizes the fault without a reproduction — matching ops indict the model
+/// or the request schema, differing ops indict the resolution step.
+///
+/// A failure here is still returned to the caller; the audit row is a
+/// by-product and never changes the outcome of the turn.
+#[allow(clippy::too_many_arguments)]
+fn audit_terminal_proposal(
+    app: &AppHandle,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    root: &Path,
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    round: i64,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+) -> Result<String, ModelError> {
+    let sanitized = sanitize_arguments(name, arguments);
+    let audit_id = db
+        .with(|c| {
+            agent_tools::create(
+                c,
+                &NewAgentToolCall {
+                    conversation_id: ctx.conversation_id,
+                    message_id: ctx.message_id,
+                    run_id: ctx.run_id,
+                    attempt: ctx.attempt,
+                    round_index: round,
+                    // The terminal call is always alone in its round; the
+                    // mixed-round guard above rejects anything else.
+                    call_index: 1,
+                    provider_call_id: call_id,
+                    tool_name: name,
+                    arguments_json: &sanitized,
+                },
+            )
+        })
+        .map_err(|e| ModelError::Persistence(e.to_string()))?;
+    db.with(|c| agent_tools::set_running(c, audit_id)).ok();
+    app.emit(
+        "agent:tool_started",
+        json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+            "toolCallId":audit_id,"toolName":name}),
+    )
+    .ok();
+
+    capture_raw_proposal(db, ctx, round, audit_id, arguments);
+
+    let started = Instant::now();
+    let resolved = tools::resolve_proposal_submission(root, proposal, arguments);
+    let duration = started.elapsed().as_millis() as i64;
+
+    match &resolved {
+        Ok(resolved_arguments) => {
+            let meta = json!({
+                "submitted": proposal_shape(arguments),
+                "resolved": proposal_shape(resolved_arguments),
+            });
+            db.with(|c| {
+                agent_tools::finish(
+                    c,
+                    audit_id,
+                    "completed",
+                    Some(&meta.to_string()),
+                    None,
+                    None,
+                    duration,
+                )
+            })
+            .ok();
+            app.emit(
+                "agent:tool_completed",
+                json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+                    "toolCallId":audit_id,"toolName":name,"status":"completed",
+                    "durationMs":duration}),
+            )
+            .ok();
+        }
+        Err(error) => {
+            let meta = json!({ "submitted": proposal_shape(arguments) });
+            db.with(|c| {
+                agent_tools::finish(
+                    c,
+                    audit_id,
+                    "failed",
+                    Some(&meta.to_string()),
+                    Some(tool_error_code(error)),
+                    Some(&audit_error_message(error)),
+                    duration,
+                )
+            })
+            .ok();
+            app.emit(
+                "agent:tool_completed",
+                json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+                    "toolCallId":audit_id,"toolName":name,"status":"failed",
+                    "durationMs":duration}),
+            )
+            .ok();
+        }
+    }
+
+    resolved.map_err(ModelError::Parse)
+}
+
+/// The shape of a proposal payload: how many edits, on what paths, under which
+/// operations. Paths and operations only — never file contents, so this is
+/// safe to store in the metadata-only audit trail.
+///
+/// An unparseable payload yields `{"parse_error": true}` rather than nothing,
+/// so the audit row still distinguishes "the model sent junk" from "the model
+/// sent a well-formed proposal with the wrong ops".
+fn proposal_shape(arguments: &str) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+        return json!({ "parse_error": true });
+    };
+    let edits = value.get("edits").and_then(Value::as_array);
+    json!({
+        "draft_revision": value.get("draft_revision").and_then(Value::as_str),
+        "summary_chars": value.get("summary").and_then(Value::as_str).map_or(0, str::len),
+        "edit_count": edits.map_or(0, Vec::len),
+        "operations": edits.map(|items| items.iter()
+            .map(|edit| edit.get("op").and_then(Value::as_str).unwrap_or("<missing>"))
+            .collect::<Vec<_>>()).unwrap_or_default(),
+        "paths": edits.map(|items| items.iter()
+            .map(|edit| edit.get("path").and_then(Value::as_str).unwrap_or("<missing>"))
+            .collect::<Vec<_>>()).unwrap_or_default(),
+        // Whether each edit carried a body at all. A `create` with no
+        // `content` key is a different failure from one with an empty body.
+        "content_chars": edits.map(|items| items.iter()
+            .map(|edit| edit.get("content").and_then(Value::as_str).map_or(-1i64, |c| c.len() as i64))
+            .collect::<Vec<_>>()).unwrap_or_default(),
+    })
+}
+
+/// Write the verbatim proposal payload to the activity log, when explicitly
+/// asked for. Off by default — the payload contains whole file bodies, which
+/// the audit trail otherwise refuses to hold. Secrets are redacted even so.
+fn capture_raw_proposal(
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    round: i64,
+    audit_id: i64,
+    arguments: &str,
+) {
+    if !db
+        .with(|c| Ok(settings::debug_capture_raw_proposals(c)))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let data = json!({
+        "conversationId": ctx.conversation_id,
+        "messageId": ctx.message_id,
+        "runId": ctx.run_id,
+        "round": round,
+        "toolCallId": audit_id,
+        "model": ctx.model,
+        "rawArguments": crate::secrets::redact(arguments),
+    });
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Debug,
+        "changeset",
+        "raw proposal payload captured",
+        Some(&data.to_string()),
+    );
+}
+
 fn tool_failure_output(error: &str) -> String {
     let code = tool_error_code(error);
     json!({"error":{"code":code,"message":error,"hint":recovery_hint(code)}}).to_string()
@@ -541,6 +1097,12 @@ fn recovery_hint(code: &str) -> &'static str {
         "run_not_found" => "Omit run_id to read the latest run, or check available runs.",
         "invalid_arguments" => "Re-read the tool's parameter schema and send corrected arguments.",
         "range_required" => "The file is large; request a bounded inclusive line range.",
+        "invalid_regex" => "Correct or simplify the regular expression, then retry once.",
+        "stale_source" => "Re-read the affected path and rebuild the proposal from the latest revision.",
+        "draft_limit" => "Reduce the proposal to the smallest coherent set of files and edits.",
+        "proposal_empty" => "Add validated draft edits before inspecting or submitting a draft revision.",
+        "no_effect" => "Do not repeat the same edit; inspect the draft or submit its current revision.",
+        "cancelled" => "Stop the turn and report that the user cancelled the pending action.",
         _ => "Try a different safe read-only call rather than repeating this one.",
     }
 }
@@ -591,6 +1153,9 @@ async fn run_anthropic(
     let mut protocol_correction_used = false;
     let mut seen_local_calls = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
+    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
+    let plan = Mutex::new(tools::TurnPlan::default());
+    let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
     let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
@@ -717,9 +1282,24 @@ async fn run_anthropic(
             }
             // Terminal proposal round: keep any concise prose it emitted.
             round_sink.commit();
+            let arguments = audit_terminal_proposal(
+                app,
+                &db,
+                &ctx,
+                ctx.root,
+                &proposal,
+                round,
+                &change.call_id,
+                &change.name,
+                &change.arguments,
+            )?;
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Proposed {
-                    changeset_call: change.clone(),
+                    changeset_call: ToolCall {
+                        call_id: change.call_id.clone(),
+                        name: change.name.clone(),
+                        arguments,
+                    },
                 },
                 citations,
             });
@@ -763,8 +1343,12 @@ async fn run_anthropic(
                     )
                 })
                 .map_err(|error| ModelError::Persistence(error.to_string()))?;
+            // A call is only "already ran" once it actually produced a result.
+            // Claiming the key up front made a failed call unrepeatable: the
+            // identical corrected retry came back `duplicate_tool_call`, which
+            // is how a recoverable `invalid_arguments` turned terminal.
             let duplicate_key = format!("{}:{sanitized}", call.name);
-            if !seen_local_calls.insert(duplicate_key) {
+            if seen_local_calls.contains(&duplicate_key) {
                 db.with(|connection| {
                     agent_tools::finish(
                         connection,
@@ -803,6 +1387,9 @@ async fn run_anthropic(
             app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
             let started = Instant::now();
             let executor = ToolExecution {
+                app,
+                call_id: &call.call_id,
+                cancellation: token,
                 db: &db,
                 root: ctx.root,
                 project_id: ctx.project_id,
@@ -815,6 +1402,14 @@ async fn run_anthropic(
                 timeout_seconds: req.agent.timeout_seconds,
                 remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
                 max_excerpt_chars: req.agent.max_excerpt_chars,
+                rounds_remaining: req.agent.max_rounds - round,
+                local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
+                web_calls_remaining: req.agent.max_web_search_calls - web_calls,
+                proposal: &proposal,
+                plan: &plan,
+                verify_budget: &verify_budget,
+                max_verify_calls: req.agent.max_verify_calls,
+                verify_timeout_seconds: req.agent.verify_timeout_seconds,
                 seen_revisions: &seen_revisions,
             };
             let result = tokio::select! {
@@ -861,9 +1456,11 @@ async fn run_anthropic(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":output.result_meta})).ok();
+                    seen_local_calls.insert(duplicate_key);
                     output.provider_output
                 }
                 Err(error) => {
+                    let audit_error = audit_error_message(&error);
                     db.with(|connection| {
                         agent_tools::finish(
                             connection,
@@ -871,7 +1468,7 @@ async fn run_anthropic(
                             "failed",
                             None,
                             Some(tool_error_code(&error)),
-                            Some(&error),
+                            Some(&audit_error),
                             duration,
                         )
                     })
@@ -1033,24 +1630,114 @@ fn response_function(tool: &crate::model::ToolSpec) -> Value {
     json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":tool.strict})
 }
 fn sanitize_arguments(name: &str, arguments: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
+    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
         return "{}".into();
     };
-    if name == tools::READ_PROJECT_FILES {
-        if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
-            for f in files {
-                if let Some(o) = f.as_object_mut() {
-                    o.retain(|k, _| matches!(k.as_str(), "path" | "start_line" | "end_line"));
-                }
+    let safe_path = |value: Option<&Value>| {
+        value.and_then(Value::as_str).map(|raw| {
+            let normalized = raw.replace('\\', "/");
+            if normalized.starts_with('/')
+                || normalized.contains(":/")
+                || normalized.split('/').any(|part| part == "..")
+            {
+                "<invalid-path>".to_owned()
+            } else {
+                normalized
             }
+        })
+    };
+    let sanitized = match name {
+        tools::LIST_PROJECT_FILES => json!({
+            "path_prefix":safe_path(value.get("path_prefix")),
+            "query_chars":value.get("query").and_then(Value::as_str).map_or(0,str::len),
+            "extension_count":value.get("extensions").and_then(Value::as_array).map_or(0,Vec::len),
+            "max_results":value.get("max_results")
+        }),
+        tools::SEARCH_PROJECT => json!({
+            "query_chars":value.get("query").and_then(Value::as_str).map_or(0,str::len),
+            "path_prefix":safe_path(value.get("path_prefix")),"max_results":value.get("max_results")
+        }),
+        tools::INSPECT_SYMBOLS => json!({
+            "files":value.get("files").and_then(Value::as_array).map(|items|items.iter().map(|item|safe_path(Some(item))).collect::<Vec<_>>()).unwrap_or_default(),
+            "symbol_query_chars":value.get("symbol_query").and_then(Value::as_str).map_or(0,str::len),
+            "max_symbols_per_file":value.get("max_symbols_per_file")
+        }),
+        tools::READ_PROJECT_FILES => {
+            json!({"files": value.get("files").and_then(Value::as_array).map(|files| files.iter().map(|file| json!({
+            "path": safe_path(file.get("path")), "start_line": file.get("start_line"), "end_line": file.get("end_line")
+        })).collect::<Vec<_>>()).unwrap_or_default()})
         }
-    }
-    crate::secrets::redact(&value.to_string())
+        tools::GET_GIT_CONTEXT => json!({
+            "paths":value.get("paths").and_then(Value::as_array).map(|items|items.iter().map(|item|safe_path(Some(item))).collect::<Vec<_>>()).unwrap_or_default(),
+            "include_diff":value.get("include_diff"),"max_diff_chars":value.get("max_diff_chars")
+        }),
+        tools::GET_RUN_DIAGNOSTICS => {
+            json!({"run_id":value.get("run_id"),"failed_only":value.get("failed_only"),"max_excerpt_chars":value.get("max_excerpt_chars")})
+        }
+        tools::INSPECT_PROJECT_PATHS => {
+            json!({"paths": value.get("paths").and_then(Value::as_array).map(|paths| paths.iter().map(|item| json!({
+            "path": safe_path(item.get("path")), "intended_operation": item.get("intended_operation")
+        })).collect::<Vec<_>>()).unwrap_or_default()})
+        }
+        tools::SEARCH_PROJECT_TEXT => json!({
+            "mode": value.get("mode"), "path_prefix": safe_path(value.get("path_prefix")),
+            "include_glob_count": value.get("include_globs").and_then(Value::as_array).map_or(0, Vec::len),
+            "case_sensitive": value.get("case_sensitive"), "context_lines": value.get("context_lines"),
+            "max_results": value.get("max_results"), "query_chars": value.get("query").and_then(Value::as_str).map_or(0, str::len)
+        }),
+        tools::APPLY_PATCH_TO_PROPOSAL | crate::changeset::schema::TOOL_NAME => {
+            let edits = value.get("edits").and_then(Value::as_array);
+            json!({
+                "draft_revision": value.get("draft_revision"),
+                "edit_count": edits.map_or(0, Vec::len),
+                "paths": edits.map(|items| items.iter().map(|edit| safe_path(edit.get("path"))).collect::<Vec<_>>()).unwrap_or_default(),
+                "operations": edits.map(|items| items.iter().filter_map(|edit| edit.get("op").and_then(Value::as_str)).collect::<Vec<_>>()).unwrap_or_default()
+            })
+        }
+        tools::UPDATE_PLAN => json!({
+            "step_count": value.get("steps").and_then(Value::as_array).map_or(0, Vec::len),
+            "statuses": value.get("steps").and_then(Value::as_array).map(|steps| steps.iter().filter_map(|step| step.get("status").and_then(Value::as_str)).collect::<Vec<_>>()).unwrap_or_default()
+        }),
+        tools::REQUEST_USER_INPUT => json!({
+            "option_count": value.get("options").and_then(Value::as_array).map_or(0, Vec::len),
+            "question_chars": value.get("question").and_then(Value::as_str).map_or(0, str::len)
+        }),
+        tools::GET_CONTEXT_REMAINING => json!({}),
+        tools::INSPECT_PROPOSAL => json!({
+            "paths":value.get("paths").and_then(Value::as_array).map(|items|items.iter().map(|item|safe_path(Some(item))).collect::<Vec<_>>()).unwrap_or_default(),
+            "include_diff":value.get("include_diff"),"max_diff_chars":value.get("max_diff_chars")
+        }),
+        _ => json!({}),
+    };
+    crate::secrets::redact(&sanitized.to_string())
 }
 
 fn tool_error_code(error: &str) -> &'static str {
-    if error.starts_with("discovery_unavailable:") {
-        "discovery_unavailable"
+    const PREFIX_CODES: &[&str] = &[
+        "discovery_unavailable",
+        "invalid_arguments",
+        "invalid_path",
+        "invalid_regex",
+        "search_timeout",
+        "result_token_limit",
+        "too_many_paths",
+        "too_many_steps",
+        "invalid_plan_state",
+        "draft_limit",
+        "stale_source",
+        "no_effect",
+        "proposal_empty",
+        "proposal_unavailable",
+        "input_already_pending",
+        "cancelled",
+        "interaction_unavailable",
+        "context_unavailable",
+    ];
+    if let Some(code) = PREFIX_CODES
+        .iter()
+        .find(|code| error.starts_with(&format!("{code}:")))
+    {
+        code
     } else if error.contains("not found for this project") {
         "run_not_found"
     } else if error.contains("path") || error.contains("relative") || error.contains("outside") {
@@ -1059,6 +1746,15 @@ fn tool_error_code(error: &str) -> &'static str {
         "invalid_arguments"
     } else {
         "tool_error"
+    }
+}
+
+fn audit_error_message(error: &str) -> String {
+    match tool_error_code(error) {
+        "invalid_path" => "Path failed project safety validation".into(),
+        "invalid_regex" => "Regular expression failed bounded validation".into(),
+        "invalid_arguments" => "Tool arguments failed schema validation".into(),
+        code => crate::secrets::redact(&format!("Tool failed with {code}")),
     }
 }
 
@@ -1289,5 +1985,78 @@ fn record_web_calls(
                 .ok();
             app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":id,"toolName":"web_search","status":"completed","durationMs":0})).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proposal_shape;
+    use serde_json::json;
+
+    /// The exact symptom this instrumentation exists to diagnose: a summary
+    /// describing a creation, edits that only delete. `proposal_shape` has to
+    /// surface that mismatch, because it is the whole signal.
+    #[test]
+    fn reports_operations_and_missing_bodies() {
+        let shape = proposal_shape(
+            &json!({
+                "summary": "Add a new Hello World screen route at /hello-world",
+                "edits": [{ "op": "delete", "path": "app/routes/hello-world.tsx" }],
+                "draft_revision": null
+            })
+            .to_string(),
+        );
+        assert_eq!(shape["edit_count"], 1);
+        assert_eq!(shape["operations"], json!(["delete"]));
+        assert_eq!(shape["paths"], json!(["app/routes/hello-world.tsx"]));
+        // -1 distinguishes "no content key at all" from an empty body.
+        assert_eq!(shape["content_chars"], json!([-1]));
+        assert_eq!(shape["summary_chars"], 50);
+    }
+
+    #[test]
+    fn distinguishes_an_empty_body_from_an_absent_one() {
+        let shape = proposal_shape(
+            &json!({
+                "summary": "s",
+                "edits": [
+                    { "op": "create", "path": "a.ts", "content": "" },
+                    { "op": "create", "path": "b.ts", "content": "export {}" },
+                    { "op": "delete", "path": "c.ts" }
+                ]
+            })
+            .to_string(),
+        );
+        assert_eq!(shape["operations"], json!(["create", "create", "delete"]));
+        assert_eq!(shape["content_chars"], json!([0, 9, -1]));
+    }
+
+    /// A payload that never parsed must still be distinguishable in the audit
+    /// row from a well-formed proposal carrying the wrong operations.
+    #[test]
+    fn marks_an_unparseable_payload() {
+        assert_eq!(proposal_shape("{not json"), json!({ "parse_error": true }));
+    }
+
+    #[test]
+    fn records_a_draft_revision_submission() {
+        let shape =
+            proposal_shape(&json!({ "summary": "s", "draft_revision": "rev-3" }).to_string());
+        assert_eq!(shape["draft_revision"], "rev-3");
+        assert_eq!(shape["edit_count"], 0);
+        assert_eq!(shape["operations"], json!([]));
+    }
+
+    /// An edit missing `op` entirely is a distinct failure from a valid op;
+    /// it must not silently vanish from the operations list.
+    #[test]
+    fn flags_a_malformed_edit_rather_than_dropping_it() {
+        let shape = proposal_shape(
+            &json!({ "summary": "s", "edits": [{ "path": "a.ts" }, { "op": "create" }] })
+                .to_string(),
+        );
+        assert_eq!(shape["operations"], json!(["<missing>", "create"]));
+        assert_eq!(shape["paths"], json!(["a.ts", "<missing>"]));
+        assert_eq!(shape["edit_count"], 2);
     }
 }

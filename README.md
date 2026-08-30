@@ -17,8 +17,8 @@ preceded by a recoverable checkpoint.
 **Phases 0–7 and the bounded agent enhancements are implemented.** Shell, projects, streaming chat, structured
 changesets with the Apply gate, Git checkpoints and revert, the run loop
 (build → start → test → bounded repair), and automatic file discovery via the
-bundled Probe sidecar, cost/budgets/logs, hosted web search, and the v2 read-only
-agent toolset and mode-specific comprehensive system prompts are present.
+bundled Probe sidecar, cost/budgets/logs, hosted web search, and the V4 bounded
+capability toolset and mode-specific comprehensive system prompts are present.
 The V3 prompt architecture is present through Phase 6. Request assembly produces
 a versioned typed bundle, explicit runtime contract, and content-safe audit
 manifest (Phase 1); the prompt prose is a small stable core plus focused
@@ -33,12 +33,12 @@ a fact-only ledger (Phase 5); and logical prompt semantics are equivalent across
 the OpenAI, Anthropic, and Custom transports with an observable safe manifest
 (Phase 6). Packaging and clean-machine acceptance (Phase 8) follow.
 
-Provider capability: OpenAI and Anthropic get the full bounded agentic retrieval
-loop, hosted web search, and runtime-limit finalization. A Custom
-OpenAI-compatible endpoint gets those only if it implements the OpenAI Responses
-API; a Custom endpoint that speaks only Chat Completions uses a single provider
-call without agentic retrieval or web search, and hosted-search citations appear
-only when the provider natively supplies them. See `docs/prompt-evaluation.md`
+Provider capability: OpenAI Responses and Anthropic get the full bounded local
+tool loop plus native hosted web search. Custom Chat Completions gets the same
+sequential local read, planning, user-input, and ephemeral proposal tools, but
+not hosted web search. If a Custom endpoint rejects function tools, DevLoop
+discloses the reduction and retries once with the existing proposal-only flow.
+Hosted-search citations appear only when the provider natively supplies them. See `docs/prompt-evaluation.md`
 for the provider parity matrix, the manual evaluation procedure, and accepted
 provider-specific limitations.
 
@@ -103,17 +103,20 @@ OpenAI-compatible endpoint. Each provider keeps its API key in a separate OS
 credential-store account, and models are selected from a dropdown populated by
 bundled defaults and provider discovery.
 
-On OpenAI Responses, Anthropic Messages, or a Responses-capable Custom
-provider, DevLoop lets the model list project files, search semantic blocks,
-inspect symbols, read bounded file ranges, inspect read-only Git status and
-explicit-path diffs, and retrieve persisted run diagnostics before answering or
-proposing a changeset. These tools cannot execute commands, mutate Git, control
-the Runner, write files, or bypass the review-and-Apply gate. Project exclusions
-and both the built-in and user-added secret deny rules apply to every local result.
+On all tool-capable transports, DevLoop can list and inspect project paths,
+search semantic blocks or deterministic exact text, inspect symbols, read
+bounded file ranges, inspect read-only Git status and explicit-path diffs, and
+retrieve persisted run diagnostics. It can also maintain a concise plan, ask
+one focused question, report its remaining limits, and rehearse dependent edits
+inside an ephemeral proposal workspace. Proposal reads are overlay-aware, but
+the real project remains unchanged until Review diff → Apply. These tools cannot
+execute commands, mutate Git, control the Runner, write project files, or bypass
+the review-and-Apply gate. Exclusions and secret deny rules apply to every local result.
 
 Custom provider settings offer Auto, Responses API, and Chat Completions transports.
-OpenAI uses Responses and Anthropic uses Messages. Custom endpoints that do not
-support agent tools retain the proactive-discovery fallback. Hosted
+OpenAI uses Responses and Anthropic uses Messages. Tool-capable Custom Chat
+Completions endpoints use sequential local calls; endpoints that reject tools
+receive one clearly disclosed proposal-only fallback. Hosted
 web search is disabled by default because it sends queries to the provider and
 may incur separate tool charges; when enabled, supported answers display
 durable clickable source citations.

@@ -106,6 +106,7 @@ pub fn run() {
             app.manage(db);
             app.manage(prices);
             app.manage(InflightMessages::default());
+            app.manage(agent::user_input::UserInputRequests::default());
             app.manage(ActiveRuns::default());
             app.manage(RunControl::default());
             app.manage(Processes::default());
@@ -168,6 +169,8 @@ pub fn run() {
             ipc::chat::rename_conversation,
             ipc::chat::send_message,
             ipc::chat::cancel_message,
+            ipc::chat::respond_to_agent_input,
+            ipc::chat::cancel_agent_input,
             ipc::chat::preview_context,
             ipc::chat::list_models,
             ipc::chat::get_usage_summary,

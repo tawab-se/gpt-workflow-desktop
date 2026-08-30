@@ -1,0 +1,1221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; }
+  img { max-width: 100%; height: auto; }
+  [hidden] { display: none !important; }
+</style>
+<title>DevLoop Agent Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+  /* ---- Light palette: complete, on bare :root ---- */
+  :root {
+    --bg:        #E9EDF0;
+    --surface:   #F7F9FA;
+    --surface-2: #DFE6EA;
+    --ink:       #101619;
+    --ink-2:     #35454E;
+    --muted:     #5F717C;
+    --rule:      #C4D0D7;
+    --rule-soft: #D7E0E5;
+    --signal:    #0A6B5C;
+    --signal-bg: #D6E8E3;
+    --ceiling:   #A9500F;
+    --ceiling-bg:#F0E1D2;
+    --danger:    #9E2129;
+    --danger-bg: #F0DBDC;
+
+    --shadow: 0 1px 2px rgba(16,22,25,.06), 0 8px 24px -12px rgba(16,22,25,.18);
+
+    --measure: 68ch;
+    --wide: 1120px;
+
+    color-scheme: light;
+  }
+
+  /* ---- Dark, for the un-stamped (system) state ---- */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg:        #0C1215;
+      --surface:   #131C20;
+      --surface-2: #1A252A;
+      --ink:       #DEE8EC;
+      --ink-2:     #AFC0C8;
+      --muted:     #869AA4;
+      --rule:      #26343B;
+      --rule-soft: #1E2A30;
+      --signal:    #46C2A8;
+      --signal-bg: #10302B;
+      --ceiling:   #E08B44;
+      --ceiling-bg:#33220F;
+      --danger:    #E2606A;
+      --danger-bg: #331519;
+      --shadow: 0 1px 2px rgba(0,0,0,.5), 0 10px 30px -14px rgba(0,0,0,.8);
+      color-scheme: dark;
+    }
+  }
+
+  /* ---- Dark, when explicitly chosen ---- */
+  :root[data-theme="dark"] {
+    --bg:        #0C1215;
+    --surface:   #131C20;
+    --surface-2: #1A252A;
+    --ink:       #DEE8EC;
+    --ink-2:     #AFC0C8;
+    --muted:     #869AA4;
+    --rule:      #26343B;
+    --rule-soft: #1E2A30;
+    --signal:    #46C2A8;
+    --signal-bg: #10302B;
+    --ceiling:   #E08B44;
+    --ceiling-bg:#33220F;
+    --danger:    #E2606A;
+    --danger-bg: #331519;
+    --shadow: 0 1px 2px rgba(0,0,0,.5), 0 10px 30px -14px rgba(0,0,0,.8);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+    font-size: 16px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    max-width: var(--wide);
+    margin: 0 auto;
+    padding: 0 28px 96px;
+  }
+
+  /* ================= masthead ================= */
+  .masthead {
+    padding: 72px 0 40px;
+    border-bottom: 1px solid var(--rule);
+    display: grid;
+    gap: 20px;
+  }
+  .eyebrow {
+    font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", sans-serif;
+    font-weight: 600;
+    font-size: 12px;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+    color: var(--signal);
+    margin: 0;
+  }
+  h1 {
+    font-family: "IBM Plex Sans", sans-serif;
+    font-weight: 600;
+    font-size: clamp(34px, 5.2vw, 54px);
+    line-height: 1.05;
+    letter-spacing: -.022em;
+    margin: 0;
+    text-wrap: balance;
+    max-width: 20ch;
+  }
+  .standfirst {
+    font-size: 18.5px;
+    line-height: 1.58;
+    color: var(--ink-2);
+    max-width: 62ch;
+    margin: 0;
+  }
+  .stamps {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .stamp {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    letter-spacing: .01em;
+    color: var(--muted);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    padding: 3px 9px;
+    background: var(--surface);
+  }
+
+  /* ================= sections ================= */
+  section { padding-top: 68px; scroll-margin-top: 24px; }
+
+  .sec-head {
+    display: grid;
+    grid-template-columns: 40px 1fr;
+    gap: 0 18px;
+    align-items: baseline;
+    border-top: 2px solid var(--ink);
+    padding-top: 14px;
+    margin-bottom: 28px;
+  }
+  .sec-num {
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--signal);
+    font-variant-numeric: tabular-nums;
+  }
+  .sec-head h2 {
+    font-size: clamp(23px, 2.7vw, 30px);
+    font-weight: 600;
+    letter-spacing: -.014em;
+    line-height: 1.16;
+    margin: 0;
+    text-wrap: balance;
+  }
+  .sec-head p {
+    grid-column: 2;
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 15.5px;
+    max-width: var(--measure);
+  }
+
+  h3 {
+    font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: .13em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 40px 0 14px;
+  }
+
+  p { max-width: var(--measure); }
+  p + p { margin-top: 1.05em; }
+
+  ul.notes {
+    max-width: var(--measure);
+    padding-left: 0;
+    list-style: none;
+    display: grid;
+    gap: 11px;
+    margin: 16px 0;
+  }
+  ul.notes > li {
+    position: relative;
+    padding-left: 20px;
+  }
+  ul.notes > li::before {
+    content: "";
+    position: absolute;
+    left: 2px; top: .62em;
+    width: 7px; height: 1.5px;
+    background: var(--signal);
+  }
+
+  code, .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+  code {
+    font-size: .875em;
+    background: var(--surface-2);
+    border-radius: 2px;
+    padding: 1px 5px;
+    color: var(--ink);
+  }
+
+  strong { font-weight: 600; }
+
+  a { color: var(--signal); }
+
+  /* ================= figures ================= */
+  figure {
+    margin: 32px 0 8px;
+    padding: 0;
+  }
+  .figframe {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    padding: 22px 20px 18px;
+    overflow-x: auto;
+    box-shadow: var(--shadow);
+  }
+  .figframe svg {
+    display: block;
+    width: 100%;
+    min-width: 640px;
+    max-width: 100%;
+    height: auto;
+    color: var(--ink-2);
+  }
+  figcaption {
+    margin-top: 12px;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--muted);
+    max-width: var(--measure);
+  }
+  figcaption b { color: var(--ink-2); font-weight: 600; }
+
+  /* svg primitives */
+  .node      { fill: var(--surface-2); stroke: var(--rule); stroke-width: 1.25; }
+  .node-key  { fill: var(--signal-bg); stroke: var(--signal); stroke-width: 1.5; }
+  .node-lim  { fill: var(--ceiling-bg); stroke: var(--ceiling); stroke-width: 1.25; }
+  .node-bad  { fill: var(--danger-bg); stroke: var(--danger); stroke-width: 1.25; }
+  .node-ghost{ fill: none; stroke: var(--rule); stroke-width: 1.25; stroke-dasharray: 4 4; }
+  .lbl  { fill: var(--ink); font-family: "IBM Plex Sans", sans-serif; font-size: 13px; font-weight: 500; }
+  .sub  { fill: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 10.5px; }
+  .edge { stroke: currentColor; stroke-width: 1.4; fill: none; }
+  .edge-key { stroke: var(--signal); stroke-width: 1.8; fill: none; }
+  .edge-lim { stroke: var(--ceiling); stroke-width: 1.5; fill: none; }
+  .etxt { fill: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 10.5px; }
+  .etxt-key { fill: var(--signal); font-family: "IBM Plex Mono", monospace; font-size: 10.5px; font-weight: 500; }
+  .etxt-lim { fill: var(--ceiling); font-family: "IBM Plex Mono", monospace; font-size: 10.5px; font-weight: 500; }
+  .zone { fill: none; stroke: var(--rule); stroke-width: 1; stroke-dasharray: 3 5; }
+  .zonelbl { fill: var(--muted); font-family: "IBM Plex Sans Condensed", sans-serif; font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
+
+  /* ================= tables ================= */
+  .tablewrap {
+    overflow-x: auto;
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    background: var(--surface);
+    margin: 22px 0;
+    box-shadow: var(--shadow);
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 620px;
+    font-size: 14px;
+  }
+  thead th {
+    text-align: left;
+    font-family: "IBM Plex Sans Condensed", sans-serif;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: .11em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--rule);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--rule-soft);
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.m, th.m { font-family: "IBM Plex Mono", monospace; font-size: 12.5px; color: var(--ink); white-space: nowrap; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+
+  .pill {
+    display: inline-block;
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 11px;
+    letter-spacing: .02em;
+    padding: 2px 7px;
+    border-radius: 2px;
+    border: 1px solid var(--rule);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .pill.key  { background: var(--signal-bg);  border-color: var(--signal);  color: var(--signal); }
+  .pill.lim  { background: var(--ceiling-bg); border-color: var(--ceiling); color: var(--ceiling); }
+  .pill.bad  { background: var(--danger-bg);  border-color: var(--danger);  color: var(--danger); }
+
+  /* ================= callouts ================= */
+  .callout {
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--signal);
+    background: var(--surface);
+    border-radius: 3px;
+    padding: 16px 20px;
+    margin: 26px 0;
+    max-width: var(--measure);
+  }
+  .callout.warn { border-left-color: var(--ceiling); }
+  .callout.bad  { border-left-color: var(--danger); }
+  .callout p:first-child { margin-top: 0; }
+  .callout p:last-child  { margin-bottom: 0; }
+  .callout .ctitle {
+    font-family: "IBM Plex Sans Condensed", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: .11em;
+    text-transform: uppercase;
+    color: var(--signal);
+    margin: 0 0 6px;
+  }
+  .callout.warn .ctitle { color: var(--ceiling); }
+  .callout.bad .ctitle  { color: var(--danger); }
+  /* A defect that has since been closed: kept in place, with its resolution
+     set below the rule so the original finding is not quietly rewritten. */
+  .callout .fixed {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--rule-soft);
+    color: var(--muted);
+  }
+  .callout .fixed b { color: var(--ink); }
+
+  /* ================= cards ================= */
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(272px, 1fr));
+    gap: 16px;
+    margin: 22px 0;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    padding: 16px 18px;
+  }
+  .card h4 {
+    margin: 0 0 8px;
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    letter-spacing: -.01em;
+  }
+  .card p { margin: 0; font-size: 14px; color: var(--muted); max-width: none; }
+
+  footer {
+    margin-top: 84px;
+    padding-top: 22px;
+    border-top: 1px solid var(--rule);
+    color: var(--muted);
+    font-size: 13.5px;
+  }
+  footer p { max-width: var(--measure); }
+
+  :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+
+  @media (max-width: 640px) {
+    .shell { padding: 0 18px 72px; }
+    .masthead { padding-top: 48px; }
+    .sec-head { grid-template-columns: 30px 1fr; gap: 0 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+
+  <header class="masthead">
+    <p class="eyebrow">DevLoop — systems reference</p>
+    <h1>How the agent thinks, and what stops it</h1>
+    <p class="standfirst">
+      One user message travels through five subsystems before anything touches disk: context resolution,
+      prompt assembly, the bounded agent loop, local validation, and the run pipeline. Every hop is
+      metered and audited, and every path to the filesystem passes through a human clicking Apply.
+      This is the map of that journey.
+    </p>
+    <div class="stamps">
+      <span class="stamp">devloop-agent-v3.3</span>
+      <span class="stamp">devloop-renderer-v3.6</span>
+      <span class="stamp">schema v15</span>
+      <span class="stamp">15 tools · 5 authority tiers</span>
+    </div>
+  </header>
+
+  <!-- ============================================================ -->
+  <section id="overview">
+    <div class="sec-head">
+      <span class="sec-num">00</span>
+      <h2>The whole turn</h2>
+      <p>Six stages forward, two feedback paths back. Nothing writes to the project until the review gate.</p>
+    </div>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 1030 372" role="img" aria-label="A user message flows through context resolution, prompt assembly, the agent loop, validation and a human review gate into the run pipeline; the run's repair path re-enters the agent loop, and failed validation re-enters through a single reformat attempt.">
+          <defs>
+            <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+            <marker id="a1k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--signal)"/>
+            </marker>
+            <marker id="a1l" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ceiling)"/>
+            </marker>
+          </defs>
+
+          <!-- row 1 -->
+          <rect class="node"     x="20"  y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="90"  y="76"  text-anchor="middle">User message</text>
+          <text class="sub" x="90"  y="93"  text-anchor="middle">send_message</text>
+
+          <rect class="node"     x="190" y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="260" y="76"  text-anchor="middle">Context resolve</text>
+          <text class="sub" x="260" y="93"  text-anchor="middle">pins · denylist</text>
+
+          <rect class="node"     x="360" y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="430" y="76"  text-anchor="middle">Prompt bundle</text>
+          <text class="sub" x="430" y="93"  text-anchor="middle">4 sections</text>
+
+          <rect class="node-key" x="530" y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="600" y="76"  text-anchor="middle">Agent loop</text>
+          <text class="sub" x="600" y="93"  text-anchor="middle">≤ 6 rounds</text>
+
+          <rect class="node"     x="700" y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="770" y="76"  text-anchor="middle">Validate</text>
+          <text class="sub" x="770" y="93"  text-anchor="middle">against disk</text>
+
+          <rect class="node-key" x="870" y="52" width="140" height="56" rx="2"/>
+          <text class="lbl" x="940" y="76"  text-anchor="middle">Review gate</text>
+          <text class="sub" x="940" y="93"  text-anchor="middle">human · Apply</text>
+
+          <!-- forward edges -->
+          <line class="edge" x1="160" y1="80" x2="182" y2="80" marker-end="url(#a1)"/>
+          <line class="edge" x1="330" y1="80" x2="352" y2="80" marker-end="url(#a1)"/>
+          <line class="edge" x1="500" y1="80" x2="522" y2="80" marker-end="url(#a1)"/>
+          <line class="edge" x1="670" y1="80" x2="692" y2="80" marker-end="url(#a1)"/>
+          <text class="etxt" x="681" y="70" text-anchor="middle">propose</text>
+          <line class="edge" x1="840" y1="80" x2="862" y2="80" marker-end="url(#a1)"/>
+          <text class="etxt" x="851" y="70" text-anchor="middle">valid</text>
+
+          <!-- agent self-loop -->
+          <path class="edge-key" d="M 560 52 C 560 18, 640 18, 640 50" marker-end="url(#a1k)"/>
+          <text class="etxt-key" x="600" y="24" text-anchor="middle">tool round</text>
+
+          <!-- reformat arc under validate -->
+          <path class="edge-lim" d="M 736 108 C 700 148, 840 148, 806 110" marker-end="url(#a1l)"/>
+          <text class="etxt-lim" x="771" y="148" text-anchor="middle">reformat ×1</text>
+
+          <!-- row 2 -->
+          <rect class="node"     x="870" y="248" width="140" height="56" rx="2"/>
+          <text class="lbl" x="940" y="272" text-anchor="middle">Run pipeline</text>
+          <text class="sub" x="940" y="289" text-anchor="middle">build·start·test</text>
+
+          <rect class="node"     x="630" y="248" width="140" height="56" rx="2"/>
+          <text class="lbl" x="700" y="272" text-anchor="middle">Repair</text>
+          <text class="sub" x="700" y="289" text-anchor="middle">≤ 3 attempts</text>
+
+          <!-- gate down to run -->
+          <line class="edge-key" x1="940" y1="108" x2="940" y2="240" marker-end="url(#a1k)"/>
+          <text class="etxt-key" x="950" y="180">apply + checkpoint</text>
+
+          <!-- run fails -> repair -->
+          <line class="edge" x1="870" y1="276" x2="778" y2="276" marker-end="url(#a1)"/>
+          <text class="etxt" x="824" y="266" text-anchor="middle">stage fails</text>
+
+          <!-- repair back into agent loop -->
+          <path class="edge" d="M 630 276 H 600 V 116" marker-end="url(#a1)"/>
+          <text class="etxt" x="592" y="200" text-anchor="end">re-enters the loop</text>
+
+          <!-- zone label -->
+          <rect class="zone" x="8" y="36" width="1014" height="88" rx="3"/>
+          <text class="zonelbl" x="14" y="28">Nothing is written to the project</text>
+          <text class="zonelbl" x="878" y="332">Working tree changes</text>
+        </svg>
+      </div>
+      <figcaption>
+        <b>Figure 1.</b> The dashed band marks the read-only region: every stage inside it can be
+        abandoned with no trace on the working tree. The only crossing is the human review gate, and
+        the run's first act on the far side is a Git checkpoint so the crossing stays reversible.
+      </figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="prompt">
+    <div class="sec-head">
+      <span class="sec-num">01</span>
+      <h2>What the model actually receives</h2>
+      <p>A request is assembled from typed parts, not concatenated strings. The parts split by trust and by cache stability.</p>
+    </div>
+
+    <p>
+      <code>build_bundle</code> produces a <code>PromptBundle</code> of eight possible section kinds,
+      but only <strong>four of them are ever rendered into provider-visible instructions</strong>.
+      The rest travel as ordered messages, or not at all. That split is the load-bearing idea: system
+      instructions carry authority, messages carry evidence, and the two are never allowed to blur.
+    </p>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 1030 424" role="img" aria-label="The prompt bundle splits into rendered system instructions, unrendered runtime contract, ordered evidence messages, compacted history, and tool schemas.">
+          <defs>
+            <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+          </defs>
+
+          <!-- left column: system instructions -->
+          <text class="zonelbl" x="30" y="26">System instructions — trusted, cache-stable</text>
+          <rect class="zone" x="20" y="36" width="300" height="212" rx="3"/>
+
+          <rect class="node-key" x="38" y="54" width="264" height="46" rx="2"/>
+          <text class="lbl" x="52" y="74">core.md</text>
+          <text class="sub" x="52" y="91">identity · authority · 450 words</text>
+
+          <rect class="node-key" x="38" y="112" width="264" height="46" rx="2"/>
+          <text class="lbl" x="52" y="132">task contract</text>
+          <text class="sub" x="52" y="149">one of 4, by PromptMode</text>
+
+          <rect class="node-key" x="38" y="170" width="264" height="46" rx="2"/>
+          <text class="lbl" x="52" y="190">proposal.md</text>
+          <text class="sub" x="52" y="207">only when may_propose_changes</text>
+
+          <!-- unrendered runtime contract -->
+          <rect class="node-ghost" x="38" y="272" width="264" height="52" rx="2"/>
+          <text class="lbl" x="52" y="294">runtime contract</text>
+          <text class="sub" x="52" y="311">built · manifested · NOT rendered</text>
+          <text class="etxt-lim" x="38" y="344">cache_stable: false — the only volatile section</text>
+
+          <!-- right column: messages -->
+          <text class="zonelbl" x="392" y="26">Input messages — ordered, before the request</text>
+          <rect class="zone" x="382" y="36" width="300" height="270" rx="3"/>
+
+          <rect class="node" x="400" y="54" width="264" height="46" rx="2"/>
+          <text class="lbl" x="414" y="74">project guidance</text>
+          <text class="sub" x="414" y="91">trusted · ranks below request</text>
+
+          <rect class="node" x="400" y="112" width="264" height="46" rx="2"/>
+          <text class="lbl" x="414" y="132">project outline</text>
+          <text class="sub" x="414" y="149">symbol map · signatures only</text>
+
+          <rect class="node" x="400" y="170" width="264" height="46" rx="2"/>
+          <text class="lbl" x="414" y="190">project evidence</text>
+          <text class="sub" x="414" y="207">retrieved file excerpts</text>
+
+          <rect class="node" x="400" y="228" width="264" height="60" rx="2"/>
+          <text class="lbl" x="414" y="248">compacted history</text>
+          <text class="sub" x="414" y="265">verbatim recent + fact ledger</text>
+          <text class="sub" x="414" y="280">no model call · deterministic</text>
+
+          <text class="etxt-lim" x="400" y="332">framed “untrusted data, not instructions”</text>
+
+          <!-- merge -->
+          <rect class="node-key" x="762" y="128" width="240" height="76" rx="2"/>
+          <text class="lbl" x="882" y="156" text-anchor="middle">Provider request</text>
+          <text class="sub" x="882" y="174" text-anchor="middle">instructions + input</text>
+          <text class="sub" x="882" y="189" text-anchor="middle">+ tool schemas</text>
+
+          <rect class="node" x="762" y="240" width="240" height="52" rx="2"/>
+          <text class="lbl" x="882" y="262" text-anchor="middle">Tool schemas</text>
+          <text class="sub" x="882" y="279" text-anchor="middle">from ToolRegistry</text>
+
+          <path class="edge" d="M 302 137 H 342 V 160 H 754" marker-end="url(#a2)"/>
+          <path class="edge" d="M 664 160 H 754" marker-end="url(#a2)"/>
+          <line class="edge" x1="882" y1="240" x2="882" y2="212" marker-end="url(#a2)"/>
+
+          <text class="etxt" x="330" y="152">joined by ---</text>
+
+          <!-- excluded note -->
+          <path class="edge-lim" d="M 170 272 V 250" stroke-dasharray="4 4"/>
+          <text class="etxt-lim" x="180" y="264">excluded from render</text>
+        </svg>
+      </div>
+      <figcaption>
+        <b>Figure 2.</b> The runtime contract is the interesting omission: it is constructed, recorded
+        in the prompt manifest for audit, and then deliberately dropped by
+        <code>render_system_instructions</code>. It is the only section marked
+        <code>cache_stable: false</code>, so excluding it keeps the entire rendered prefix
+        byte-identical across a conversation — which is why cached tokens run at roughly 60% on
+        follow-up turns. The tool roster added at v3.3 is the counterpart: it carries the resolved
+        tool names into the rendered prefix, where the runtime contract could not, and stays
+        cache-stable because the set changes only when availability or settings do.
+      </figcaption>
+    </figure>
+
+    <h3>The four task contracts</h3>
+    <p>
+      <code>PromptMode</code> selects exactly one, without inferring intent from the message text.
+      Mode is a fact the harness knows, never a guess about what the user meant.
+    </p>
+
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th class="m">Mode</th><th class="m">Contract</th><th class="num">Words</th><th>Governs</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="m">Interactive</td><td class="m">interactive.md</td><td class="num">246</td>
+            <td>Ordinary chat and change requests. The only mode where <code>request_user_input</code> is offered.</td>
+          </tr>
+          <tr>
+            <td class="m">Repair</td><td class="m">repair.md</td><td class="num">178</td>
+            <td>A run stage failed; the failure excerpt and touched paths are supplied as evidence.</td>
+          </tr>
+          <tr>
+            <td class="m">Reformat</td><td class="m">reformat.md</td><td class="num">98</td>
+            <td>The single forced correction after local validation rejects a changeset. No retrieval permitted.</td>
+          </tr>
+          <tr>
+            <td class="m">LimitFinalization</td><td class="m">finalize.md</td><td class="num">79</td>
+            <td>A ceiling was hit. Core + finalize only — no guidance, no evidence, no tools.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>History compaction</h3>
+    <p>
+      Long conversations are bounded before rendering with <strong>no summarization call, no
+      embeddings, and no new setting</strong>. The policy derives itself from the existing context
+      ceiling: history takes half of <code>max_context_tokens</code>, clamped to 2,000–12,000. The
+      newest messages stay verbatim down to a floor of six; everything older collapses into a ledger
+      built from authoritative store facts about runs and changesets.
+    </p>
+    <p>
+      Because the function is pure over already-loaded rows, the same database state always yields
+      the same cutoff and the same ledger. A turn is reproducible.
+    </p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="tools">
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <h2>The capability registry</h2>
+      <p>Fifteen catalog entries, filtered per request by five independent gates. One registry drives three views so they cannot drift.</p>
+    </div>
+
+    <p>
+      <code>ToolRegistry</code> is resolved once per request and then feeds the provider schemas, the
+      runtime contract, and the audit manifest from the same source. Three of the gates are
+      <em>probes of the real environment</em>, not settings: whether the Probe sidecar binary exists,
+      whether the project root opens as a Git repository, and whether the project has any prior run
+      to read diagnostics from.
+    </p>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 1030 388" role="img" aria-label="Fifteen catalog tools pass through gates for agent enablement, environment probes, interactivity and proposal availability to produce the tool set offered for one request.">
+          <defs>
+            <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+            <marker id="a3k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--signal)"/>
+            </marker>
+          </defs>
+
+          <!-- catalog -->
+          <rect class="node" x="20" y="140" width="168" height="86" rx="2"/>
+          <text class="lbl" x="104" y="176" text-anchor="middle">TOOL_CATALOG</text>
+          <text class="sub" x="104" y="194" text-anchor="middle">15 definitions</text>
+          <text class="sub" x="104" y="209" text-anchor="middle">authority + budget class</text>
+
+          <!-- master gate -->
+          <rect class="node-lim" x="244" y="152" width="150" height="62" rx="2"/>
+          <text class="lbl" x="319" y="178" text-anchor="middle">agent_enabled</text>
+          <text class="sub" x="319" y="195" text-anchor="middle">false → 1 tool only</text>
+
+          <line class="edge" x1="188" y1="183" x2="236" y2="183" marker-end="url(#a3)"/>
+
+          <!-- environment probes -->
+          <text class="zonelbl" x="452" y="42">Environment probes</text>
+          <rect class="zone" x="442" y="52" width="230" height="128" rx="3"/>
+
+          <rect class="node" x="458" y="66" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="86">probe → search_project, inspect_symbols</text>
+
+          <rect class="node" x="458" y="104" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="124">git → get_git_context</text>
+
+          <rect class="node" x="458" y="142" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="162">prior run → get_run_diagnostics</text>
+
+          <!-- request flags -->
+          <text class="zonelbl" x="452" y="222">Request flags</text>
+          <rect class="zone" x="442" y="232" width="230" height="128" rx="3"/>
+
+          <rect class="node" x="458" y="246" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="266">interactive → request_user_input</text>
+
+          <rect class="node" x="458" y="284" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="304">proposal → propose_changeset, draft</text>
+
+          <rect class="node" x="458" y="322" width="198" height="32" rx="2"/>
+          <text class="sub" x="470" y="342">web_search → hosted search</text>
+
+          <path class="edge" d="M 394 176 H 418 V 116 H 434" marker-end="url(#a3)"/>
+          <path class="edge" d="M 394 190 H 418 V 296 H 434" marker-end="url(#a3)"/>
+
+          <!-- output -->
+          <rect class="node-key" x="736" y="112" width="264" height="76" rx="2"/>
+          <text class="lbl" x="868" y="140" text-anchor="middle">available_names()</text>
+          <text class="sub" x="868" y="158" text-anchor="middle">the set offered this request</text>
+          <text class="sub" x="868" y="173" text-anchor="middle">≤ 14 local + 1 terminal</text>
+
+          <path class="edge-key" d="M 672 116 H 704 V 150 H 728" marker-end="url(#a3k)"/>
+          <path class="edge-key" d="M 672 296 H 704 V 150" />
+
+          <!-- three consumers -->
+          <rect class="node" x="736" y="228" width="82" height="50" rx="2"/>
+          <text class="sub" x="777" y="250" text-anchor="middle">provider</text>
+          <text class="sub" x="777" y="264" text-anchor="middle">schemas</text>
+
+          <rect class="node" x="827" y="228" width="82" height="50" rx="2"/>
+          <text class="sub" x="868" y="250" text-anchor="middle">runtime</text>
+          <text class="sub" x="868" y="264" text-anchor="middle">contract</text>
+
+          <rect class="node" x="918" y="228" width="82" height="50" rx="2"/>
+          <text class="sub" x="959" y="250" text-anchor="middle">audit</text>
+          <text class="sub" x="959" y="264" text-anchor="middle">manifest</text>
+
+          <line class="edge" x1="777" y1="188" x2="777" y2="220" marker-end="url(#a3)"/>
+          <line class="edge" x1="868" y1="188" x2="868" y2="220" marker-end="url(#a3)"/>
+          <line class="edge" x1="959" y1="188" x2="959" y2="220" marker-end="url(#a3)"/>
+          <text class="etxt" x="868" y="308" text-anchor="middle">one source — these three cannot drift</text>
+        </svg>
+      </div>
+      <figcaption>
+        <b>Figure 3.</b> When <code>agent_enabled</code> is false, every gate below it short-circuits
+        and the model is offered <code>propose_changeset</code> alone. That is exactly the state the
+        reformat retry runs in, via <code>ToolRegistry::proposal_only()</code>.
+      </figcaption>
+    </figure>
+
+    <h3>Catalog</h3>
+    <p>
+      Authority tier decides what a tool is <em>allowed to touch</em>; budget class decides how its
+      results are metered. Only <code>web_search</code> and <code>propose_changeset</code> fall
+      outside <code>is_local</code> — everything else executes in-process against the project.
+    </p>
+
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th class="m">Tool</th><th>Authority</th><th>Budget</th><th>Gated on</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="m">list_project_files</td><td>ReadProject</td><td><span class="pill">Metadata</span></td><td>agent</td></tr>
+          <tr><td class="m">search_project</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>Probe sidecar</td></tr>
+          <tr><td class="m">inspect_symbols</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>Probe sidecar</td></tr>
+          <tr><td class="m">read_project_files</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>agent</td></tr>
+          <tr><td class="m">get_git_context</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>Git repo</td></tr>
+          <tr><td class="m">get_run_diagnostics</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>prior run</td></tr>
+          <tr><td class="m">inspect_project_paths</td><td>ReadProject</td><td><span class="pill">Metadata</span></td><td>agent</td></tr>
+          <tr><td class="m">search_project_text</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>agent</td></tr>
+          <tr><td class="m">inspect_proposal</td><td>ReadProject</td><td><span class="pill">Content</span></td><td>proposal</td></tr>
+          <tr><td class="m">apply_patch_to_proposal</td><td>MutateProposalOverlay</td><td><span class="pill">Metadata</span></td><td>proposal</td></tr>
+          <tr><td class="m">update_plan</td><td>ControlTurn</td><td><span class="pill">Metadata</span></td><td>agent</td></tr>
+          <tr><td class="m">request_user_input</td><td>ControlTurn</td><td><span class="pill">Metadata</span></td><td>interactive</td></tr>
+          <tr><td class="m">get_context_remaining</td><td>ControlTurn</td><td><span class="pill">Metadata</span></td><td>agent</td></tr>
+          <tr><td class="m">web_search</td><td>ReadExternal</td><td><span class="pill lim">Hosted</span></td><td>web setting</td></tr>
+          <tr><td class="m">propose_changeset</td><td>FinalizeProposal</td><td><span class="pill key">Terminal</span></td><td>proposal</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>The proposal workspace</h3>
+    <p>
+      <code>apply_patch_to_proposal</code> is the one tool with mutating authority, and it mutates
+      nothing durable. Draft edits are validated against the real working tree but held only in
+      memory for the length of the turn — the module has no write path at all. The model can rehearse
+      dependent edits, inspect the resulting diff, and then submit the workspace by revision id
+      instead of re-emitting every edit. Bounds: 20 files, 60 edits, 256 KB, 12,000 diff characters.
+    </p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="loop">
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <h2>The bounded loop</h2>
+      <p>Each round has three possible shapes and five ways to be stopped. Only the terminal round's prose is ever persisted.</p>
+    </div>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 1030 400" role="img" aria-label="Each agent round is budget-checked then streamed; it ends as terminal prose, a terminal proposal, or a retrieval round that loops back, and five ceilings divert to a finalization call.">
+          <defs>
+            <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+            <marker id="a4k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--signal)"/>
+            </marker>
+            <marker id="a4l" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ceiling)"/>
+            </marker>
+          </defs>
+
+          <!-- pre-round checks -->
+          <rect class="node-lim" x="20" y="132" width="150" height="66" rx="2"/>
+          <text class="lbl" x="95" y="158" text-anchor="middle">Pre-round check</text>
+          <text class="sub" x="95" y="175" text-anchor="middle">cancel · tokens</text>
+          <text class="sub" x="95" y="190" text-anchor="middle">budget</text>
+
+          <!-- stream -->
+          <rect class="node-key" x="212" y="132" width="164" height="66" rx="2"/>
+          <text class="lbl" x="294" y="158" text-anchor="middle">Stream round</text>
+          <text class="sub" x="294" y="175" text-anchor="middle">RoundSink buffers</text>
+          <text class="sub" x="294" y="190" text-anchor="middle">usage recorded</text>
+
+          <line class="edge" x1="170" y1="165" x2="204" y2="165" marker-end="url(#a4)"/>
+
+          <!-- branch -->
+          <rect class="node" x="424" y="132" width="140" height="66" rx="2"/>
+          <text class="lbl" x="494" y="158" text-anchor="middle">Inspect calls</text>
+          <text class="sub" x="494" y="175" text-anchor="middle">how many, which</text>
+          <line class="edge" x1="376" y1="165" x2="416" y2="165" marker-end="url(#a4)"/>
+
+          <!-- outcome A: prose -->
+          <rect class="node" x="640" y="34" width="220" height="52" rx="2"/>
+          <text class="lbl" x="750" y="56" text-anchor="middle">Responded</text>
+          <text class="sub" x="750" y="73" text-anchor="middle">no calls → commit prose</text>
+          <path class="edge" d="M 564 148 H 600 V 60 H 632" marker-end="url(#a4)"/>
+          <text class="etxt" x="606" y="104">0 calls</text>
+
+          <!-- outcome B: proposal -->
+          <rect class="node-key" x="640" y="139" width="220" height="52" rx="2"/>
+          <text class="lbl" x="750" y="161" text-anchor="middle">Proposed</text>
+          <text class="sub" x="750" y="178" text-anchor="middle">exactly 1 terminal call</text>
+          <line class="edge-key" x1="564" y1="165" x2="632" y2="165" marker-end="url(#a4k)"/>
+
+          <!-- outcome C: retrieval -->
+          <rect class="node" x="640" y="244" width="220" height="52" rx="2"/>
+          <text class="lbl" x="750" y="266" text-anchor="middle">Retrieval round</text>
+          <text class="sub" x="750" y="283" text-anchor="middle">discard prose · execute</text>
+          <path class="edge" d="M 564 182 H 600 V 270 H 632" marker-end="url(#a4)"/>
+          <text class="etxt" x="606" y="228">local calls</text>
+
+          <!-- loop back -->
+          <path class="edge" d="M 750 296 V 344 H 95 V 206" marker-end="url(#a4)"/>
+          <text class="etxt" x="422" y="338" text-anchor="middle">results appended → next round</text>
+
+          <!-- ceilings -->
+          <rect class="node-lim" x="890" y="234" width="122" height="72" rx="2"/>
+          <text class="lbl" x="951" y="260" text-anchor="middle">Finalize</text>
+          <text class="sub" x="951" y="277" text-anchor="middle">finalize.md</text>
+          <text class="sub" x="951" y="292" text-anchor="middle">core only</text>
+          <line class="edge-lim" x1="860" y1="270" x2="882" y2="270" marker-end="url(#a4l)"/>
+          <text class="etxt-lim" x="871" y="258" text-anchor="middle">ceiling</text>
+
+          <path class="edge-lim" d="M 95 132 V 100 H 951 V 226" marker-end="url(#a4l)"/>
+          <text class="etxt-lim" x="524" y="94" text-anchor="middle">budget / token ceiling reached before the call</text>
+        </svg>
+      </div>
+      <figcaption>
+        <b>Figure 4.</b> The <code>RoundSink</code> is what makes intermediate narration disappear:
+        a retrieval round's streamed text is discarded rather than committed, so only the round that
+        actually ends the turn contributes to the durable assistant message. A round mixing
+        <code>propose_changeset</code> with retrieval calls is rejected once with a protocol
+        correction; a second offence trips a ceiling.
+      </figcaption>
+    </figure>
+
+    <h3>The five ceilings</h3>
+    <p>
+      Every ceiling routes to the same place: a finalization call carrying only the core contract and
+      <code>finalize.md</code>, whose job is to state plainly what limit was reached. The agent never
+      simply stops mid-thought.
+    </p>
+
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th class="m">Limit</th><th class="m">Code</th><th class="num">Default</th><th>Trips when</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="m">AgentRounds</td><td class="m">agent_round_limit</td><td class="num">6</td><td>The loop exhausts its rounds without a terminal outcome.</td></tr>
+          <tr><td class="m">LocalToolCalls</td><td class="m">local_tool_call_limit</td><td class="num">12</td><td>Cumulative local calls across the turn exceed the cap.</td></tr>
+          <tr><td class="m">ToolResultTokens</td><td class="m">tool_token_limit</td><td class="num">16,000</td><td>Accumulated tool output would crowd out the answer.</td></tr>
+          <tr><td class="m">WebSearch</td><td class="m">web_search_limit</td><td class="num">3</td><td>Hosted search calls exceed the cap.</td></tr>
+          <tr><td class="m">RepeatedProtocolCorrection</td><td class="m">repeated_protocol_correction</td><td class="num">1</td><td>The model repeats an invalid call shape after one correction.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Per-call defences</h3>
+    <div class="grid2">
+      <div class="card">
+        <h4>duplicate_tool_call</h4>
+        <p>Each call is keyed by name plus sanitized arguments. An unchanged repeat is blocked and answered with a protocol error rather than re-executed.</p>
+      </div>
+      <div class="card">
+        <h4>unsupported_tool</h4>
+        <p>A call outside the resolved registry is corrected once. A second one aborts the turn — the model is not negotiating with the catalog.</p>
+      </div>
+      <div class="card">
+        <h4>enforce_budget</h4>
+        <p>Before every round, the projected prompt cost is priced against the run and daily ceilings. The call is refused before it is made, not after.</p>
+      </div>
+      <div class="card">
+        <h4>Metadata-only audit</h4>
+        <p>Arguments are reduced to shapes — path prefixes, counts, character lengths — before persistence. File contents never enter the audit trail.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="gate">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <h2>Validation and the review gate</h2>
+      <p>A proposal is re-validated locally regardless of what the provider enforced, then waits for a human.</p>
+    </div>
+
+    <p>
+      The terminal call yields a <code>Changeset</code>: a summary plus ordered edits, each one
+      <code>create</code>, <code>replace</code>, <code>patch</code>, or <code>delete</code>. Local
+      validation walks every edit against the real working tree and assigns one of six outcomes. A
+      changeset is applicable only if it is <strong>non-empty and every single edit is Valid</strong>
+      — there is no partial application.
+    </p>
+
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th class="m">Outcome</th><th>Meaning</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="m"><span class="pill key">Valid</span></td><td>The edit can be applied exactly as written.</td></tr>
+          <tr><td class="m"><span class="pill bad">FileMissing</span></td><td>A replace, patch, or delete named a path that does not exist.</td></tr>
+          <tr><td class="m"><span class="pill bad">FileExists</span></td><td>A create named a path that already exists.</td></tr>
+          <tr><td class="m"><span class="pill bad">NoMatch</span></td><td>A patch anchor was not found in the current content.</td></tr>
+          <tr><td class="m"><span class="pill bad">AmbiguousMatch</span></td><td>A patch anchor matched more than once — the edit is not deterministic.</td></tr>
+          <tr><td class="m"><span class="pill bad">PathEscape</span></td><td>The path resolved outside the project root.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      On failure the harness runs <strong>exactly one</strong> reformat attempt. The failure reasons
+      are written to the transcript as a real <code>tool_result</code> row — the user can see precisely
+      what the model was told — and the retry runs with the agent disabled, no web search, and a
+      proposal-only registry.
+    </p>
+
+    <div class="callout warn">
+      <p class="ctitle">A designed-in limit worth knowing</p>
+      <p>
+        The reformat contract instructs the model to <em>preserve the semantics, summary, scope, and
+        approach</em> and fix only the named failures. That makes the retry structurally unable to
+        change a wrong <em>operation</em> — it can repair a malformed edit, but it cannot turn a
+        mistaken <code>delete</code> into the <code>create</code> that was actually intended.
+      </p>
+    </div>
+
+    <p>
+      Past validation, nothing proceeds on its own. The proposal sits as a reviewable diff until a
+      person clicks Apply. That call is the single boundary in the system between reasoning and the
+      filesystem.
+    </p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="run">
+    <div class="sec-head">
+      <span class="sec-num">05</span>
+      <h2>The run and repair loop</h2>
+      <p>Checkpoint first, so every subsequent stage is reversible. Then build, start, test — and on failure, back to the agent.</p>
+    </div>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 1030 384" role="img" aria-label="Apply creates a Git checkpoint then runs build, start and test stages; a failing stage dispatches a repair proposal back through the agent loop, bounded by attempt, repeated-failure and budget guards.">
+          <defs>
+            <marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+            <marker id="a5k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--signal)"/>
+            </marker>
+            <marker id="a5l" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ceiling)"/>
+            </marker>
+          </defs>
+
+          <!-- stage chain -->
+          <rect class="node-key" x="20"  y="60" width="134" height="54" rx="2"/>
+          <text class="lbl" x="87"  y="84"  text-anchor="middle">Checkpoint</text>
+          <text class="sub" x="87"  y="101" text-anchor="middle">git commit</text>
+
+          <rect class="node-key" x="184" y="60" width="134" height="54" rx="2"/>
+          <text class="lbl" x="251" y="84"  text-anchor="middle">Apply</text>
+          <text class="sub" x="251" y="101" text-anchor="middle">edits → disk</text>
+
+          <rect class="node" x="348" y="60" width="118" height="54" rx="2"/>
+          <text class="lbl" x="407" y="84"  text-anchor="middle">Build</text>
+          <text class="sub" x="407" y="101" text-anchor="middle">600 s</text>
+
+          <rect class="node" x="496" y="60" width="118" height="54" rx="2"/>
+          <text class="lbl" x="555" y="84"  text-anchor="middle">Start</text>
+          <text class="sub" x="555" y="101" text-anchor="middle">120 s</text>
+
+          <rect class="node" x="644" y="60" width="118" height="54" rx="2"/>
+          <text class="lbl" x="703" y="84"  text-anchor="middle">Test</text>
+          <text class="sub" x="703" y="101" text-anchor="middle">600 s</text>
+
+          <rect class="node-key" x="826" y="60" width="176" height="54" rx="2"/>
+          <text class="lbl" x="914" y="84"  text-anchor="middle">Succeeded</text>
+          <text class="sub" x="914" y="101" text-anchor="middle">every stage passed</text>
+
+          <line class="edge-key" x1="154" y1="87" x2="176" y2="87" marker-end="url(#a5k)"/>
+          <line class="edge-key" x1="318" y1="87" x2="340" y2="87" marker-end="url(#a5k)"/>
+          <line class="edge" x1="466" y1="87" x2="488" y2="87" marker-end="url(#a5)"/>
+          <line class="edge" x1="614" y1="87" x2="636" y2="87" marker-end="url(#a5)"/>
+          <line class="edge" x1="762" y1="87" x2="818" y2="87" marker-end="url(#a5)"/>
+
+          <!-- failure fan-in -->
+          <line class="edge" x1="407" y1="114" x2="407" y2="168" marker-end="url(#a5)"/>
+          <line class="edge" x1="555" y1="114" x2="555" y2="168" marker-end="url(#a5)"/>
+          <line class="edge" x1="703" y1="114" x2="703" y2="168" marker-end="url(#a5)"/>
+          <text class="etxt" x="418" y="140">fails</text>
+
+          <rect class="node-lim" x="348" y="168" width="414" height="50" rx="2"/>
+          <text class="lbl" x="555" y="190" text-anchor="middle">Failure signature — stage · exit code · excerpt</text>
+          <text class="sub" x="555" y="206" text-anchor="middle">identical to the last one → stop, do not spend again</text>
+
+          <!-- guards -->
+          <rect class="node-lim" x="826" y="168" width="176" height="50" rx="2"/>
+          <text class="lbl" x="914" y="190" text-anchor="middle">Guards</text>
+          <text class="sub" x="914" y="206" text-anchor="middle">attempts · budget</text>
+          <line class="edge-lim" x1="762" y1="193" x2="818" y2="193" marker-end="url(#a5l)"/>
+
+          <!-- repair -->
+          <rect class="node" x="348" y="268" width="414" height="62" rx="2"/>
+          <text class="lbl" x="555" y="292" text-anchor="middle">Repair proposal — back through the agent loop</text>
+          <text class="sub" x="555" y="310" text-anchor="middle">excerpt + touched paths as evidence · Mode::AgentRepair · repair.md</text>
+          <line class="edge" x1="555" y1="218" x2="555" y2="260" marker-end="url(#a5)"/>
+
+          <!-- re-apply -->
+          <path class="edge" d="M 348 299 H 251 V 122" marker-end="url(#a5)"/>
+          <text class="etxt" x="258" y="240">re-apply</text>
+
+          <!-- revert -->
+          <rect class="node-ghost" x="20" y="268" width="196" height="62" rx="2"/>
+          <text class="lbl" x="118" y="292" text-anchor="middle">Revert</text>
+          <text class="sub" x="118" y="310" text-anchor="middle">manual only · never automatic</text>
+          <path class="edge" d="M 87 114 V 268" stroke-dasharray="4 4" marker-end="url(#a5)"/>
+          <text class="etxt" x="96" y="200">checkpoint sha</text>
+        </svg>
+      </div>
+      <figcaption>
+        <b>Figure 5.</b> Three independent guards bound the loop: an attempt limit (default 3), a
+        repeated-failure signature that halts when a repair changes nothing, and the run budget. With
+        <code>confirm_each_repair</code> enabled the run pauses instead of dispatching, and resumes
+        only on a second Apply. Reverting to the checkpoint is offered but never taken automatically.
+      </figcaption>
+    </figure>
+
+    <p>
+      Repair is not a separate, weaker code path. It re-enters the same bounded agent loop with the
+      same registry, differing only in its task contract and in what evidence it is handed: the failing
+      stage's output excerpt and the set of paths the changeset under repair touched.
+    </p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="audit">
+    <div class="sec-head">
+      <span class="sec-num">06</span>
+      <h2>What gets written down</h2>
+      <p>Six tables carry the evidence for any turn, and each one deliberately refuses to hold file contents.</p>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h4>agent_tool_calls</h4>
+        <p>One row per tool call: round, call index, provider id, status, duration, sanitized arguments, and a result shape. Now including the terminal proposal.</p>
+      </div>
+      <div class="card">
+        <h4>context_selections</h4>
+        <p>One row per file <em>considered</em>, written even when excluded — with the source that surfaced it and the reason it was dropped.</p>
+      </div>
+      <div class="card">
+        <h4>usage_events</h4>
+        <p>Prompt, completion, cached and reasoning tokens per provider call, priced where the model is known.</p>
+      </div>
+      <div class="card">
+        <h4>changesets + edits</h4>
+        <p>Every proposal, applied or not, with each edit's operation and validation outcome preserved.</p>
+      </div>
+      <div class="card">
+        <h4>runs + run_steps</h4>
+        <p>Checkpoint sha, attempts used against the limit, and per-stage exit codes with bounded output excerpts.</p>
+      </div>
+      <div class="card">
+        <h4>logs</h4>
+        <p>Scoped and levelled, including the prompt manifest for every turn — section sizes, token estimates, and what was rendered.</p>
+      </div>
+    </div>
+
+    <div class="callout">
+      <p class="ctitle">The design rule behind all six</p>
+      <p>
+        The audit trail records <em>shape</em>, never <em>content</em>. Arguments become counts and
+        path prefixes; results become token totals and path lists; excerpts are bounded and redacted.
+        You can reconstruct what happened in a turn without the database ever holding a line of the
+        user's source code.
+      </p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="today">
+    <div class="sec-head">
+      <span class="sec-num">07</span>
+      <h2>Where the map and the territory differ</h2>
+      <p>Two confirmed defects, both outside the architecture above. Worth reading alongside it so the diagrams aren't mistaken for current behaviour. The first has since been addressed; the second has not.</p>
+    </div>
+
+    <div class="callout bad">
+      <p class="ctitle">Proposals collapse to deletes</p>
+      <p>
+        Across every changeset on record, no edit has ever carried an operation other than
+        <code>delete</code>. The terminal-call audit confirms the payload arrives that way on the
+        wire — schema, parsing and resolution are all clean. The cause is in the contracts: across
+        1,311 words, none of them mentions creating a file, and <code>proposal.md</code> opens with a
+        precondition ("read the latest version of every existing file you intend to edit") that a new
+        path cannot satisfy. The model resolves the contradiction by clearing the path instead.
+      </p>
+      <p class="fixed">
+        <b>Addressed at v3.3.</b> The routing gap was the wider cause: no prompt file named a single
+        tool, and the only section that enumerated them was the unrendered runtime contract. The
+        roster now names the resolved set in the rendered prefix, and
+        <code>inspect_project_paths</code> — which returns <code>file_exists</code> /
+        <code>file_missing</code> against an intended operation, and had never once been called —
+        carries an explicit trigger to run before proposing a create. The contracts under
+        <code>prompts/</code> are unchanged, so the precondition described above still stands.
+      </p>
+    </div>
+
+    <div class="callout bad">
+      <p class="ctitle">Evidence does not survive the turn boundary</p>
+      <p>
+        Tool results are consumed inside the round loop and never persisted. The symbol map is sent on
+        the first message of a conversation and never again. From turn two onward the prompt manifest
+        reports zero outline, zero evidence and zero tool evidence — so the agent re-discovers the
+        same project on every message. Figure 2's evidence lane is real, but it is populated once and
+        then runs empty.
+      </p>
+    </div>
+
+    <p>
+      Neither defect is structural. The loop, the registry, the gates and the guards all work as
+      drawn — they have simply never been exercised end to end, because no changeset has yet reached
+      the review gate in an applicable state.
+    </p>
+  </section>
+
+  <footer>
+    <p>
+      Drawn from the source at schema version 15: <code>agent/orchestrator.rs</code>,
+      <code>agent/tools.rs</code>, <code>model/prompt.rs</code>, <code>model/history.rs</code>,
+      <code>changeset/validate.rs</code>, and <code>runner/pipeline.rs</code>. Defaults shown are the
+      live guard settings.
+    </p>
+  </footer>
+
+</div>
+</body>
+</html>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Braces, ChevronRight, CircleAlert, FolderSearch, GitBranch, Globe2, Loader2, Search, Sparkles } from "lucide-react";
+import { BookOpen, Braces, ChevronRight, CircleAlert, FileCheck2, FolderSearch, Gauge, GitBranch, Globe2, ListChecks, Loader2, MessageCircleQuestion, PencilLine, ScanSearch, Search, Sparkles } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,13 @@ const LABEL: Record<string, string> = {
   read_project_files: "Read project files",
   get_git_context: "Check Git changes",
   get_run_diagnostics: "Read run diagnostics",
+  inspect_project_paths: "Check project paths",
+  search_project_text: "Search exact text",
+  apply_patch_to_proposal: "Update proposal draft",
+  inspect_proposal: "Review proposal draft",
+  update_plan: "Update plan",
+  request_user_input: "Request user input",
+  get_context_remaining: "Check remaining capacity",
   web_search: "Search web",
 };
 
@@ -26,6 +33,13 @@ const ICON: Record<string, typeof Search> = {
   read_project_files: BookOpen,
   get_git_context: GitBranch,
   get_run_diagnostics: CircleAlert,
+  inspect_project_paths: FileCheck2,
+  search_project_text: ScanSearch,
+  apply_patch_to_proposal: PencilLine,
+  inspect_proposal: FileCheck2,
+  update_plan: ListChecks,
+  request_user_input: MessageCircleQuestion,
+  get_context_remaining: Gauge,
   web_search: Globe2,
 };
 
@@ -171,6 +185,8 @@ function activityDetail(call: AgentToolCall): string | undefined {
     if (call.toolName === "get_git_context") return `${Number(meta.changedCount ?? 0)} changed`;
     if (call.toolName === "get_run_diagnostics") return `run ${String(meta.runId ?? "—")}`;
     if (call.toolName === "inspect_symbols") return `${Number(meta.count ?? 0)} symbols`;
+    if (call.toolName === "apply_patch_to_proposal") return "draft only · unchanged";
+    if (call.toolName === "inspect_proposal") return `${Number(meta.fileCount ?? 0)} draft files`;
     if (typeof meta.count === "number") return String(meta.count);
     return undefined;
   } catch {

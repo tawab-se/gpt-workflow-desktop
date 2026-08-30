@@ -674,6 +674,23 @@ export interface AgentToolCall {
   errorMessage: string | null; durationMs: number | null; createdAt: string; completedAt: string | null;
 }
 
+export interface AgentPlanStep {
+  step: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface AgentPlanEvent {
+  messageId: number;
+  explanation: string | null;
+  steps: AgentPlanStep[];
+}
+
+export interface AgentInputOption { label: string; description: string; }
+export interface AgentInputRequestEvent {
+  requestId: string; conversationId: number; messageId: number;
+  question: string; options: AgentInputOption[];
+}
+
 export async function getAgentToolCalls(messageId: number): Promise<AgentToolCall[]> {
   return invoke<AgentToolCall[]>("get_agent_tool_calls", { messageId });
 }
@@ -688,6 +705,21 @@ export function onAgentToolCompleted(handler: (event: AgentToolEvent) => void): 
 export interface AgentFallbackEvent { conversationId: number; message: string; }
 export function onAgentFallback(handler: (event: AgentFallbackEvent) => void): Promise<UnlistenFn> {
   return listen<AgentFallbackEvent>("agent:fallback", (e) => handler(e.payload));
+}
+export function onAgentPlanUpdated(handler: (event: AgentPlanEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentPlanEvent>("agent:plan_updated", (e) => handler(e.payload));
+}
+export function onAgentInputRequested(handler: (event: AgentInputRequestEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentInputRequestEvent>("agent:user_input_requested", (e) => handler(e.payload));
+}
+export function onAgentInputResolved(handler: (event: { requestId: string; messageId: number }) => void): Promise<UnlistenFn> {
+  return listen("agent:user_input_resolved", (e) => handler(e.payload as { requestId: string; messageId: number }));
+}
+export async function respondToAgentInput(messageId: number, requestId: string, answer: string): Promise<void> {
+  await invoke("respond_to_agent_input", { messageId, requestId, answer });
+}
+export async function cancelAgentInput(messageId: number, requestId: string): Promise<void> {
+  await invoke("cancel_agent_input", { messageId, requestId });
 }
 
 export async function listProjectFiles(

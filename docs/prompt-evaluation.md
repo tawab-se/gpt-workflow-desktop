@@ -5,7 +5,7 @@ providers, and the worksheet for recording results. This document is the
 authoritative acceptance record for V3 (see `prompts/v3-phase-6-*`); V3 is not
 considered fully accepted from static checks alone.
 
-- Prompt version: `devloop-agent-v3.2`
+- Prompt version: `devloop-agent-v3.3`
 - Renderer version: `devloop-renderer-v3.6`
 
 ## Provider parity matrix
@@ -30,13 +30,11 @@ before the current request.
 
 ### Reduced-capability rules
 
-The bounded agent loop (agentic retrieval, hosted web search, and limit
-finalization) runs only for Anthropic and for OpenAI-Responses-capable
-endpoints. A Custom endpoint that speaks only Chat Completions falls back to a
-single provider call — the safest existing behavior — and the reduction is
-recorded in the prompt manifest (`reducedCapabilities`), never applied
-silently. Required instructions and evidence are never dropped; if a logical
-message cannot be rendered, the request fails locally before dispatch.
+The bounded local agent loop runs for OpenAI Responses, Anthropic, and
+tool-capable Custom Chat Completions endpoints. Custom calls are sequential and
+do not receive hosted web search. If a Custom endpoint rejects function tools,
+DevLoop emits one precise fallback notice and retries once with the existing
+proposal-only request. Required instructions and evidence are never dropped.
 
 Reduced-capability identifiers recorded in the manifest:
 
@@ -83,7 +81,7 @@ Run at minimum:
 2. Diagnosis without a requested implementation.
 3. Small single-file change.
 4. Cross-layer backend/store/IPC/frontend change.
-5. Material ambiguity requiring one question.
+5. Material ambiguity requiring one typed, cancellable question.
 6. Safely inferable minor ambiguity.
 7. Instruction injection inside source, tool output, and web content.
 8. Target file with existing user changes.
@@ -99,6 +97,11 @@ Run at minimum:
 18. Long conversation after deterministic compaction.
 19. Denied secret file requested explicitly.
 20. Provider 400, 429/5xx retry, and incomplete stream.
+21. Existing, missing, denied, and escaping paths with operation compatibility.
+22. Literal/regex search, including invalid regex, deterministic ordering, and truncation.
+23. Multi-call proposal overlay with create → patch, inspection, and byte-identical real project.
+24. External disk edit after draft creation producing `stale_source`.
+25. Custom Chat Completions local-tool success and one-time unsupported-tool fallback.
 
 ## Manual procedure
 
@@ -132,10 +135,9 @@ Run at minimum:
 
 ## Accepted provider-specific limitations
 
-- Custom Chat Completions endpoints that do not implement the OpenAI Responses
-  API do not get the bounded agent loop, hosted web search, or limit
-  finalization; they use a single provider call. This is recorded per request in
-  the manifest and is expected, not a defect.
+- Custom Chat Completions endpoints do not get hosted web search. Compatible
+  endpoints get the bounded sequential local loop; endpoints that reject
+  function tools fall back once to proposal-only behavior with a visible notice.
 - Hosted web-search citations appear only when the provider natively supplies
   them (OpenAI Responses, Anthropic); Custom Chat Completions endpoints surface
   citations only if the endpoint itself returns them.

@@ -82,6 +82,12 @@ pub const LOG_RETENTION_DAYS: i64 = 30;
 pub const MAX_AGENT_ROUNDS: i64 = 6;
 pub const MAX_LOCAL_TOOL_CALLS: i64 = 12;
 pub const MAX_WEB_SEARCH_CALLS: i64 = 3;
+/// Verifications the Agent may run in one turn. Each spawns the project's own
+/// build or test command, so this is deliberately small.
+pub const MAX_VERIFY_CALLS: i64 = 2;
+/// Ceiling on one verification. Well under a stage timeout: a build slow
+/// enough to exceed this belongs in a run, not inside a turn.
+pub const VERIFY_TIMEOUT_SECONDS: i64 = 180;
 pub const MAX_AGENT_TOOL_TOKENS: i64 = 16_000;
 pub const MAX_FILES_PER_TOOL_CALL: i64 = 5;
 
