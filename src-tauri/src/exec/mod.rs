@@ -69,6 +69,25 @@ impl Processes {
         }
     }
 
+    /// Kill only what this run spawned, leaving the project's dev server up.
+    ///
+    /// A revert that restores files a running server can hot-reload has no
+    /// reason to stop it: the server sees the restored files the same way it
+    /// saw the edits, and the page updates in place.
+    pub fn kill_run_only(&self, run_id: i64) -> Vec<u32> {
+        let mut killed = Vec::new();
+        if let Some(pid) = self
+            .current_by_run
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&run_id))
+        {
+            kill::kill_tree(pid);
+            killed.push(pid);
+        }
+        killed
+    }
+
     /// Section 11 "kill any process started by the run first": the stage
     /// currently running for the run, and the project's START server.
     /// Returns the pids killed.

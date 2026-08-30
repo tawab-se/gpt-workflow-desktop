@@ -1,0 +1,330 @@
+//! Starting a project's own dev server, on request, without a model.
+//!
+//! The pipeline's START stage runs only as part of a run, which needs an
+//! applied changeset. Wanting to look at the app is not wanting to change it,
+//! so this offers the same thing directly: the project's saved start command,
+//! spawned by the Exec layer, with nothing proposed and no provider call.
+//!
+//! The command is never guessed. Section 12 is explicit that only a saved
+//! `project_commands` row may run, and that is what this reads — whatever the
+//! user confirmed at import or typed themselves, for whatever stack. A project
+//! with no start command gets an honest refusal naming where to set one, which
+//! is better than launching something that was never asked for.
+
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use super::error::IpcError;
+use crate::exec::{self, Processes};
+use crate::store::projects::{self, ProjectCommand, Stage};
+use crate::store::Db;
+
+/// The saved start command, for the confirmation the user is shown before
+/// anything runs.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPlan {
+    /// The command as saved, or `None` when the project has none.
+    pub command: Option<String>,
+    /// Whether a start process for this project is already running.
+    pub running: bool,
+}
+
+/// What a start attempt came to.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartOutcome {
+    /// The address the server reported, when it announced one in time.
+    pub url: Option<String>,
+    /// The command that was run, for the message the user sees.
+    pub command: String,
+}
+
+/// The saved start row, if it has a command worth running.
+fn start_command(db: &Db, project_id: i64) -> Result<Option<ProjectCommand>, IpcError> {
+    Ok(db
+        .with(|conn| projects::commands_for(conn, project_id))?
+        .into_iter()
+        .find(|command| command.stage == Stage::Start && command.enabled)
+        .filter(|command| {
+            command
+                .command
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        }))
+}
+
+/// What would run, so the user can confirm it before it does.
+#[tauri::command]
+pub fn project_start_plan(
+    project_id: i64,
+    db: State<'_, Db>,
+    processes: State<'_, Processes>,
+) -> Result<StartPlan, IpcError> {
+    Ok(StartPlan {
+        command: start_command(&db, project_id)?.and_then(|c| c.command),
+        running: processes.has_start(project_id),
+    })
+}
+
+/// Run the project's saved start command and report the address it announces.
+///
+/// The wait is bounded: a dev server prints its address within a second or two
+/// and then keeps running, so this returns once the address is known rather
+/// than waiting for a process that is not meant to exit. A server that says
+/// nothing in time still runs — the caller is told the command started and no
+/// address was reported, which is the truth.
+#[tauri::command]
+pub async fn start_project(app: AppHandle, project_id: i64) -> Result<StartOutcome, IpcError> {
+    let db = app.state::<Db>();
+    let project = db
+        .with(|conn| projects::get(conn, project_id))?
+        .ok_or_else(|| IpcError::InvalidInput("That project is not registered.".into()))?;
+    let config = start_command(&db, project_id)?.ok_or_else(|| {
+        IpcError::InvalidInput(
+            "No start command is set for this project. Add one in Project Settings under \
+             Automation, and it will run from here."
+                .into(),
+        )
+    })?;
+    let command_text = config.command.clone().unwrap_or_default();
+
+    // Replacing a running server is the expected outcome of asking to start
+    // one, and leaving the old process holding the port would make the new one
+    // move or fail.
+    let processes = app.state::<Processes>();
+    if let Some(pid) = processes.kill_project_start(project_id) {
+        crate::logging::audit(
+            &db,
+            crate::store::logs::Level::Info,
+            "exec",
+            "previous start process killed",
+            Some(&serde_json::json!({ "projectId": project_id, "pid": pid }).to_string()),
+        );
+    }
+
+    let cwd = resolve_cwd(&project.root_path, &config.working_dir)?;
+    let env = parse_env(&config.env_json);
+    let running = exec::spawn(&exec::StageCommand {
+        command: &command_text,
+        shell: config.shell,
+        cwd: &cwd,
+        env: &env,
+    })
+    .map_err(|error| IpcError::InvalidInput(format!("Could not start the command: {error}")))?;
+    let pid = running.pid;
+    processes.track_start(project_id, pid);
+
+    crate::logging::audit(
+        &db,
+        crate::store::logs::Level::Info,
+        "exec",
+        "project started from the interface",
+        Some(
+            &serde_json::json!({
+                "projectId": project_id,
+                "pid": pid,
+                "command": command_text,
+            })
+            .to_string(),
+        ),
+    );
+
+    let url = watch_for_url(&app, project_id, running, &command_text).await;
+    Ok(StartOutcome {
+        url,
+        command: command_text,
+    })
+}
+
+/// Stop the project's running start process.
+#[tauri::command]
+pub fn stop_project(
+    project_id: i64,
+    db: State<'_, Db>,
+    processes: State<'_, Processes>,
+) -> Result<bool, IpcError> {
+    let Some(pid) = processes.kill_project_start(project_id) else {
+        return Ok(false);
+    };
+    crate::logging::audit(
+        &db,
+        crate::store::logs::Level::Info,
+        "exec",
+        "project stopped from the interface",
+        Some(&serde_json::json!({ "projectId": project_id, "pid": pid }).to_string()),
+    );
+    Ok(true)
+}
+
+/// How long to watch a starting server's output for the address it binds to.
+/// Long enough for a cold Next.js or Vite start, short enough that a server
+/// which never announces one does not hold the caller.
+const URL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Drive the spawned process until it reports an address, then leave it
+/// running. The output is read either way: a server whose stdout is never
+/// consumed can block once the pipe buffer fills.
+async fn watch_for_url(
+    app: &AppHandle,
+    project_id: i64,
+    running: exec::Running,
+    command_text: &str,
+) -> Option<String> {
+    let runs_dir = crate::platform::runs_dir(app).ok()?;
+    let log_path = runs_dir.join("start").join(format!("{project_id}.log"));
+
+    let found: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&found);
+    let emitter: exec::Emitter = Arc::new(move |lines: &[exec::OutputLine]| {
+        let Ok(mut slot) = seen.lock() else { return };
+        if slot.is_some() {
+            return;
+        }
+        let text: String = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(detected) = exec::detect_url::detect(&text) {
+            *slot = Some(detected.url);
+        }
+    });
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let driver = exec::drive(
+        running,
+        &log_path,
+        exec::StopWhen::Ready {
+            url: None,
+            bound: URL_WAIT,
+            grace: std::time::Duration::from_millis(1500),
+        },
+        URL_WAIT,
+        cancel.clone(),
+        emitter,
+    );
+
+    // `drive` returns once the grace period passes and the process is still
+    // alive, which is exactly when a dev server has printed its banner.
+    let outcome = driver.await.ok()?;
+    if let exec::Outcome::Exited(result) = &outcome {
+        // A start command that exits immediately did not start a server.
+        crate::logging::audit(
+            &app.state::<Db>(),
+            crate::store::logs::Level::Warn,
+            "exec",
+            "the start command exited instead of serving",
+            Some(
+                &serde_json::json!({
+                    "projectId": project_id,
+                    "command": command_text,
+                    "exit": format!("{:?}", result.exit),
+                })
+                .to_string(),
+            ),
+        );
+        app.state::<Processes>().kill_project_start(project_id);
+        return None;
+    }
+
+    let url = found.lock().ok().and_then(|slot| slot.clone())?;
+    save_detected_url(app, project_id, &url);
+    Some(url)
+}
+
+/// Record the address so the preview follows it, exactly as a run's START
+/// stage does.
+fn save_detected_url(app: &AppHandle, project_id: i64, url: &str) {
+    let db = app.state::<Db>();
+    let saved = db.with(|conn| {
+        let Some(project) = projects::get(conn, project_id)? else {
+            return Ok(false);
+        };
+        if project.app_url.as_deref() == Some(url) {
+            return Ok(false);
+        }
+        projects::update(
+            conn,
+            project.id,
+            &project.name,
+            Some(url),
+            &project.instructions,
+            project.discovery_enabled,
+        )?;
+        Ok(true)
+    });
+    if matches!(saved, Ok(true)) {
+        let _ = app.emit(
+            "project:app-url",
+            &serde_json::json!({ "projectId": project_id, "appUrl": url }),
+        );
+    }
+}
+
+/// The working directory must stay inside the project root (section 22).
+fn resolve_cwd(root_path: &str, working_dir: &str) -> Result<std::path::PathBuf, IpcError> {
+    let root = std::path::Path::new(root_path)
+        .canonicalize()
+        .map_err(|e| IpcError::InvalidInput(format!("The project root is unreadable: {e}")))?;
+    let trimmed = working_dir.trim().trim_start_matches(['/', '\\']);
+    let cwd = if trimmed.is_empty() || trimmed == "." {
+        root.clone()
+    } else {
+        root.join(trimmed)
+    };
+    let canonical = cwd.canonicalize().map_err(|e| {
+        IpcError::InvalidInput(format!("The working directory could not be resolved: {e}"))
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(IpcError::InvalidInput(
+            "The working directory is outside the project root.".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// `env_json` is a JSON object of string values; anything else is treated as
+/// empty rather than refusing to start over a config typo.
+fn parse_env(env_json: &str) -> Vec<(String, String)> {
+    serde_json::from_str::<std::collections::HashMap<String, String>>(env_json)
+        .map(|map| map.into_iter().collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_working_directory_outside_the_root_is_refused() {
+        let root = std::env::temp_dir().join("devassist-start-guard");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            resolve_cwd(&root.display().to_string(), "..").is_err(),
+            "must not escape the project root"
+        );
+    }
+
+    #[test]
+    fn the_root_itself_is_an_acceptable_working_directory() {
+        let root = std::env::temp_dir().join("devassist-start-root");
+        std::fs::create_dir_all(&root).unwrap();
+        for dir in ["", ".", "  "] {
+            assert!(
+                resolve_cwd(&root.display().to_string(), dir).is_ok(),
+                "{dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_env_is_empty_rather_than_fatal() {
+        // A config typo must not stop the app from starting.
+        assert!(parse_env("not json").is_empty());
+        assert!(parse_env("").is_empty());
+        assert_eq!(parse_env(r#"{"PORT":"4000"}"#).len(), 1);
+    }
+}
