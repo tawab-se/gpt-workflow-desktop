@@ -117,58 +117,11 @@ const BASIC_NUMERIC: NumericField[] = [
   },
 ];
 
-const ADVANCED_NUMERIC: NumericField[] = [
-  { key: "buildTimeoutSeconds", label: "Build timeout", hint: "", min: 5, max: 7200, unit: "s" },
-  { key: "startTimeoutSeconds", label: "Start timeout", hint: "", min: 5, max: 7200, unit: "s" },
-  { key: "testTimeoutSeconds", label: "Test timeout", hint: "", min: 5, max: 7200, unit: "s" },
-  {
-    key: "readinessTimeoutSeconds",
-    label: "Readiness timeout",
-    hint: "How long the start stage waits for the app URL to answer.",
-    min: 5,
-    max: 7200,
-    unit: "s",
-  },
-  {
-    key: "maxExcerptChars",
-    label: "Output excerpt ceiling",
-    hint: "The most build/test output sent to the model per repair.",
-    min: 1000,
-    max: 100_000,
-    unit: "chars",
-  },
-  { key: "maxContextFiles", label: "Maximum context files", hint: "", min: 1, max: 200 },
-  {
-    key: "maxContextTokens",
-    label: "Maximum context tokens",
-    hint: "The largest lever on spend — a rising number is a defect to investigate.",
-    min: 1000,
-    max: 200_000,
-  },
-  { key: "maxMapTokens", label: "Symbol map tokens", hint: "0 disables the outline.", min: 0, max: 20_000 },
-  { key: "maxSearchResults", label: "Maximum search results", hint: "", min: 1, max: 200 },
-  {
-    key: "discoveryTimeoutSeconds",
-    label: "Discovery timeout",
-    hint: "The engine is killed past this; selected context only.",
-    min: 1,
-    max: 120,
-    unit: "s",
-  },
-  {
-    key: "logRetentionDays",
-    label: "Log retention",
-    hint: "Older activity-log rows are pruned at startup.",
-    min: 0,
-    max: 3650,
-    unit: "days",
-  },
-  { key: "maxAgentRounds", label: "Maximum agent rounds", hint: "Provider rounds in one message or repair.", min: 1, max: 20 },
-  { key: "maxLocalToolCalls", label: "Maximum local tool calls", hint: "Combined project searches and reads.", min: 1, max: 50 },
-  { key: "maxWebSearchCalls", label: "Maximum web searches", hint: "Hosted searches per turn.", min: 0, max: 20 },
-  { key: "maxAgentToolTokens", label: "Agent tool-output tokens", hint: "Cumulative local retrieval output.", min: 1000, max: 100_000 },
-  { key: "maxFilesPerToolCall", label: "Files per read call", hint: "Maximum files in one read batch.", min: 1, max: 10 },
-];
+/** The numeric guards with an input in the interface. */
+const EDITABLE_NUMERIC: NumericField[] = BASIC_NUMERIC.filter(
+  (field) => field.key === "maxRepairAttempts",
+);
+
 
 export function AppSettingsWindow() {
   const section = useLayoutStore((s) => s.appSettings);
@@ -197,7 +150,6 @@ export function AppSettingsWindow() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [guards, setGuards] = useState<GuardSettings>(GUARD_DEFAULTS);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[] | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -217,7 +169,6 @@ export function AppSettingsWindow() {
       setStatus("");
       setAvailableModels(null);
       setModelsError(null);
-      setAdvancedOpen(false);
       setDiagnosticsOpen(false);
     }
   }, [open, settings]);
@@ -489,18 +440,8 @@ export function AppSettingsWindow() {
       {active === "limits" && (
         <>
           <p className="text-muted-foreground text-xs">
-            These limits keep automated repairs predictable and spending under your control.
+            These limits keep automated repairs predictable.
           </p>
-          <SettingsGroup title="Spending" description="DevAssist stops before exceeding either limit.">
-            {BASIC_NUMERIC.filter((field) => field.key !== "maxRepairAttempts").map((field) => (
-              <NumericRow
-                key={field.key}
-                field={field}
-                value={guards[field.key]}
-                onChange={(v) => setGuards({ ...guards, [field.key]: v })}
-              />
-            ))}
-          </SettingsGroup>
           <SettingsGroup title="Repairs" description="Control how many automatic fixes a failed run may try.">
             {BASIC_NUMERIC.filter((field) => field.key === "maxRepairAttempts").map((field) => (
               <NumericRow
@@ -527,26 +468,6 @@ export function AppSettingsWindow() {
               onChange={(v) => setGuards({ ...guards, stopOnRepeatedError: v })}
             />
           </SettingsGroup>
-
-          <Disclosure
-            open={advancedOpen}
-            onToggle={() => setAdvancedOpen((value) => !value)}
-            label="Advanced safeguards"
-            description="Timeouts, context, retrieval, and log retention."
-          />
-
-          {advancedOpen && (
-            <SettingsGroup title="Advanced safeguards">
-              {ADVANCED_NUMERIC.map((field) => (
-                <NumericRow
-                  key={field.key}
-                  field={field}
-                  value={guards[field.key]}
-                  onChange={(v) => setGuards({ ...guards, [field.key]: v })}
-                />
-              ))}
-            </SettingsGroup>
-          )}
         </>
       )}
 
@@ -721,9 +642,17 @@ function formatDefault(value: number, field: NumericField): string {
   return field.unit === "USD" ? `$${value.toFixed(2)}` : value.toLocaleString();
 }
 
-/** Mirrors the backend's `validate` ranges so Save says why before a round trip. */
+/**
+ * Mirrors the backend's `validate` ranges so Save says why before a round trip.
+ *
+ * Only the fields the interface still shows. The budgets and the advanced
+ * safeguards are code-level defaults with no input to correct them, so
+ * reporting one here would disable Save with no way out. The backend validates
+ * every guard regardless, which is where an out-of-range stored value is
+ * caught.
+ */
 function validateGuards(g: GuardSettings): string | null {
-  for (const field of [...BASIC_NUMERIC, ...ADVANCED_NUMERIC]) {
+  for (const field of EDITABLE_NUMERIC) {
     const v = g[field.key];
     if (!Number.isFinite(v)) return `${field.label} needs a number.`;
     if (v < field.min || v > field.max) {
