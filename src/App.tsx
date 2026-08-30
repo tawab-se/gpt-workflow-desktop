@@ -51,7 +51,7 @@ function App() {
       <div className="bg-background grid h-full place-items-center px-6">
         <div className="max-w-md space-y-3 text-center">
           <p className="text-foreground font-medium">
-            DevLoop could not start cleanly
+            DevAssist could not start cleanly
           </p>
           <p className="text-muted-foreground text-ui">{error}</p>
           <Button size="sm" onClick={() => void load()}>

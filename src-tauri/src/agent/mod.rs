@@ -61,9 +61,12 @@ pub enum AgentTurnOutcome {
     /// A terminal round produced exactly one `propose_changeset` call.
     Proposed { changeset_call: ToolCall },
     /// A safe ceiling was reached; `final_message` is the finalization prose.
+    /// `changeset_call` carries any draft the turn had already built, so
+    /// stopping at a ceiling does not throw the work away.
     LimitReached {
         kind: AgentLimitKind,
         final_message: String,
+        changeset_call: Option<ToolCall>,
     },
     /// The provider call failed before a terminal outcome.
     ProviderFailed(crate::model::ModelError),

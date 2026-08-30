@@ -100,7 +100,7 @@ async fn run_loop(ctx: RunContext, from: Stage, mut last_signature: Option<Failu
         let attempt = current_attempt(ctx);
         match stages::run_from(ctx, from, attempt).await {
             Ok(ran) => {
-                let message = if ran == 0 {
+                let mut message = if ran == 0 {
                     "Applied. No build, start, or test command is configured, so nothing was run."
                         .to_owned()
                 } else {
@@ -109,6 +109,14 @@ async fn run_loop(ctx: RunContext, from: Stage, mut last_signature: Option<Failu
                         if attempt == 1 { "" } else { "s" }
                     )
                 };
+                // The app URL is re-read here rather than taken from `ctx`,
+                // which holds the project as it was before the start stage
+                // detected the address the server actually bound to.
+                if let Some(url) = running_app_url(ctx) {
+                    message.push_str(&format!(
+                        " The app is running at {url} — open the preview to see it."
+                    ));
+                }
                 finish_run(ctx, RunStatus::Succeeded, message, "ok");
                 return;
             }
@@ -367,4 +375,24 @@ fn last_fail(ctx: &RunContext) -> Option<stages::StageFail> {
         excerpt,
         reason,
     })
+}
+
+/// The address of this project's app, but only while its START process is
+/// still tracked as running.
+///
+/// The project row is re-read because `ctx.project` is a snapshot taken before
+/// the run began, and the START stage may have just written a newly detected
+/// URL to it. Gating on a live START keeps the message honest: a run with no
+/// start command, or one whose server exited, says nothing about a preview.
+fn running_app_url(ctx: &RunContext) -> Option<String> {
+    if !ctx.processes().has_start(ctx.project.id) {
+        return None;
+    }
+    let db = ctx.db();
+    db.with(|conn| crate::store::projects::get(conn, ctx.project.id))
+        .ok()
+        .flatten()
+        .and_then(|p| p.app_url)
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
 }

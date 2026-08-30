@@ -16,7 +16,12 @@ use super::StoreError;
 pub struct Usage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    /// Prompt tokens served from a cache read, billed at a discount. A subset
+    /// of `prompt_tokens`, disjoint from `cache_write_tokens`.
     pub cached_tokens: i64,
+    /// Prompt tokens written to a cache, billed at a premium. Also a subset of
+    /// `prompt_tokens`.
+    pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
 }
 
@@ -33,8 +38,8 @@ pub fn record(
     conn.execute(
         "INSERT INTO usage_events
             (conversation_id, run_id, provider, model, prompt_tokens, completion_tokens,
-             cached_tokens, reasoning_tokens, cost_usd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             cached_tokens, cache_write_tokens, reasoning_tokens, cost_usd)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             conversation_id,
             run_id,
@@ -43,6 +48,7 @@ pub fn record(
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.cached_tokens,
+            usage.cache_write_tokens,
             usage.reasoning_tokens,
             cost_usd,
         ],

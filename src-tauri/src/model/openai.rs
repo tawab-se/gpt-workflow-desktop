@@ -236,6 +236,8 @@ async fn consume_stream(
                     .prompt_tokens_details
                     .and_then(|d| d.cached_tokens)
                     .unwrap_or(0),
+                // OpenAI caches automatically and bills no write premium.
+                cache_write_tokens: 0,
                 reasoning_tokens: u
                     .completion_tokens_details
                     .and_then(|d| d.reasoning_tokens)

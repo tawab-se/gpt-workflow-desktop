@@ -51,7 +51,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming 
           <span className="bg-primary/15 text-primary grid size-5 place-items-center rounded-md">
             <Sparkles className="size-3" strokeWidth={1.5} />
           </span>
-          DevLoop agent
+          DevAssist agent
           {isStreaming && <span className="bg-primary size-1.5 animate-pulse rounded-full" />}
           {!isStreaming && message.deliveryStatus === "failed" && (
             <span className="text-destructive">Failed</span>

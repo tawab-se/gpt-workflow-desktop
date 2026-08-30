@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod logging;
 pub mod model;
 pub mod platform;
+pub mod preview;
 pub mod projects;
 pub mod runner;
 pub mod secrets;
@@ -110,6 +111,7 @@ pub fn run() {
             app.manage(ActiveRuns::default());
             app.manage(RunControl::default());
             app.manage(Processes::default());
+            app.manage(preview::PreviewServers::default());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -142,6 +144,10 @@ pub fn run() {
             ipc::logs::get_logs,
             ipc::logs::export_logs,
             ipc::open::open_app_url,
+            ipc::open::check_app_url,
+            ipc::open::check_app_framing,
+            ipc::preview::start_preview_server,
+            ipc::preview::stop_preview_server,
             ipc::secrets::set_api_key,
             ipc::secrets::has_api_key,
             ipc::secrets::clear_api_key,

@@ -24,6 +24,8 @@ export interface UiSettings {
   panelTab: string;
   railWidth: number;
   panelWidth: number;
+  canvasOpen: boolean;
+  canvasWidth: number;
 }
 
 /** Mirrors src-tauri/src/store/settings.rs::Settings, which serialises camelCase. */
@@ -64,7 +66,7 @@ export interface Settings {
   guards: GuardSettings;
 }
 
-export type ProviderId = "openai" | "anthropic" | "custom";
+export type ProviderId = "openai" | "anthropic";
 
 /** Mirrors src-tauri/src/store/logs.rs::LogRow. */
 export interface LogRow {
@@ -175,6 +177,50 @@ export async function exportLogs(filter: LogFilter): Promise<string | null> {
 
 export async function openAppUrl(url: string): Promise<void> {
   await invoke("open_app_url", { url });
+}
+
+/**
+ * Whether the project's app URL answers right now. A cross-origin iframe
+ * cannot report this — it fires `load` even for a 404 — so the check is made
+ * in Rust and the canvas reads the result.
+ */
+export async function checkAppUrl(url: string): Promise<boolean> {
+  return await invoke<boolean>("check_app_url", { url });
+}
+
+/** Mirrors src-tauri/src/ipc/open.rs::Framing. */
+export interface Framing {
+  allowed: boolean;
+  /** The header that refused, so the pane can say why it shows no page. */
+  refusedBy: string | null;
+}
+
+/**
+ * Whether the server allows the preview to frame it. A page that refuses
+ * renders as a blank rectangle with no error the app can see, so the headers
+ * are read before the frame is mounted.
+ */
+export async function checkAppFraming(url: string): Promise<Framing> {
+  return await invoke<Framing>("check_app_framing", { url });
+}
+
+/** Mirrors src-tauri/src/ipc/preview.rs::StaticPreview. */
+export interface StaticPreview {
+  url: string | null;
+  reason: string | null;
+}
+
+/**
+ * Serve a project that has no dev server of its own — a hand-written HTML and
+ * CSS project has no start command and never announces an address.
+ */
+export async function startPreviewServer(projectId: number): Promise<StaticPreview> {
+  return await invoke<StaticPreview>("start_preview_server", { projectId });
+}
+
+/** Stop serving it, so its files are not reachable after the pane closes. */
+export async function stopPreviewServer(projectId: number): Promise<void> {
+  await invoke("stop_preview_server", { projectId });
 }
 
 // Secrets: the key value crosses this boundary once, inbound, and never returns.
@@ -421,7 +467,10 @@ export interface ProjectFileEntry {
 export interface MessageUsage {
   promptTokens: number;
   completionTokens: number;
+  /** Served from a cache read, billed at a discount. A subset of `promptTokens`. */
   cachedTokens: number;
+  /** Written to a cache, billed at a premium. Also a subset of `promptTokens`. */
+  cacheWriteTokens: number;
   reasoningTokens: number;
 }
 
@@ -1120,4 +1169,16 @@ export function onRunComplete(
   handler: (event: RunCompleteEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<RunCompleteEvent>("run:complete", (e) => handler(e.payload));
+}
+
+/** A start command announced the address it bound to, and it was saved. */
+export interface AppUrlEvent {
+  projectId: number;
+  appUrl: string;
+}
+
+export function onAppUrlDetected(
+  handler: (event: AppUrlEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AppUrlEvent>("project:app-url", (e) => handler(e.payload));
 }

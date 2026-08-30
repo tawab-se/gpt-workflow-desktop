@@ -42,6 +42,15 @@ export const RAIL_WIDTH_MAX = 360;
 export const PANEL_WIDTH_DEFAULT = 620;
 export const PANEL_WIDTH_MIN = 280;
 export const PANEL_WIDTH_MAX = 1100;
+export const CANVAS_WIDTH_DEFAULT = 720;
+export const CANVAS_WIDTH_MIN = 360;
+export const CANVAS_WIDTH_MAX = 1600;
+/**
+ * How often the preview re-checks that its server is still up. A stopped dev
+ * server otherwise leaves the last painted page on screen indefinitely. The
+ * check is a TCP connect, so this costs the server nothing.
+ */
+export const PREVIEW_POLL_MS = 5000;
 export const RAIL_COLLAPSED_WIDTH = 48;
 export const CENTRE_WIDTH_MIN = 320;
 // Expanding the inspector widens it within the split (the centre chat column

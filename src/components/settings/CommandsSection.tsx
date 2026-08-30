@@ -4,16 +4,8 @@ import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { ProjectCommand, ProjectShell, ProjectStage } from "@/lib/ipc";
-import { SHELLS } from "@/lib/ipc";
+import type { ProjectCommand, ProjectStage } from "@/lib/ipc";
 
 export const STAGE_LABELS: Record<ProjectStage, string> = {
   build: "Build",
@@ -23,8 +15,12 @@ export const STAGE_LABELS: Record<ProjectStage, string> = {
 
 /**
  * One stage's command row (AGENTS.md section 7): the opaque command string,
- * shell, working directory, timeout, readiness for `start`, and env vars.
- * Nothing here runs anything — the Runner reads the saved rows.
+ * whether the stage is enabled, and the readiness fields for `start`.
+ *
+ * The working directory, shell, and timeout are no longer edited here, and
+ * environment variables moved to a single project-wide list, since a `.env`
+ * belongs to the project rather than to one command. Nothing here runs
+ * anything — the Runner reads the saved rows.
  */
 export function CommandSection({
   stage,
@@ -41,10 +37,13 @@ export function CommandSection({
   errors?: string[];
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const hasAdvanced = stage === "start";
 
+  // Reveal the readiness fields when one of them is what failed. Errors show
+  // outside the panel too, so this only matters where the panel exists.
   useEffect(() => {
-    if (errors.length > 0) setAdvancedOpen(true);
-  }, [errors]);
+    if (errors.length > 0 && hasAdvanced) setAdvancedOpen(true);
+  }, [errors, hasAdvanced]);
 
   return (
     <div className="border-border space-y-2.5 rounded-md border p-3">
@@ -69,58 +68,25 @@ export function CommandSection({
         aria-invalid={errors.length > 0}
       />
 
-      <button
-        type="button"
-        onClick={() => setAdvancedOpen((value) => !value)}
-        className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs"
-        aria-expanded={advancedOpen}
-      >
-        <ChevronRight
-          className={`size-3.5 transition-transform ${advancedOpen ? "rotate-90" : ""}`}
-          strokeWidth={1.5}
-        />
-        Advanced
-      </button>
+      {/* Only `start` still has advanced fields, so build and test would
+          otherwise open an empty panel. Errors force it open for any stage. */}
+      {hasAdvanced && (
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((value) => !value)}
+          className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs"
+          aria-expanded={advancedOpen}
+        >
+          <ChevronRight
+            className={`size-3.5 transition-transform ${advancedOpen ? "rotate-90" : ""}`}
+            strokeWidth={1.5}
+          />
+          Advanced
+        </button>
+      )}
 
-      {advancedOpen && (
+      {advancedOpen && hasAdvanced && (
         <div className="border-border space-y-2.5 border-t pt-2.5">
-          <div className="grid grid-cols-3 gap-2">
-            <div className="space-y-1">
-              <Label className="text-xs">Working directory</Label>
-              <Input
-                value={command.workingDir}
-                onChange={(e) => onChange({ workingDir: e.target.value })}
-                className="font-mono text-[12px]"
-                aria-invalid={errors.some((error) => error.includes("working directory"))}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">Shell</Label>
-              <Select value={command.shell} onValueChange={(shell) => onChange({ shell: shell as ProjectShell })}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SHELLS.map((shell) => (
-                    <SelectItem key={shell} value={shell}>
-                      {shell}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">Timeout (s)</Label>
-              <Input
-                type="number"
-                min={1}
-                value={command.timeoutSeconds}
-                onChange={(e) => onChange({ timeoutSeconds: Number(e.target.value) || 1 })}
-                aria-invalid={errors.some((error) => error.includes("timeout"))}
-              />
-            </div>
-          </div>
-
           {stage === "start" && (
             <div className="grid grid-cols-[1fr_9rem] gap-2">
               <div className="space-y-1">
@@ -149,13 +115,13 @@ export function CommandSection({
             </div>
           )}
 
-          <EnvVarsEditor envJson={command.envJson} onChange={(envJson) => onChange({ envJson })} />
-          {errors.length > 0 && (
-            <ul role="alert" className="text-destructive list-disc space-y-1 pl-5 text-xs">
-              {errors.map((error) => <li key={error}>{error}</li>)}
-            </ul>
-          )}
         </div>
+      )}
+
+      {errors.length > 0 && (
+        <ul role="alert" className="text-destructive list-disc space-y-1 pl-5 text-xs">
+          {errors.map((error) => <li key={error}>{error}</li>)}
+        </ul>
       )}
     </div>
   );
@@ -165,8 +131,14 @@ export function CommandSection({
  * Key/value rows over `env_json`. Rows are the editing surface; the flat
  * string object is what round-trips to the backend, which validates it as
  * exactly that in `update_project_commands`.
+ *
+ * One editor for the project, not one per stage. A `.env` belongs to the
+ * project rather than to a single command, and the same variables are what
+ * build, start, and test all need. The value is still stored on each command
+ * row, because that is the shape the backend and the Runner already read; the
+ * caller writes the same string to all three.
  */
-function EnvVarsEditor({
+export function EnvVarsEditor({
   envJson,
   onChange,
 }: {

@@ -42,12 +42,19 @@ pub const DEFAULT_PROVIDER: &str = "openai";
 pub const DEFAULT_PROVIDER_BASE_URL: &str = "https://api.openai.com/v1";
 pub const OPENAI_PROVIDER_ACCOUNT: &str = "openai";
 pub const ANTHROPIC_PROVIDER_ACCOUNT: &str = "anthropic";
-pub const CUSTOM_PROVIDER_ACCOUNT: &str = "custom";
-pub const PROVIDERS: [&str; 3] = [
-    OPENAI_PROVIDER_ACCOUNT,
-    ANTHROPIC_PROVIDER_ACCOUNT,
-    CUSTOM_PROVIDER_ACCOUNT,
-];
+pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+pub const PROVIDERS: [&str; 2] = [OPENAI_PROVIDER_ACCOUNT, ANTHROPIC_PROVIDER_ACCOUNT];
+
+/// The endpoint for a provider. The base URL is not a user setting: both
+/// providers publish one address, so it is derived rather than typed and
+/// stored.
+pub fn provider_base_url(provider: &str) -> &'static str {
+    if provider == ANTHROPIC_PROVIDER_ACCOUNT {
+        ANTHROPIC_BASE_URL
+    } else {
+        DEFAULT_PROVIDER_BASE_URL
+    }
+}
 
 /// Chrome geometry for the section 20 layout, in CSS pixels.
 ///
@@ -58,13 +65,16 @@ pub const PROVIDERS: [&str; 3] = [
 pub const RAIL_WIDTH_DEFAULT: i64 = 288;
 pub const RAIL_WIDTH_MIN: i64 = 180;
 pub const RAIL_WIDTH_MAX: i64 = 360;
-pub const PANEL_WIDTH_DEFAULT: i64 = 480;
+pub const PANEL_WIDTH_DEFAULT: i64 = 620;
 pub const PANEL_WIDTH_MIN: i64 = 280;
-pub const PANEL_WIDTH_MAX: i64 = 720;
+pub const PANEL_WIDTH_MAX: i64 = 1100;
+pub const CANVAS_WIDTH_DEFAULT: i64 = 720;
+pub const CANVAS_WIDTH_MIN: i64 = 360;
+pub const CANVAS_WIDTH_MAX: i64 = 1600;
 
 /// The side panel tabs of section 20, in order. Also the accepted values of
 /// the persisted `ui_panel_tab` setting.
-pub const PANEL_TABS: [&str; 4] = ["activity", "diff", "runs", "logs"];
+pub const PANEL_TABS: [&str; 5] = ["activity", "diff", "usage", "runs", "logs"];
 
 /// Ceiling on how many activity-log rows one `get_logs` call may return.
 /// Section 13's spirit: never hand the UI an unbounded result set.

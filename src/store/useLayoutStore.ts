@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import {
+  CANVAS_WIDTH_DEFAULT,
   LAYOUT_PERSIST_DEBOUNCE_MS,
   PANEL_WIDTH_DEFAULT,
   RAIL_WIDTH_DEFAULT,
@@ -58,6 +59,9 @@ interface LayoutState {
   panelTab: PanelTab;
   railWidth: number;
   panelWidth: number;
+  /** The live preview of the running project, beside the chat. */
+  canvasOpen: boolean;
+  canvasWidth: number;
   /** App Settings window: null means closed. */
   appSettings: AppSettingsSection | null;
   /** Project Settings window: null means closed. */
@@ -72,6 +76,9 @@ interface LayoutState {
   /** Select a tool and guarantee that the inspector is visible. */
   openInspector: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
+  toggleCanvas: () => void;
+  closeCanvas: () => void;
+  setCanvasWidth: (width: number) => void;
   openAppSettings: (section?: AppSettingsSection) => void;
   closeAppSettings: () => void;
   openProjectSettings: (
@@ -105,6 +112,8 @@ function snapshot(state: LayoutState): UiSettings {
     panelTab: state.panelTab,
     railWidth: state.railWidth,
     panelWidth: state.panelWidth,
+    canvasOpen: state.canvasOpen,
+    canvasWidth: state.canvasWidth,
   };
 }
 
@@ -122,6 +131,8 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
     panelTab: PANEL_TABS[0],
     railWidth: RAIL_WIDTH_DEFAULT,
     panelWidth: PANEL_WIDTH_DEFAULT,
+    canvasOpen: false,
+    canvasWidth: CANVAS_WIDTH_DEFAULT,
     appSettings: null,
     projectSettings: null,
 
@@ -134,13 +145,17 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
         panelTab: isAvailablePanelTab(ui.panelTab) ? ui.panelTab : PANEL_TABS[0],
         railWidth: ui.railWidth,
         panelWidth: ui.panelWidth,
+        canvasOpen: ui.canvasOpen,
+        canvasWidth: ui.canvasWidth,
       }),
 
     toggleRail: () => update({ railCollapsed: !get().railCollapsed }),
     togglePanel: () => {
       const panelOpen = !get().panelOpen;
       set({ inspectorExpanded: false });
-      update({ panelOpen });
+      // The inspector and the canvas cannot both sit beside the chat without
+      // pushing it under its minimum width, so opening one closes the other.
+      update(panelOpen ? { panelOpen, canvasOpen: false } : { panelOpen });
     },
     toggleInspectorExpanded: () => {
       if (!get().panelOpen) update({ panelOpen: true });
@@ -157,12 +172,27 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
       update({
         panelTab: isAvailablePanelTab(panelTab) ? panelTab : PANEL_TABS[0],
         panelOpen: true,
+        canvasOpen: false,
       });
     },
 
     setWidths: (railWidth, panelWidth) => {
       if (railWidth === get().railWidth && panelWidth === get().panelWidth) return;
       update({ railWidth, panelWidth });
+    },
+
+    toggleCanvas: () => {
+      const canvasOpen = !get().canvasOpen;
+      // The window's 900 px minimum cannot hold the rail, chat, inspector and
+      // canvas at once. Opening the canvas closes the inspector so the chat
+      // keeps its width; closing it leaves the inspector as the user left it.
+      if (canvasOpen) set({ inspectorExpanded: false });
+      update(canvasOpen ? { canvasOpen, panelOpen: false } : { canvasOpen });
+    },
+    closeCanvas: () => update({ canvasOpen: false }),
+    setCanvasWidth: (canvasWidth) => {
+      if (canvasWidth === get().canvasWidth) return;
+      update({ canvasWidth });
     },
 
     openAppSettings: (section = "provider") => set({ appSettings: section, projectSettings: null }),

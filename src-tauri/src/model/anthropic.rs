@@ -49,9 +49,9 @@ impl AnthropicProvider {
         let body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
-            "system": req.system,
-            "messages": req.messages,
-            "tools": req.tools,
+            "system": cached_system(&req.system),
+            "messages": cached_messages(&req.messages),
+            "tools": cached_tools(&req.tools),
             "tool_choice": req.tool_choice,
             "stream": true,
         });
@@ -157,6 +157,114 @@ pub struct AnthropicRequest {
     pub max_tokens: i64,
 }
 
+/// Prompt-cache breakpoints.
+///
+/// The Messages API matches an exact byte prefix in `tools` -> `system` ->
+/// `messages` order and allows at most four `cache_control` markers per
+/// request. An agent turn re-sends the whole accumulated transcript on every
+/// round, so without markers round 16 pays full input price for everything
+/// rounds 1..15 produced. Two markers pin the static head (the tool schemas
+/// and the system prompt) and two roll along the tail, which is what makes a
+/// long turn affordable: each round reads the prefix the previous round wrote.
+///
+/// A write costs 1.25x base input and a read 0.1x, so a single-round turn
+/// pays a small premium. Turns here run seven to sixteen rounds, which clears
+/// the two-request break-even comfortably.
+const MAX_ROLLING_BREAKPOINTS: usize = 2;
+
+/// Content-block types a `cache_control` marker may sit on. `thinking` blocks
+/// are not eligible, so a marker aimed at an assistant turn has to walk back
+/// past them to the nearest block that is.
+const CACHEABLE_BLOCKS: [&str; 5] = ["text", "image", "tool_use", "tool_result", "document"];
+
+fn ephemeral() -> Value {
+    // The default five-minute TTL, not `1h`: rounds start seconds apart, and
+    // every read refreshes the timer, so the cheaper write premium is the
+    // right one. A one-hour entry would double the write cost to buy a window
+    // this loop never uses.
+    json!({"type": "ephemeral"})
+}
+
+/// Renders the system prompt as a single cached text block. `tools` render
+/// ahead of `system`, so this one marker covers both.
+fn cached_system(system: &str) -> Value {
+    if system.is_empty() {
+        return json!([]);
+    }
+    json!([{"type": "text", "text": system, "cache_control": ephemeral()}])
+}
+
+/// Marks the last *client-defined* tool.
+///
+/// Server tools carry a `type` and are appended after the client tools, and
+/// the web-search tool's `max_uses` counts down as the turn spends its search
+/// budget. Marking the last untyped tool therefore leaves that volatile
+/// definition outside the cached prefix: the large, stable schema block still
+/// gets a read point even on a turn that searches the web.
+fn cached_tools(tools: &[Value]) -> Vec<Value> {
+    let mut out = tools.to_vec();
+    if let Some(tool) = out
+        .iter_mut()
+        .rev()
+        .find(|tool| tool.get("type").is_none())
+        .and_then(Value::as_object_mut)
+    {
+        tool.insert("cache_control".into(), ephemeral());
+    }
+    out
+}
+
+/// Puts a rolling marker on each of the last two markable turns.
+///
+/// The older marker is the read point for the current request; the newer one
+/// writes the round that was just appended. Keeping two means a retried or
+/// rewritten final turn still leaves a valid read point behind it.
+fn cached_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    let mut marked = 0;
+    for message in out.iter_mut().rev() {
+        if marked == MAX_ROLLING_BREAKPOINTS {
+            break;
+        }
+        if mark_last_block(message) {
+            marked += 1;
+        }
+    }
+    out
+}
+
+/// Marks the last cacheable content block of one message, promoting string
+/// content to a text block so it can carry the marker. Returns whether a
+/// marker was placed.
+fn mark_last_block(message: &mut Value) -> bool {
+    let Some(content) = message.get_mut("content") else {
+        return false;
+    };
+    if let Some(text) = content.as_str() {
+        if text.is_empty() {
+            return false;
+        }
+        *content = json!([{"type": "text", "text": text, "cache_control": ephemeral()}]);
+        return true;
+    }
+    let Some(blocks) = content.as_array_mut() else {
+        return false;
+    };
+    for block in blocks.iter_mut().rev() {
+        let is_cacheable = block
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| CACHEABLE_BLOCKS.contains(&kind));
+        if is_cacheable {
+            if let Some(object) = block.as_object_mut() {
+                object.insert("cache_control".into(), ephemeral());
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AnthropicCompletion {
     pub output: Vec<Value>,
@@ -197,19 +305,27 @@ async fn consume_stream(
         {
             "message_start" => {
                 let usage = value.pointer("/message/usage").unwrap_or(&Value::Null);
-                completed.usage.prompt_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let cache_read = usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let cache_created = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                completed.usage.cached_tokens = cache_read + cache_created;
+                let field = |name: &str| {
+                    usage
+                        .get(name)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0)
+                };
+                // Anthropic reports `input_tokens` as the *uncached remainder*
+                // only, so the prompt total has to be reassembled from all
+                // three counters. The Cost layer's contract — shared with the
+                // OpenAI transports — is that `prompt_tokens` is the whole
+                // prompt and `cached_tokens` is a subset of it, so reads and
+                // writes cannot both be folded into `cached_tokens`: only a
+                // read earns the discounted rate, and a total that omitted the
+                // cached tokens would under-report the turn by roughly the
+                // cache hit rate and defeat the run budget guard.
+                let cache_read = field("cache_read_input_tokens");
+                let cache_written = field("cache_creation_input_tokens");
+                completed.usage.prompt_tokens = field("input_tokens") + cache_read + cache_written;
+                completed.usage.cached_tokens = cache_read;
+                completed.usage.cache_write_tokens = cache_written;
             }
             "content_block_start" => {
                 let index = value.get("index").and_then(Value::as_i64).unwrap_or(0);
@@ -429,4 +545,91 @@ fn provider_error(status: reqwest::StatusCode, body: &str) -> ModelError {
             }
         });
     ModelError::Provider(super::bounded_error(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker_count(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                let here = usize::from(map.contains_key("cache_control"));
+                here + map.values().map(marker_count).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(marker_count).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn system_renders_as_one_cached_text_block() {
+        let system = cached_system("core contract");
+        assert_eq!(system[0]["type"], "text");
+        assert_eq!(system[0]["text"], "core contract");
+        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+        assert!(cached_system("").as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tools_marker_lands_before_the_volatile_server_tool() {
+        // `max_uses` counts down as the turn spends its search budget, so a
+        // marker on the web-search tool would write an entry no later round
+        // can read.
+        let tools = vec![
+            json!({"name":"read_project_files","input_schema":{}}),
+            json!({"name":"create_file","input_schema":{}}),
+            json!({"type":"web_search_20260318","name":"web_search","max_uses":3}),
+        ];
+        let cached = cached_tools(&tools);
+        assert!(cached[0].get("cache_control").is_none());
+        assert_eq!(cached[1]["cache_control"]["type"], "ephemeral");
+        assert!(cached[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn rolling_markers_cover_the_last_two_turns_only() {
+        let messages = vec![
+            json!({"role":"user","content":"first"}),
+            json!({"role":"assistant","content":[{"type":"text","text":"second"}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"third"}]}),
+        ];
+        let cached = cached_messages(&messages);
+        assert!(marker_count(&cached[0]) == 0, "oldest turn stays unmarked");
+        assert_eq!(cached[1]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(cached[2]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn string_content_is_promoted_so_it_can_carry_a_marker() {
+        let cached = cached_messages(&[json!({"role":"user","content":"continue"})]);
+        assert_eq!(cached[0]["content"][0]["type"], "text");
+        assert_eq!(cached[0]["content"][0]["text"], "continue");
+        assert_eq!(cached[0]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn marker_walks_back_past_ineligible_thinking_blocks() {
+        let messages = vec![json!({"role":"assistant","content":[
+            {"type":"text","text":"plan"},
+            {"type":"thinking","thinking":"..."}
+        ]})];
+        let cached = cached_messages(&messages);
+        assert_eq!(cached[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert!(cached[0]["content"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn a_full_request_stays_within_the_four_breakpoint_ceiling() {
+        let tools: Vec<Value> = (0..14)
+            .map(|i| json!({"name":format!("tool_{i}"),"input_schema":{}}))
+            .collect();
+        let messages: Vec<Value> = (0..16)
+            .map(|i| json!({"role":"user","content":[{"type":"text","text":format!("round {i}")}]}))
+            .collect();
+        let total = marker_count(&json!(cached_tools(&tools)))
+            + marker_count(&cached_system("core"))
+            + marker_count(&json!(cached_messages(&messages)));
+        assert!(total <= 4, "{total} breakpoints exceeds the API ceiling of 4");
+    }
 }

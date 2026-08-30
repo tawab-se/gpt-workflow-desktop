@@ -142,17 +142,30 @@ fn strip_date_suffix(model: &str) -> Option<&str> {
     }
 }
 
+/// What a cache write costs relative to the base input rate. Anthropic bills
+/// a five-minute `ephemeral` write at 1.25× input; the read discount is
+/// already carried by `cached_input_per_token`. The price table has no column
+/// for this because it is a property of the caching feature rather than of a
+/// model, and a provider that does not charge for writes reports no write
+/// tokens, which zeroes the term.
+const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
+
 /// G3: `prompt × input + cached × (cached_input − input) + completion ×
 /// output` when the table has a cached rate; all prompt tokens at the input
 /// rate otherwise. Reported tokens only — never an estimate (section 17).
 pub fn cost_usd(usage: &Usage, price: &Price) -> f64 {
     let prompt = usage.prompt_tokens.max(0) as f64;
     let cached = usage.cached_tokens.max(0).min(usage.prompt_tokens.max(0)) as f64;
+    let written = usage
+        .cache_write_tokens
+        .max(0)
+        .min(usage.prompt_tokens.max(0)) as f64;
     let completion = usage.completion_tokens.max(0) as f64;
     let mut cost = prompt * price.input_per_token + completion * price.output_per_token;
     if let Some(cached_rate) = price.cached_input_per_token {
         cost += cached * (cached_rate - price.input_per_token);
     }
+    cost += written * (CACHE_WRITE_MULTIPLIER - 1.0) * price.input_per_token;
     cost.max(0.0)
 }
 
@@ -186,4 +199,50 @@ pub fn estimate_prompt_tokens(req: &crate::model::ChatRequest) -> i64 {
         chars += message.content.to_string().chars().count();
     }
     (chars as i64 / 4).max(1) + req.user_images.len() as i64 * ESTIMATED_TOKENS_PER_IMAGE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SONNET: Price = Price {
+        input_per_token: 2e-6,
+        cached_input_per_token: Some(2e-7),
+        output_per_token: 1e-5,
+    };
+
+    fn usage(prompt: i64, cached: i64, written: i64, completion: i64) -> Usage {
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: cached,
+            cache_write_tokens: written,
+            reasoning_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn a_read_is_discounted_and_a_write_carries_its_premium() {
+        // 10k prompt: 8k read back, 1k freshly written, 1k at full price.
+        let cost = cost_usd(&usage(10_000, 8_000, 1_000, 0), &SONNET);
+        let expected = 1_000.0 * 2e-6                     // uncached remainder
+            + 8_000.0 * 2e-7                              // read at 0.1x
+            + 1_000.0 * 2e-6 * CACHE_WRITE_MULTIPLIER;    // write at 1.25x
+        assert!((cost - expected).abs() < 1e-12, "{cost} != {expected}");
+    }
+
+    #[test]
+    fn an_uncached_call_is_unaffected_by_the_write_term() {
+        let cost = cost_usd(&usage(10_000, 0, 0, 500), &SONNET);
+        assert!((cost - (10_000.0 * 2e-6 + 500.0 * 1e-5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn caching_a_repeated_prefix_costs_less_than_resending_it() {
+        // The whole point of the change: round two of a turn re-sends the same
+        // 30k prefix. Uncached it is billed in full; cached it is a read.
+        let uncached = cost_usd(&usage(30_000, 0, 0, 100), &SONNET);
+        let cached = cost_usd(&usage(30_000, 29_000, 1_000, 100), &SONNET);
+        assert!(cached < uncached * 0.25, "cached {cached} vs uncached {uncached}");
+    }
 }

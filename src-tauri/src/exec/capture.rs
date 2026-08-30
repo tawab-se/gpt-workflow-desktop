@@ -264,3 +264,78 @@ fn flush_batch(batch: &mut Vec<OutputLine>, emit: &Emitter) {
     emit(batch);
     batch.clear();
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::exec::spawn::{spawn, StageCommand};
+    use crate::store::projects::Shell;
+
+    /// The claim the START stage's URL watch rests on.
+    ///
+    /// Readiness without a configured URL is a short grace period, and a dev
+    /// server that compiles before it announces — Create React App, `ng serve`,
+    /// Next.js on a cold start — prints its address seconds later. That address
+    /// is only reachable if the detached task keeps feeding the emitter, so
+    /// this drives a command that prints after readiness and checks the line
+    /// arrives.
+    #[tokio::test]
+    async fn output_after_readiness_still_reaches_the_emitter() {
+        let dir = std::env::temp_dir().join(format!("devloop-late-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let running = spawn(&StageCommand {
+            command: "echo compiling; sleep 1; echo '  Local:   http://localhost:4173/'",
+            shell: Shell::Sh,
+            cwd: &dir,
+            env: &[],
+        })
+        .expect("spawn");
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emit: Emitter = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |lines: &[OutputLine]| {
+                let mut seen = seen.lock().expect("not poisoned");
+                seen.extend(lines.iter().map(|l| l.text.clone()));
+            })
+        };
+
+        let outcome = drive(
+            running,
+            &dir.join("start.log"),
+            StopWhen::Ready {
+                url: None,
+                bound: Duration::from_secs(10),
+                grace: Duration::from_millis(100),
+            },
+            Duration::from_secs(10),
+            CancellationToken::new(),
+            emit,
+        )
+        .await
+        .expect("drive");
+
+        let Outcome::Ready { text_so_far, .. } = outcome else {
+            panic!("the grace period should have called this ready");
+        };
+        // The banner is not in the snapshot readiness took — that is the whole
+        // problem a one-shot read at this point cannot solve.
+        assert!(!text_so_far.contains("4173"), "got {text_so_far:?}");
+
+        // Long enough for the sleep to end and the detached task's flush to
+        // tick, and no longer.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+
+        let seen = seen.lock().expect("not poisoned").join("\n");
+        assert!(seen.contains("compiling"), "got {seen:?}");
+        assert!(
+            crate::exec::detect_url::detect(&seen)
+                .is_some_and(|d| d.url == "http://localhost:4173"),
+            "the late banner never reached the emitter: {seen:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

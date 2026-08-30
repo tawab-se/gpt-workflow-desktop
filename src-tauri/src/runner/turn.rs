@@ -392,8 +392,15 @@ async fn stream_agent(
             // durable text was already committed to the buffer by the
             // round-scoped sink; only a proposal carries a terminal tool call.
             let completion = match done.outcome {
-                crate::agent::AgentTurnOutcome::Responded
-                | crate::agent::AgentTurnOutcome::LimitReached { .. } => Completion::default(),
+                crate::agent::AgentTurnOutcome::Responded => Completion::default(),
+                // A ceiling stops the turn; it does not void the work. When the
+                // turn had a draft open, it is sealed into the same changeset a
+                // `propose_changeset` call would have produced, so the user
+                // reviews the files instead of losing them to a retry.
+                crate::agent::AgentTurnOutcome::LimitReached { changeset_call, .. } => Completion {
+                    usage: Default::default(),
+                    tool_calls: changeset_call.into_iter().collect(),
+                },
                 crate::agent::AgentTurnOutcome::Proposed { changeset_call } => Completion {
                     usage: Default::default(),
                     tool_calls: vec![changeset_call],
@@ -766,6 +773,7 @@ async fn stream_one(
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage.cached_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
                 reasoning_tokens: usage.reasoning_tokens,
             };
             // Section 17 / Phase 7 G3: priced at write time from the table;

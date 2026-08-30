@@ -911,7 +911,7 @@ mod contract_tests {
     #[test]
     fn tools_are_introduced_before_the_task_contract() {
         let rendered = interactive_change_request();
-        let core = rendered.find("# DevLoop core contract").expect("core");
+        let core = rendered.find("# DevAssist core contract").expect("core");
         let roster = rendered.find("## Available tools").expect("roster");
         let task = rendered.find("# Interactive contract").expect("task");
         let proposal = rendered.find("# Proposal contract").expect("proposal");
@@ -953,7 +953,7 @@ mod contract_tests {
     #[test]
     fn finalization_stays_bare() {
         let system = finalization_system();
-        assert!(system.contains("# DevLoop core contract"));
+        assert!(system.contains("# DevAssist core contract"));
         assert!(system.contains("# Finalize contract"));
         assert!(!system.contains("# Proposal contract"));
         assert!(!system.contains("## Available tools"));

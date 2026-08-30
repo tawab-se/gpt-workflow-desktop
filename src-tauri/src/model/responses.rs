@@ -211,6 +211,8 @@ fn parse_usage(value: Option<&Value>) -> Usage {
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_i64)
             .unwrap_or(0),
+        // OpenAI caches automatically and bills no write premium.
+        cache_write_tokens: 0,
         reasoning_tokens: v
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_i64)

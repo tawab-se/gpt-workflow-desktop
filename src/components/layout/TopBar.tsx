@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, PanelLeft, PanelRight, Settings, Sparkles } from "lucide-react";
+import { AppWindow, ChevronDown, ChevronRight, ExternalLink, PanelLeft, PanelRight, Settings, Sparkles } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -16,6 +16,8 @@ export function TopBar() {
   const toggleRail = useLayoutStore((s) => s.toggleRail);
   const panelOpen = useLayoutStore((s) => s.panelOpen);
   const togglePanel = useLayoutStore((s) => s.togglePanel);
+  const canvasOpen = useLayoutStore((s) => s.canvasOpen);
+  const toggleCanvas = useLayoutStore((s) => s.toggleCanvas);
   const openAppSettings = useLayoutStore((s) => s.openAppSettings);
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
   const model = useAppStore((s) => s.settings?.model ?? "");
@@ -58,7 +60,7 @@ export function TopBar() {
           className="text-foreground flex min-w-0 items-center gap-1 truncate font-medium enabled:hover:underline"
           title={project ? "Project settings" : undefined}
         >
-          <span className="truncate">{project?.name ?? "DevLoop"}</span>
+          <span className="truncate">{project?.name ?? "DevAssist"}</span>
           {project && <ChevronDown className="size-3 shrink-0" aria-hidden="true" />}
         </button>
         {conversationTitle && (
@@ -90,15 +92,25 @@ export function TopBar() {
           </button>
         )}
 
+        <IconButton
+          icon={AppWindow}
+          label={canvasOpen ? "Close the preview" : "Open the preview"}
+          hint="Ctrl+E"
+          onClick={toggleCanvas}
+        />
+
+        {/* The in-app preview is the everyday view; the real browser is the
+            deliberate final check, so this is secondary to it. */}
         <Button
           size="sm"
+          variant="outline"
           disabled={!canOpenApp}
           title={canOpenApp ? appUrl : "Enabled after a successful run with an app URL"}
           className="h-7"
           onClick={() => void ipc.openAppUrl(appUrl)}
         >
           <ExternalLink className="size-3.5" strokeWidth={1.5} />
-          Open App
+          Open in browser
         </Button>
 
         <IconButton

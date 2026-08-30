@@ -170,7 +170,14 @@ pub struct Completion {
 pub struct Usage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    /// Prompt tokens served from a cache read, billed at the discounted rate.
+    /// A subset of `prompt_tokens`, never an addition to it.
     pub cached_tokens: i64,
+    /// Prompt tokens written to a cache this call, billed at a premium over
+    /// the base input rate. Also a subset of `prompt_tokens`, disjoint from
+    /// `cached_tokens`. Only the Anthropic transport reports these; OpenAI
+    /// caches automatically and does not charge for the write.
+    pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
 }
 

@@ -444,25 +444,27 @@ async fn run_chat_completions(
             };
             let message = limit_message(kind);
             round_sink.inner.on_delta(&message);
-            return Ok(AgentCompletion {
-                outcome: AgentTurnOutcome::LimitReached {
-                    kind,
-                    final_message: message,
-                },
-                citations: Vec::new(),
-            });
+            return Ok(limit_reached(
+                &proposal,
+                ctx.root,
+                kind,
+                message,
+                "",
+                Vec::new(),
+            ));
         }
     }
     let kind = AgentLimitKind::AgentRounds;
     let message = limit_message(kind);
     round_sink.inner.on_delta(&message);
-    Ok(AgentCompletion {
-        outcome: AgentTurnOutcome::LimitReached {
-            kind,
-            final_message: message,
-        },
-        citations: Vec::new(),
-    })
+    Ok(limit_reached(
+        &proposal,
+        ctx.root,
+        kind,
+        message,
+        "",
+        Vec::new(),
+    ))
 }
 
 fn chat_tools_unsupported(error: &ModelError) -> bool {
@@ -603,6 +605,58 @@ fn seal_unsubmitted_draft(
     })
 }
 
+/// The completion for a turn that stopped at a runtime ceiling, carrying any
+/// draft the turn had already built.
+///
+/// Hitting a ceiling is the *worst* moment to discard a draft: a turn that
+/// spent its entire round budget writing files is exactly the one with the
+/// most to lose. Two recorded turns did precisely that — sixteen rounds each,
+/// a full landing page written into the draft, and an empty message delivered
+/// — and the work was re-done from scratch in a new conversation. Sealing
+/// changes nothing about safety: `apply` validates the whole draft and the
+/// user still reviews the diff.
+fn limit_reached(
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    root: &Path,
+    kind: AgentLimitKind,
+    final_message: String,
+    summary: &str,
+    citations: Vec<Citation>,
+) -> AgentCompletion {
+    AgentCompletion {
+        outcome: AgentTurnOutcome::LimitReached {
+            kind,
+            changeset_call: seal_unsubmitted_draft(proposal, root, summary),
+            final_message,
+        },
+        citations,
+    }
+}
+
+/// What a finalization call that could not run returns.
+///
+/// The call is a courtesy — it turns a ceiling into readable prose — so its
+/// failure should cost the user the prose, not the draft. Only when there is
+/// no draft to save does this stay the deterministic limit error it was.
+fn limit_fallback(
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    root: &Path,
+    kind: AgentLimitKind,
+    citations: Vec<Citation>,
+) -> Result<AgentCompletion, ModelError> {
+    match seal_unsubmitted_draft(proposal, root, "") {
+        Some(changeset_call) => Ok(AgentCompletion {
+            outcome: AgentTurnOutcome::LimitReached {
+                kind,
+                final_message: limit_message(kind),
+                changeset_call: Some(changeset_call),
+            },
+            citations,
+        }),
+        None => Err(limit_error(kind.code(), &limit_message(kind))),
+    }
+}
+
 pub async fn run(
     app: &AppHandle,
     ctx: AgentRunContext<'_>,
@@ -651,6 +705,7 @@ pub async fn run(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &input,
                 AgentLimitKind::ToolResultTokens,
                 citations,
@@ -713,6 +768,7 @@ pub async fn run(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &input,
                 AgentLimitKind::WebSearch,
                 citations,
@@ -773,6 +829,7 @@ pub async fn run(
                         &db,
                         &ctx,
                         req,
+                        &proposal,
                         &input,
                         AgentLimitKind::RepeatedProtocolCorrection,
                         citations,
@@ -1003,6 +1060,7 @@ pub async fn run(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &input,
                 kind,
                 citations,
@@ -1017,6 +1075,7 @@ pub async fn run(
         &db,
         &ctx,
         req,
+        &proposal,
         &input,
         AgentLimitKind::AgentRounds,
         citations,
@@ -1049,13 +1108,13 @@ async fn finalize_responses(
     db: &Db,
     ctx: &AgentRunContext<'_>,
     req: &ChatRequest,
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
     input: &[Value],
     kind: AgentLimitKind,
     citations: Vec<Citation>,
     round_sink: &mut RoundSink<'_>,
     token: &CancellationToken,
 ) -> Result<AgentCompletion, ModelError> {
-    let deterministic = || limit_error(kind.code(), &limit_message(kind));
     if token.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
@@ -1064,7 +1123,7 @@ async fn finalize_responses(
     final_input.push(json!({"role":"user","content":limit_data(kind).to_string()}));
     // Budget must pass before the finalization dispatch, like any other call.
     if enforce_budget(db, app, ctx, req, &final_input).is_err() {
-        return Err(deterministic());
+        return limit_fallback(proposal, ctx.root, kind, citations);
     }
     let provider = ResponsesProvider::new(ctx.provider);
     let request = ResponsesRequest {
@@ -1084,19 +1143,20 @@ async fn finalize_responses(
     };
     let completed = match response {
         Ok(completed) => completed,
-        Err(_) => return Err(deterministic()),
+        Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
     };
     // One usage event for the finalization call, like any provider call.
     let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
     audit_round_completed(db, ctx, 0, started, completed.usage, cost);
     let final_message = round_sink.take_final();
-    Ok(AgentCompletion {
-        outcome: AgentTurnOutcome::LimitReached {
-            kind,
-            final_message,
-        },
+    Ok(limit_reached(
+        proposal,
+        ctx.root,
+        kind,
+        final_message.clone(),
+        &final_message,
         citations,
-    })
+    ))
 }
 
 /// A structured tool-failure result with a stable code and a short recovery
@@ -1371,6 +1431,7 @@ async fn run_anthropic(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &messages,
                 AgentLimitKind::ToolResultTokens,
                 citations,
@@ -1433,6 +1494,7 @@ async fn run_anthropic(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &messages,
                 AgentLimitKind::WebSearch,
                 citations,
@@ -1490,6 +1552,7 @@ async fn run_anthropic(
                         &db,
                         &ctx,
                         req,
+                        &proposal,
                         &messages,
                         AgentLimitKind::RepeatedProtocolCorrection,
                         citations,
@@ -1718,6 +1781,7 @@ async fn run_anthropic(
                 &db,
                 &ctx,
                 req,
+                &proposal,
                 &messages,
                 kind,
                 citations,
@@ -1732,6 +1796,7 @@ async fn run_anthropic(
         &db,
         &ctx,
         req,
+        &proposal,
         &messages,
         AgentLimitKind::AgentRounds,
         citations,
@@ -1752,13 +1817,13 @@ async fn finalize_anthropic(
     db: &Db,
     ctx: &AgentRunContext<'_>,
     req: &ChatRequest,
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
     messages: &[Value],
     kind: AgentLimitKind,
     citations: Vec<Citation>,
     round_sink: &mut RoundSink<'_>,
     token: &CancellationToken,
 ) -> Result<AgentCompletion, ModelError> {
-    let deterministic = || limit_error(kind.code(), &limit_message(kind));
     if token.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
@@ -1766,7 +1831,7 @@ async fn finalize_anthropic(
     let mut final_messages = messages.to_vec();
     final_messages.push(json!({"role":"user","content":limit_data(kind).to_string()}));
     if enforce_budget(db, app, ctx, req, &final_messages).is_err() {
-        return Err(deterministic());
+        return limit_fallback(proposal, ctx.root, kind, citations);
     }
     let provider = AnthropicProvider::new(ctx.provider);
     let request = AnthropicRequest {
@@ -1786,18 +1851,19 @@ async fn finalize_anthropic(
     };
     let completed = match response {
         Ok(completed) => completed,
-        Err(_) => return Err(deterministic()),
+        Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
     };
     let cost = record_usage(app, db, ctx, completed.usage).ok().flatten();
     audit_round_completed(db, ctx, 0, started, completed.usage, cost);
     let final_message = round_sink.take_final();
-    Ok(AgentCompletion {
-        outcome: AgentTurnOutcome::LimitReached {
-            kind,
-            final_message,
-        },
+    Ok(limit_reached(
+        proposal,
+        ctx.root,
+        kind,
+        final_message.clone(),
+        &final_message,
         citations,
-    })
+    ))
 }
 
 fn response_function_from_value(tool: &Value) -> Value {
@@ -2105,6 +2171,7 @@ fn record_usage(
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,
         cached_tokens: u.cached_tokens,
+        cache_write_tokens: u.cache_write_tokens,
         reasoning_tokens: u.reasoning_tokens,
     };
     let prices = app.state::<crate::cost::PriceTable>();
@@ -2455,8 +2522,98 @@ mod sanitize_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::proposal_shape;
+    use super::{limit_fallback, limit_reached, proposal_shape};
+    use crate::agent::proposal::ProposalWorkspace;
+    use crate::agent::{AgentLimitKind, AgentTurnOutcome};
+    use crate::changeset::schema::Edit;
     use serde_json::json;
+    use std::sync::Mutex;
+
+    /// A workspace holding one created file, rooted in a fresh temp directory.
+    fn drafted(tag: &str) -> (std::path::PathBuf, Mutex<ProposalWorkspace>) {
+        let root = std::env::temp_dir().join(format!(
+            "devloop-seal-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut workspace = ProposalWorkspace::default();
+        workspace
+            .apply(
+                &root,
+                "landing page".to_owned(),
+                vec![Edit::Create {
+                    path: "index.html".to_owned(),
+                    content: "<!doctype html><title>FlowPilot</title>".to_owned(),
+                }],
+            )
+            .unwrap();
+        assert!(workspace.is_active());
+        (root, Mutex::new(workspace))
+    }
+
+    fn sealed_call(outcome: &AgentTurnOutcome) -> Option<&crate::model::ToolCall> {
+        match outcome {
+            AgentTurnOutcome::LimitReached { changeset_call, .. } => changeset_call.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The recorded failure this exists to prevent: sixteen rounds spent, a
+    /// full page written into the draft, and an empty message delivered.
+    #[test]
+    fn a_round_ceiling_seals_the_draft_instead_of_discarding_it() {
+        let (root, proposal) = drafted("ceiling");
+        let completion = limit_reached(
+            &proposal,
+            &root,
+            AgentLimitKind::AgentRounds,
+            "I ran out of rounds.".to_owned(),
+            "Add the FlowPilot landing page",
+            Vec::new(),
+        );
+        let call = sealed_call(&completion.outcome).expect("the draft is sealed");
+        assert_eq!(call.name, crate::changeset::schema::TOOL_NAME);
+        assert!(call.arguments.contains("index.html"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_ceiling_with_no_draft_carries_no_changeset() {
+        let root = std::env::temp_dir().join(format!("devloop-seal-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let proposal = Mutex::new(ProposalWorkspace::default());
+        let completion = limit_reached(
+            &proposal,
+            &root,
+            AgentLimitKind::AgentRounds,
+            "I ran out of rounds.".to_owned(),
+            "",
+            Vec::new(),
+        );
+        assert!(sealed_call(&completion.outcome).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A finalization call that cannot run costs the user the prose, not the
+    /// files — conversation 39's turn failed here and delivered nothing.
+    #[test]
+    fn a_failed_finalization_still_returns_the_draft() {
+        let (root, proposal) = drafted("fallback");
+        let completion =
+            limit_fallback(&proposal, &root, AgentLimitKind::AgentRounds, Vec::new()).unwrap();
+        assert!(sealed_call(&completion.outcome).is_some());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_finalization_with_no_draft_is_still_an_error() {
+        let root = std::env::temp_dir().join(format!("devloop-seal-none-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let proposal = Mutex::new(ProposalWorkspace::default());
+        assert!(limit_fallback(&proposal, &root, AgentLimitKind::AgentRounds, Vec::new()).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     /// The exact symptom this instrumentation exists to diagnose: a summary
     /// describing a creation, edits that only delete. `proposal_shape` has to

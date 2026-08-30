@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Archive, Ban, ChevronRight, FolderOpen, GitBranch, Settings2, ShieldOff, Terminal } from "lucide-react";
 
-import { CommandSection } from "@/components/settings/CommandsSection";
+import { CommandSection, EnvVarsEditor } from "@/components/settings/CommandsSection";
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,6 +52,10 @@ export function ProjectSettingsWindow() {
 
   const [name, setName] = useState("");
   const [appUrl, setAppUrl] = useState("");
+  /** Whether *this* field was typed into, as distinct from the window
+   *  being dirty for some other reason. A run that detects an address
+   *  while the window sits open should still be followed. */
+  const [appUrlEdited, setAppUrlEdited] = useState(false);
   const [instructions, setInstructions] = useState("");
   const [discoveryEnabled, setDiscoveryEnabled] = useState(true);
   const [commands, setCommands] = useState<ProjectCommand[]>([]);
@@ -79,6 +83,7 @@ export function ProjectSettingsWindow() {
     if (!target || !project) return;
     setName(project.name);
     setAppUrl(project.appUrl ?? "");
+    setAppUrlEdited(false);
     setInstructions(project.instructions);
     setDiscoveryEnabled(project.discoveryEnabled);
     setDirty(false);
@@ -120,6 +125,12 @@ export function ProjectSettingsWindow() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target?.id, target?.prefill, project?.id]);
 
+  // A run can detect the address while this window is open. Follow it until
+  // the field is typed into; after that the typed value stands.
+  useEffect(() => {
+    if (!appUrlEdited) setAppUrl(project?.appUrl ?? "");
+  }, [project?.appUrl, appUrlEdited]);
+
   function markDirty<T>(setter: (value: T) => void) {
     return (value: T) => {
       setter(value);
@@ -130,6 +141,18 @@ export function ProjectSettingsWindow() {
 
   function updateCommand(stage: ProjectStage, patch: Partial<ProjectCommand>) {
     setCommands((prev) => prev.map((c) => (c.stage === stage ? { ...c, ...patch } : c)));
+    setDirty(true);
+    setStatus(null);
+  }
+
+  /**
+   * Environment variables belong to the project, so one list is written to
+   * every stage's row. The column stays per-command because that is what the
+   * backend validates and the Runner reads; only the editing surface is
+   * shared.
+   */
+  function setProjectEnv(envJson: string) {
+    setCommands((prev) => prev.map((c) => ({ ...c, envJson })));
     setDirty(true);
     setStatus(null);
   }
@@ -176,6 +199,7 @@ export function ProjectSettingsWindow() {
       return;
     }
     setDirty(false);
+    setAppUrlEdited(false);
     setSuggestedFrom({});
     setStatus("Saved.");
     bumpRules();
@@ -294,17 +318,27 @@ export function ProjectSettingsWindow() {
                 </Button>
               </div>
             </div>
+            {/* Detected from the start command's output, because a dev server
+                picks its own port and moves when the preferred one is busy.
+                Still typed-in-able: detection needs the server to announce an
+                address, and one that never does would otherwise leave the
+                preview with no way to be pointed anywhere. */}
             <div className="space-y-1.5">
               <Label htmlFor="settings-app-url">App URL</Label>
               <Input
                 id="settings-app-url"
                 aria-invalid={Boolean(appUrlProblem)}
                 value={appUrl}
-                onChange={(e) => markDirty(setAppUrl)(e.target.value)}
+                onChange={(e) => {
+                  setAppUrlEdited(true);
+                  markDirty(setAppUrl)(e.target.value);
+                }}
                 placeholder="http://localhost:3000"
               />
               <p className="text-muted-foreground text-xs">
-                Opened by the Open App button after a successful run. Never guessed.
+                Filled in from the address your start command reports, so the preview
+                follows the port the server actually used. Set it yourself if your
+                server does not announce one.
               </p>
               {appUrlProblem && <p role="alert" className="text-destructive text-xs">{appUrlProblem}</p>}
             </div>
@@ -341,7 +375,7 @@ export function ProjectSettingsWindow() {
 
           <SettingsGroup
             title="Git"
-            description="DevLoop commits a checkpoint before every apply, so a run is always reversible."
+            description="DevAssist commits a checkpoint before every apply, so a run is always reversible."
           >
             {project.isGit ? (
               <p className="flex items-center gap-2 text-ui">
@@ -371,7 +405,7 @@ export function ProjectSettingsWindow() {
             {confirmArchive ? (
               <div className="space-y-2">
                 <p className="text-ui">
-                  Archive &ldquo;{project.name}&rdquo;? Its saved history stays in DevLoop.
+                  Archive &ldquo;{project.name}&rdquo;? Its saved history stays in DevAssist.
                 </p>
                 <div className="flex gap-2">
                   <Button variant="destructive" size="sm" onClick={handleArchive} disabled={busy}>
@@ -395,7 +429,7 @@ export function ProjectSettingsWindow() {
       {active === "commands" && (
         <SettingsGroup
           title="Automation"
-          description="Set the commands DevLoop uses after you approve a change. Leave a command blank to skip that step."
+          description="Set the commands DevAssist uses after you approve a change. Leave a command blank to skip that step."
         >
           {STAGES.map((stage) => {
             const command = commands.find((c) => c.stage === stage);
@@ -411,6 +445,21 @@ export function ProjectSettingsWindow() {
               />
             );
           })}
+
+          {/* One list for the project. A `.env` is not per-command, so the
+              same variables are written to every stage's row. */}
+          <div className="border-border border-t pt-3">
+            <EnvVarsEditor
+              // Every row carries the same value, so any one of them is the
+              // project's list. Named rather than indexed, so the display does
+              // not depend on the order the rows arrive in.
+              envJson={commands.find((c) => c.stage === "build")?.envJson ?? "{}"}
+              onChange={setProjectEnv}
+            />
+            <p className="text-muted-foreground mt-1.5 text-xs">
+              Passed to the build, start, and test commands.
+            </p>
+          </div>
         </SettingsGroup>
       )}
 
@@ -419,7 +468,7 @@ export function ProjectSettingsWindow() {
           <SettingsGroup title="Automatic file discovery">
             <div className="flex items-start justify-between gap-4">
               <p className="text-muted-foreground text-xs">
-                When on, DevLoop searches the project for the files a request needs and shows what
+                When on, DevAssist searches the project for the files a request needs and shows what
                 it selected before sending. When off, only the files you explicitly add to a
                 message&apos;s context are sent.
               </p>
@@ -534,16 +583,12 @@ export function ProjectSettingsWindow() {
   );
 }
 
+// The working directory, shell, and timeout are no longer shown, so they are
+// not validated here: a complaint about a field with no input would be a dead
+// end for the user. The backend still checks all three, which is where a bad
+// stored value has to be caught anyway.
 function validateCommand(command: ProjectCommand): string[] {
   const errors: string[] = [];
-  const workingDir = command.workingDir.trim();
-  if (!workingDir) errors.push(`${command.stage}: working directory is required.`);
-  if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(workingDir) || workingDir.split(/[\\/]/).includes("..")) {
-    errors.push(`${command.stage}: working directory must stay inside the project.`);
-  }
-  if (!Number.isFinite(command.timeoutSeconds) || command.timeoutSeconds < 1) {
-    errors.push(`${command.stage}: timeout must be at least 1 second.`);
-  }
   if (command.readinessUrl && !/^https?:\/\//i.test(command.readinessUrl.trim())) {
     errors.push(`${command.stage}: readiness URL must start with http:// or https://.`);
   }

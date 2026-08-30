@@ -10,6 +10,7 @@ pub mod error;
 pub mod inflight;
 pub mod logs;
 pub mod open;
+pub mod preview;
 pub mod projects;
 pub mod secrets;
 pub mod settings;

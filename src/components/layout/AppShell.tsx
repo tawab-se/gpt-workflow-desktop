@@ -1,5 +1,6 @@
 import { useRef } from "react";
 
+import { CanvasPanel } from "@/components/canvas/CanvasPanel";
 import { CentreColumn } from "@/components/layout/CentreColumn";
 import { Rail } from "@/components/layout/Rail";
 import { SidePanel } from "@/components/layout/SidePanel";
@@ -14,6 +15,8 @@ import {
 } from "@/components/ui/resizable";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
+  CANVAS_WIDTH_MAX,
+  CANVAS_WIDTH_MIN,
   CENTRE_WIDTH_MIN,
   INSPECTOR_EXPANDED_MAX,
   INSPECTOR_EXPANDED_WIDTH,
@@ -43,12 +46,16 @@ export function AppShell() {
   const railWidth = useLayoutStore((s) => s.railWidth);
   const panelWidth = useLayoutStore((s) => s.panelWidth);
   const setWidths = useLayoutStore((s) => s.setWidths);
+  const canvasOpen = useLayoutStore((s) => s.canvasOpen);
+  const canvasWidth = useLayoutStore((s) => s.canvasWidth);
+  const setCanvasWidth = useLayoutStore((s) => s.setCanvasWidth);
 
   // Pixel sizes arrive per-panel on every frame of a drag; the group reports
   // once the drag ends and says whether a person caused it. Committing on the
   // latter keeps a window resize from silently rewriting the saved widths.
   const railPx = useRef(railWidth);
   const panelPx = useRef(panelWidth);
+  const canvasPx = useRef(canvasWidth);
 
   return (
     <TooltipProvider>
@@ -71,6 +78,9 @@ export function AppShell() {
             onLayoutChanged={(_layout, meta) => {
               if (meta.isUserInteraction) {
                 setWidths(Math.round(railPx.current), Math.round(panelPx.current));
+                // Only meaningful while the pane is mounted; when it is closed
+                // the ref holds a stale value that must not be written back.
+                if (canvasOpen) setCanvasWidth(Math.round(canvasPx.current));
               }
             }}
           >
@@ -92,6 +102,21 @@ export function AppShell() {
             <ResizablePanel id="centre" minSize={CENTRE_WIDTH_MIN}>
               <CentreColumn />
             </ResizablePanel>
+
+            {canvasOpen && <ResizableHandle />}
+            {canvasOpen && (
+              <ResizablePanel
+                id="canvas"
+                defaultSize={canvasWidth}
+                minSize={CANVAS_WIDTH_MIN}
+                maxSize={CANVAS_WIDTH_MAX}
+                onResize={(size) => {
+                  canvasPx.current = size.inPixels;
+                }}
+              >
+                <CanvasPanel />
+              </ResizablePanel>
+            )}
 
             {panelOpen && <ResizableHandle />}
             {panelOpen && (
