@@ -144,6 +144,7 @@ export function AppSettingsWindow() {
   const [baseUrl, setBaseUrl] = useState("");
   const [providerPreset, setProviderPreset] = useState<ProviderId>("openai");
   const [model, setModel] = useState("");
+  const [utilityModel, setUtilityModel] = useState("");
   const [providerTransport, setProviderTransport] = useState<"auto" | "responses" | "chat_completions">("auto");
   const [agenticRetrievalEnabled, setAgenticRetrievalEnabled] = useState(true);
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -162,6 +163,7 @@ export function AppSettingsWindow() {
       setBaseUrl(settings.providerBaseUrl);
       setProviderPreset(settings.provider);
       setModel(settings.model);
+      setUtilityModel(settings.utilityModel);
       setProviderTransport(settings.providerTransport);
       setAgenticRetrievalEnabled(settings.agenticRetrievalEnabled);
       setGuards(settings.guards);
@@ -212,7 +214,7 @@ export function AppSettingsWindow() {
     if (providerProblem) return;
     setBusy(true);
     const savingKey = apiKeyInput.trim().length > 0;
-    const ok = await saveSettings({ ...settings, provider: providerPreset, providerBaseUrl: baseUrl, model, providerTransport, agenticRetrievalEnabled, webSearchEnabled: true });
+    const ok = await saveSettings({ ...settings, provider: providerPreset, providerBaseUrl: baseUrl, model, utilityModel: utilityModel.trim(), providerTransport, agenticRetrievalEnabled, webSearchEnabled: true });
     if (!ok) {
       setStatus("");
       setBusy(false);
@@ -251,6 +253,7 @@ export function AppSettingsWindow() {
     providerPreset !== settings.provider ||
     baseUrl !== settings.providerBaseUrl ||
     model !== settings.model ||
+    utilityModel.trim() !== settings.utilityModel ||
     providerTransport !== settings.providerTransport ||
     agenticRetrievalEnabled !== settings.agenticRetrievalEnabled ||
     apiKeyInput.trim()
@@ -264,6 +267,7 @@ export function AppSettingsWindow() {
       setBaseUrl(settings.providerBaseUrl);
       setProviderPreset(settings.provider);
       setModel(settings.model);
+      setUtilityModel(settings.utilityModel);
       setProviderTransport(settings.providerTransport);
       setAgenticRetrievalEnabled(settings.agenticRetrievalEnabled);
       setApiKeyInput("");
@@ -393,9 +397,24 @@ export function AppSettingsWindow() {
                   disabled={loadingModels || !keyStored || !baseUrl.trim()}
                   onClick={() => void refreshModels(providerPreset, baseUrl)}
                 >
-                  <RefreshCw className="size-3" /> Refresh
+                  <RefreshCw className={cn("size-3", loadingModels && "animate-spin")} />
+                  {loadingModels ? "Refreshing…" : "Refresh"}
                 </Button>
               </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="provider-utility-model">Utility model</Label>
+              <Input
+                id="provider-utility-model"
+                value={utilityModel}
+                onChange={(e) => setUtilityModel(e.target.value)}
+                placeholder="Leave blank to use the main model"
+                className="font-mono text-[12px]"
+              />
+              <p className="text-muted-foreground text-xs">
+                Used for mechanical steps like reformatting and repair. Leave blank to
+                use the main model. It uses the same provider.
+              </p>
             </div>
           </SettingsGroup>
 

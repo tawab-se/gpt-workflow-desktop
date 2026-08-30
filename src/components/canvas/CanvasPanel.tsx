@@ -1,12 +1,23 @@
-import { useCallback, useEffect, useState } from "react";
-import { ExternalLink, Monitor, RotateCw, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ExternalLink, Monitor, RotateCw, Square, X } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
+import { StartProjectButton } from "@/components/canvas/StartProjectButton";
 import { Button } from "@/components/ui/button";
 import { PREVIEW_POLL_MS } from "@/lib/constants";
 import * as ipc from "@/lib/ipc";
 import { useActiveProject } from "@/store/useProjectStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
+
+/**
+ * The viewport width the preview always renders at.
+ *
+ * A responsive site chooses its layout from the viewport it is given, so a
+ * frame sized to the pane would show the mobile design whenever the pane is
+ * narrow. 1280 is the ordinary desktop breakpoint — above every framework's
+ * `lg`, and what a site's desktop layout is designed against.
+ */
+const DESKTOP_PREVIEW_WIDTH = 1280;
 
 /**
  * Mirrors `is_http_url` in `src-tauri/src/ipc/open.rs`. The app URL is
@@ -50,6 +61,13 @@ export function CanvasPanel() {
   /** Bumped to remount the frame, which is the only way to force a reload of
    *  a cross-origin page. */
   const [reloadKey, setReloadKey] = useState(0);
+  /** Whether a dev server this app started is running for the project, so the
+   *  toolbar can offer to stop it without hunting for the process. */
+  const [serverRunning, setServerRunning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  /** The frame area, measured so a narrow pane can be scaled down to fit. */
+  const frameArea = useRef<HTMLDivElement>(null);
+  const [paneWidth, setPaneWidth] = useState(0);
 
   const projectId = project?.id ?? null;
   const appUrl = project?.appUrl?.trim() ?? "";
@@ -124,6 +142,39 @@ export function CanvasPanel() {
     };
   }, [url, valid, reachable, framing]);
 
+  // Whether a server is ours to stop is a fact about this app's process
+  // table, not about the address answering: a server someone started in a
+  // terminal is not ours to kill, and its absence here says so.
+  const refreshServerState = useCallback(async () => {
+    if (projectId === null) {
+      setServerRunning(false);
+      return;
+    }
+    try {
+      setServerRunning((await ipc.projectStartPlan(projectId)).running);
+    } catch {
+      setServerRunning(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void refreshServerState();
+    const timer = setInterval(() => void refreshServerState(), PREVIEW_POLL_MS);
+    return () => clearInterval(timer);
+  }, [refreshServerState]);
+
+  async function stopServer() {
+    if (projectId === null) return;
+    setStopping(true);
+    try {
+      await ipc.stopProject(projectId);
+    } finally {
+      setStopping(false);
+      void refreshServerState();
+      void check();
+    }
+  }
+
   function reload() {
     setLoading(true);
     setReloadKey((key) => key + 1);
@@ -131,6 +182,26 @@ export function CanvasPanel() {
   }
 
   const showing = valid && reachable === true && framing?.allowed !== false;
+
+  // Wide enough for the desktop layout: use the pane's width unscaled, so the
+  // frame fills it and no background shows beside the page. Narrower: render
+  // at the desktop width and scale that down to fit.
+  const wideEnough = paneWidth >= DESKTOP_PREVIEW_WIDTH;
+  const frameWidth = wideEnough ? "100%" : DESKTOP_PREVIEW_WIDTH;
+  const scale = wideEnough || paneWidth === 0 ? 1 : paneWidth / DESKTOP_PREVIEW_WIDTH;
+
+  // A pane already wide enough for the desktop layout needs no scaling: the
+  // frame takes the pane's own width, exactly as a browser window would. Only
+  // a narrower pane is scaled, and never magnified.
+  useEffect(() => {
+    const element = frameArea.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setPaneWidth(entry.contentRect.width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [showing]);
 
   return (
     <section aria-label="Preview" className="bg-background flex h-full min-w-0 flex-col">
@@ -143,6 +214,19 @@ export function CanvasPanel() {
         </div>
 
         <div className="ml-auto flex items-center gap-0.5">
+          {serverRunning && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground size-7"
+              onClick={() => void stopServer()}
+              disabled={stopping}
+              aria-label="Stop the app"
+              title={stopping ? "Stopping…" : "Stop the app"}
+            >
+              <Square className="size-3.5" />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -178,7 +262,7 @@ export function CanvasPanel() {
         </div>
       </div>
 
-      <div className="relative min-h-0 flex-1">
+      <div ref={frameArea} className="relative min-h-0 flex-1 overflow-hidden">
         {!project ? (
           <EmptyState
             icon={Monitor}
@@ -194,9 +278,14 @@ export function CanvasPanel() {
               "Add the address your project serves on, and the preview will show it here."
             }
             action={
-              <Button size="sm" variant="outline" onClick={() => openProjectSettings(project.id, "general")}>
-                Set the app URL
-              </Button>
+              <StartProjectButton
+                projectId={project.id}
+                onStarted={() => {
+                  setReloadKey((key) => key + 1);
+                  void check();
+                  void refreshServerState();
+                }}
+              />
             }
           />
         ) : !valid ? (
@@ -214,11 +303,21 @@ export function CanvasPanel() {
           <EmptyState
             icon={Monitor}
             title="Nothing is running at that address"
-            description="Start the project, or apply a change and let the run start it for you."
+            description="Start the app to see it here."
             action={
-              <Button size="sm" variant="outline" onClick={() => void check()}>
-                Try again
-              </Button>
+              <div className="flex flex-col items-center gap-2">
+                <StartProjectButton
+                  projectId={project.id}
+                  onStarted={() => {
+                    setReloadKey((key) => key + 1);
+                    void check();
+                    void refreshServerState();
+                  }}
+                />
+                <Button size="sm" variant="ghost" onClick={() => void check()}>
+                  Try again
+                </Button>
+              </div>
             }
           />
         ) : reachable === null ? (
@@ -236,18 +335,37 @@ export function CanvasPanel() {
           />
         ) : (
           <>
-            <iframe
-              key={reloadKey}
-              src={url}
-              title="Project preview"
-              // No `allow-top-navigation`: a framed page must not be able to
-              // navigate DevAssist's own webview away from the app. The rest is
-              // what an ordinary page needs to work, and `allow-same-origin`
-              // grants nothing here — the frame is cross-origin to this app.
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
-              className="block h-full w-full border-0 bg-white"
-              onLoad={() => setLoading(false)}
-            />
+            {/* The frame is laid out at a desktop width and scaled down to fit
+                the pane, rather than being given the pane's own width. A site's
+                media queries answer to the viewport it is rendered in, so a
+                narrow pane would put a responsive site into its tablet or
+                mobile layout — a hamburger menu instead of the real navigation.
+                Scaling shows the desktop design at every pane width, which is
+                the one being worked on. */}
+            <div
+              className="absolute top-0 left-0 origin-top-left"
+              style={{
+                width: frameWidth,
+                // The box is laid out at full size and then scaled, so its
+                // height must be the pane's divided by the scale for the
+                // scaled result to fill the pane exactly.
+                height: `${100 / scale}%`,
+                transform: `scale(${scale})`,
+              }}
+            >
+              <iframe
+                key={reloadKey}
+                src={url}
+                title="Project preview"
+                // No `allow-top-navigation`: a framed page must not be able to
+                // navigate DevAssist's own webview away from the app. The rest is
+                // what an ordinary page needs to work, and `allow-same-origin`
+                // grants nothing here — the frame is cross-origin to this app.
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+                className="block h-full w-full border-0 bg-white"
+                onLoad={() => setLoading(false)}
+              />
+            </div>
             {loading && (
               <p className="text-muted-foreground bg-background/80 absolute top-2 left-1/2 -translate-x-1/2 rounded-md px-2 py-1 text-xs">
                 Loading preview…

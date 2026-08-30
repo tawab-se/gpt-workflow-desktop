@@ -58,6 +58,8 @@ export interface Settings {
   provider: ProviderId;
   providerBaseUrl: string;
   model: string;
+  /** Mechanical steps only. Blank means "use the main model". */
+  utilityModel: string;
   providerTransport: "auto" | "responses" | "chat_completions";
   agenticRetrievalEnabled: boolean;
   webSearchEnabled: boolean;
@@ -495,7 +497,11 @@ export interface UsageSummary {
 
 /** Mirrors `src-tauri/src/store/usage.rs::ProjectUsage` — the Usage screen's totals. */
 export interface ProjectUsage {
+  /** Today, every project — the figure the daily budget guard checks. */
   today: CostTotal;
+  /** All time, every project: what this API key has spent. */
+  account: CostTotal;
+  /** All time, this project — its share of the account total. */
   project: CostTotal;
 }
 
@@ -708,8 +714,9 @@ export async function getProjectUsage(projectId: number): Promise<ProjectUsage> 
   return invoke<ProjectUsage>("get_project_usage", { projectId });
 }
 
-export async function getUsageByModel(projectId: number): Promise<ModelCost[]> {
-  return invoke<ModelCost[]>("get_usage_by_model", { projectId });
+/** Account-wide: one API key pays for every project, so this takes none. */
+export async function getUsageByModel(): Promise<ModelCost[]> {
+  return invoke<ModelCost[]>("get_usage_by_model");
 }
 
 export interface AgentToolCall {
@@ -915,6 +922,7 @@ export const CHANGESET_STATUSES = [
   "rejected",
   "superseded",
   "invalid",
+  "reverted",
 ] as const;
 export type ChangesetStatus = (typeof CHANGESET_STATUSES)[number];
 
@@ -1169,6 +1177,38 @@ export function onRunComplete(
   handler: (event: RunCompleteEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<RunCompleteEvent>("run:complete", (e) => handler(e.payload));
+}
+
+/** What the project's saved start command is, before running it. */
+export interface StartPlan {
+  /** The command as saved, or null when the project has none. */
+  command: string | null;
+  /** Whether a start process for this project is already running. */
+  running: boolean;
+}
+
+/** What a start attempt came to. */
+export interface StartOutcome {
+  /** The address the server reported, when it announced one in time. */
+  url: string | null;
+  command: string;
+}
+
+/**
+ * The project's own saved start command — whatever stack it is for. Nothing is
+ * guessed and no model is involved, so starting a project costs nothing.
+ */
+export async function projectStartPlan(projectId: number): Promise<StartPlan> {
+  return invoke<StartPlan>("project_start_plan", { projectId });
+}
+
+export async function startProject(projectId: number): Promise<StartOutcome> {
+  return invoke<StartOutcome>("start_project", { projectId });
+}
+
+/** Stops the project's running start process. False when none was running. */
+export async function stopProject(projectId: number): Promise<boolean> {
+  return invoke<boolean>("stop_project", { projectId });
 }
 
 /** A start command announced the address it bound to, and it was saved. */
