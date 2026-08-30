@@ -499,7 +499,7 @@ pub async fn run_turn(
     };
 
     // First attempt: parse and validate.
-    let (reasons, first_id) = match evaluate(&app, &spec, message_id, &call.arguments) {
+    let (reasons, first_id, outcomes) = match evaluate(&app, &spec, message_id, &call.arguments) {
         Evaluated::Proposed { changeset_id } => {
             if let Err(failure) = finish_completed(&app, message_id) {
                 inflight.finish(message_id);
@@ -511,7 +511,8 @@ pub async fn run_turn(
         Evaluated::Invalid {
             changeset_id,
             reasons,
-        } => (reasons, changeset_id),
+            outcomes,
+        } => (reasons, changeset_id, outcomes),
         Evaluated::Persistence(message) => {
             let failure = persistence_failure(&app, message_id, &message);
             inflight.finish(message_id);
@@ -523,7 +524,7 @@ pub async fn run_turn(
     // Section 9: one reformat attempt. The failures go back as a
     // `tool_result` row so the transcript shows exactly what was sent.
     let db = app.state::<Db>();
-    let feedback = reformat_feedback(&reasons);
+    let feedback = reformat_feedback(&reasons, &outcomes);
     let feedback_row = match db
         .with(|conn| messages::create(conn, spec.conversation_id, Role::ToolResult, &feedback))
     {
@@ -596,6 +597,7 @@ pub async fn run_turn(
                     Evaluated::Invalid {
                         changeset_id,
                         reasons,
+                        ..
                     } => {
                         emit_invalid(&app, changeset_id, second_row.id, &reasons, false);
                         TurnResult::Invalid
@@ -881,6 +883,11 @@ enum Evaluated {
     Invalid {
         changeset_id: i64,
         reasons: Vec<String>,
+        /// One entry per submitted edit, in order, so the reformat round can
+        /// tell which edits were already valid. Without it the model sees only
+        /// a list of complaints and reshapes the whole proposal around them —
+        /// including dropping the edits that were correct.
+        outcomes: Vec<EditVerdict>,
     },
     Persistence(String),
 }
@@ -991,6 +998,7 @@ fn evaluate(app: &AppHandle, spec: &TurnSpec, message_id: i64, arguments: &str) 
     } else {
         Evaluated::Invalid {
             changeset_id: changeset.id,
+            outcomes: verdicts(validation.as_ref()),
             reasons,
         }
     }
@@ -1017,12 +1025,44 @@ fn emit_invalid(
     .ok();
 }
 
+/// One submitted edit as the reformat round sees it: what it was, and whether
+/// it passed. Metadata only — never the edit's content.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditVerdict {
+    pub index: usize,
+    pub op: &'static str,
+    pub path: String,
+    pub status: &'static str,
+    pub reason: Option<String>,
+}
+
+fn verdicts(validation: Option<&validate::Validation>) -> Vec<EditVerdict> {
+    validation
+        .map(|validation| {
+            validation
+                .edits
+                .iter()
+                .enumerate()
+                .map(|(index, outcome)| EditVerdict {
+                    index,
+                    op: outcome.edit.op().as_str(),
+                    path: outcome.relative.clone(),
+                    status: outcome.status.as_str(),
+                    reason: outcome.reason.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Section 9's "specific validation failures", in the words sent back.
-fn reformat_feedback(reasons: &[String]) -> String {
+fn reformat_feedback(reasons: &[String], outcomes: &[EditVerdict]) -> String {
     let data = serde_json::json!({
         "type": "changeset_validation_failure",
         "reasons": reasons,
-        "request": "Return one corrected proposal for only these validation failures."
+        "edits": outcomes,
+        "request": "Return one corrected proposal. Drop each edit whose status is not `valid`; return every edit whose status is `valid` unchanged."
     });
     format!("The proposed changeset failed local validation.\n\n{data}")
 }
@@ -1111,5 +1151,70 @@ fn persistence_failure(app: &AppHandle, message_id: i64, message: &str) -> TurnF
         code: "persistence_error".to_owned(),
         message: message.to_owned(),
         budget: false,
+    }
+}
+
+#[cfg(test)]
+mod reformat_feedback_tests {
+    use super::*;
+
+    fn verdict(index: usize, op: &'static str, status: &'static str) -> EditVerdict {
+        EditVerdict {
+            index,
+            op,
+            path: "app/routes/ping.ts".to_owned(),
+            status,
+            reason: (status != "valid")
+                .then(|| "app/routes/ping.ts: cannot delete — the file does not exist".to_owned()),
+        }
+    }
+
+    /// The observed failure: the model proposed `[delete, delete, create]` for
+    /// a path that did not exist. The reformat round saw only two complaints
+    /// about that path, concluded the whole proposal was a mistaken delete, and
+    /// returned a single delete — throwing away the one edit that was correct.
+    /// The feedback has to name the valid edit, or that is a reasonable read.
+    #[test]
+    fn the_feedback_marks_which_edits_were_valid() {
+        let reasons = vec![
+            "app/routes/ping.ts: cannot delete — the file does not exist".to_owned(),
+            "app/routes/ping.ts: cannot delete — the file does not exist".to_owned(),
+        ];
+        let outcomes = vec![
+            verdict(0, "delete", "file_missing"),
+            verdict(1, "delete", "file_missing"),
+            verdict(2, "create", "valid"),
+        ];
+        let feedback = reformat_feedback(&reasons, &outcomes);
+        let json: serde_json::Value =
+            serde_json::from_str(feedback.split_once("\n\n").expect("payload").1)
+                .expect("the payload must be valid JSON");
+
+        let edits = json["edits"].as_array().expect("edits");
+        assert_eq!(edits.len(), 3, "every submitted edit is accounted for");
+        assert_eq!(edits[2]["status"], "valid");
+        assert_eq!(edits[2]["op"], "create");
+        assert_eq!(edits[0]["status"], "file_missing");
+        assert!(
+            json["request"].as_str().unwrap().contains("unchanged"),
+            "the request must say to keep the valid edits"
+        );
+    }
+
+    /// Metadata only: the feedback names operations and paths, never content.
+    #[test]
+    fn the_feedback_carries_no_file_content() {
+        let outcomes = vec![verdict(0, "create", "valid")];
+        let feedback = reformat_feedback(&[], &outcomes);
+        assert!(!feedback.contains("content"));
+    }
+
+    #[test]
+    fn a_parse_failure_has_no_edits_to_report() {
+        assert!(verdicts(None).is_empty());
+        let feedback = reformat_feedback(&["not valid JSON".to_owned()], &[]);
+        let json: serde_json::Value =
+            serde_json::from_str(feedback.split_once("\n\n").unwrap().1).unwrap();
+        assert_eq!(json["edits"].as_array().unwrap().len(), 0);
     }
 }

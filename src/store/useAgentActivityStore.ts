@@ -8,6 +8,10 @@ interface AgentActivityState {
   loaded: Record<number, boolean>;
   errors: Record<number, string | undefined>;
   plansByMessage: Record<number, AgentPlanEvent>;
+  /** Live narration for the turn in flight, keyed by message. Never persisted:
+   *  it is cleared the moment the durable message completes. */
+  thinkingByMessage: Record<number, string>;
+  roundByMessage: Record<number, { round: number; maxRounds: number }>;
   pendingInput: AgentInputRequestEvent | null;
   ensureLoaded: (messageId: number) => Promise<void>;
   refresh: (messageId: number) => Promise<void>;
@@ -34,6 +38,26 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
 
   void ipc.onAgentToolStarted(({ messageId }) => void refresh(messageId));
   void ipc.onAgentToolCompleted(({ messageId }) => void refresh(messageId));
+  void ipc.onAgentThinking(({ messageId, text }) => set((state) => ({
+    thinkingByMessage: {
+      ...state.thinkingByMessage,
+      [messageId]: (state.thinkingByMessage[messageId] ?? "") + text,
+    },
+  })));
+  void ipc.onAgentRoundStarted(({ messageId, round, maxRounds }) => set((state) => ({
+    roundByMessage: { ...state.roundByMessage, [messageId]: { round, maxRounds } },
+    // Each round narrates afresh; keeping the previous round's text would read
+    // as one long confused monologue.
+    thinkingByMessage: { ...state.thinkingByMessage, [messageId]: "" },
+  })));
+  // The durable answer supersedes the narration that produced it.
+  void ipc.onMessageComplete(({ messageId }) => set((state) => {
+    const thinking = { ...state.thinkingByMessage };
+    const rounds = { ...state.roundByMessage };
+    delete thinking[messageId];
+    delete rounds[messageId];
+    return { thinkingByMessage: thinking, roundByMessage: rounds };
+  }));
   void ipc.onAgentPlanUpdated((plan) => set((state) => ({
     plansByMessage: { ...state.plansByMessage, [plan.messageId]: plan },
   })));
@@ -47,6 +71,8 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
     loaded: {},
     errors: {},
     plansByMessage: {},
+    thinkingByMessage: {},
+    roundByMessage: {},
     pendingInput: null,
     ensureLoaded: async (messageId) => {
       if (get().loaded[messageId]) return;
@@ -56,7 +82,15 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
     clear: () => {
       const pending = get().pendingInput;
       if (pending) void ipc.cancelAgentInput(pending.messageId, pending.requestId).catch(() => {});
-      set({ callsByMessage: {}, loaded: {}, errors: {}, plansByMessage: {}, pendingInput: null });
+      set({
+        callsByMessage: {},
+        loaded: {},
+        errors: {},
+        plansByMessage: {},
+        thinkingByMessage: {},
+        roundByMessage: {},
+        pendingInput: null,
+      });
     },
   };
 });

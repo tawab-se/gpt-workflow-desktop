@@ -87,7 +87,9 @@ impl ResponsesProvider {
             ],
             stream: true,
             store: false,
-            parallel_tool_calls: false,
+            // See the note in `openai.rs`: the round loop handles a list of
+            // calls, and only a forced terminal call must stand alone.
+            parallel_tool_calls: req.tool_choice.as_str() == Some("auto"),
             max_tool_calls: req.max_tool_calls,
         };
 

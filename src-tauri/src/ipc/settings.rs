@@ -125,19 +125,19 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
     }
 
     // Phase 6 W9: the discovery guards.
-    if !(1..=200).contains(&g.max_context_files) {
+    if !(1..=2_000).contains(&g.max_context_files) {
         return Err(IpcError::InvalidInput(
-            "Maximum context files must be between 1 and 200.".into(),
+            "Maximum context files must be between 1 and 2,000.".into(),
         ));
     }
-    if !(1_000..=200_000).contains(&g.max_context_tokens) {
+    if !(1_000..=1_000_000).contains(&g.max_context_tokens) {
         return Err(IpcError::InvalidInput(
-            "Maximum context tokens must be between 1,000 and 200,000.".into(),
+            "Maximum context tokens must be between 1,000 and 1,000,000.".into(),
         ));
     }
-    if !(0..=20_000).contains(&g.max_map_tokens) {
+    if !(0..=200_000).contains(&g.max_map_tokens) {
         return Err(IpcError::InvalidInput(
-            "Maximum symbol-map tokens must be between 0 and 20,000.".into(),
+            "Maximum symbol-map tokens must be between 0 and 200,000.".into(),
         ));
     }
     if !(1..=200).contains(&g.max_search_results) {
@@ -168,11 +168,11 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
         ));
     }
     for (name, value, min, max) in [
-        ("agent rounds", g.max_agent_rounds, 1, 20),
-        ("local tool calls", g.max_local_tool_calls, 1, 50),
+        ("agent rounds", g.max_agent_rounds, 1, 40),
+        ("local tool calls", g.max_local_tool_calls, 1, 200),
         ("web search calls", g.max_web_search_calls, 0, 20),
-        ("agent tool tokens", g.max_agent_tool_tokens, 1_000, 100_000),
-        ("files per tool call", g.max_files_per_tool_call, 1, 10),
+        ("agent tool tokens", g.max_agent_tool_tokens, 1_000, 400_000),
+        ("files per tool call", g.max_files_per_tool_call, 1, 50),
         ("proposal verifications", g.max_verify_calls, 0, 5),
         ("verification seconds", g.verify_timeout_seconds, 10, 900),
     ] {

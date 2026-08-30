@@ -27,9 +27,71 @@ pub struct Changeset {
 pub struct ProposalSubmission {
     pub summary: String,
     #[serde(default)]
-    pub edits: Option<Vec<Edit>>,
+    pub edits: Option<Vec<WireEdit>>,
     #[serde(default)]
     pub draft_revision: Option<String>,
+}
+
+/// One edit exactly as it arrives on the wire: the same four keys for every
+/// operation, so no operation is cheaper for the model to emit than another.
+///
+/// `Edit` stays the internal type — externally tagged, with only the fields its
+/// operation actually uses — and everything downstream of `parse` (the store,
+/// the validator, the diff view) is unchanged. This type exists solely so the
+/// provider-facing shape can be uniform while the internal one stays honest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireEdit {
+    pub op: String,
+    pub path: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub blocks: Option<Vec<PatchBlock>>,
+}
+
+impl WireEdit {
+    /// Narrows the uniform wire shape to the operation it claims to be.
+    ///
+    /// A missing field here is a recoverable message the model can act on, not
+    /// a silently easier path: that asymmetry is what the flat schema exists to
+    /// remove.
+    pub fn into_edit(self) -> Result<Edit, ChangesetError> {
+        let WireEdit {
+            op,
+            path,
+            content,
+            blocks,
+        } = self;
+        let missing = |field: &str, op: &str| {
+            ChangesetError::Parse(format!(
+                "edit for `{path}`: `{op}` requires `{field}`, which was null"
+            ))
+        };
+        match op.as_str() {
+            "create" => Ok(Edit::Create {
+                content: content.ok_or_else(|| missing("content", "create"))?,
+                path,
+            }),
+            "replace" => Ok(Edit::Replace {
+                content: content.ok_or_else(|| missing("content", "replace"))?,
+                path,
+            }),
+            "patch" => {
+                let blocks = blocks.ok_or_else(|| missing("blocks", "patch"))?;
+                if blocks.is_empty() {
+                    return Err(ChangesetError::Parse(format!(
+                        "edit for `{path}`: `patch` requires at least one block"
+                    )));
+                }
+                Ok(Edit::Patch { path, blocks })
+            }
+            "delete" => Ok(Edit::Delete { path }),
+            other => Err(ChangesetError::Parse(format!(
+                "edit for `{path}`: unknown operation `{other}`"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +148,10 @@ pub fn parse(json: &str) -> Result<Changeset, ChangesetError> {
     match (submission.edits, submission.draft_revision) {
         (Some(edits), None) => Ok(Changeset {
             summary: submission.summary,
-            edits,
+            edits: edits
+                .into_iter()
+                .map(WireEdit::into_edit)
+                .collect::<Result<Vec<_>, _>>()?,
         }),
         (None, Some(_)) => Err(ChangesetError::Parse(
             "draft_revision must be resolved by the active agent turn".into(),
@@ -104,69 +169,61 @@ pub fn parse(json: &str) -> Result<Changeset, ChangesetError> {
 /// mode — every object closes `additionalProperties` and lists every
 /// property as required — which compatible servers accept as ordinary JSON
 /// Schema.
+/// The terminal submission schema, deliberately union-free.
+///
+/// It used to be `anyOf[array of anyOf[create|replace|patch|delete], null]`.
+/// Under strict decoding a union makes the model choose a shape by emitting a
+/// discriminator token, and `delete` was the only branch that closed the object
+/// at two fields — every other branch committed the decoder to a third, large
+/// string. Every proposal the app produced chose `delete`, including ones whose
+/// own summary said "Create …".
+///
+/// One flat shape removes that gradient: every edit carries the same four keys
+/// whatever its operation, so no operation is cheaper to emit than another.
+/// `content` and `blocks` are nullable because they do not apply to every
+/// operation; which of them is required for which `op` is enforced by
+/// `WireEdit::into_edit` and re-checked by the validator, where a wrong answer
+/// is a recoverable error message rather than a silently easier path.
 pub fn json_schema() -> serde_json::Value {
     let string = serde_json::json!({ "type": "string" });
-    let variant = |op: &str, extra: serde_json::Map<String, serde_json::Value>| {
-        let mut properties = serde_json::Map::new();
-        properties.insert(
-            "op".to_owned(),
-            serde_json::json!({ "type": "string", "enum": [op] }),
-        );
-        properties.insert("path".to_owned(), string.clone());
-        let mut required = vec!["op".to_owned(), "path".to_owned()];
-        for (key, value) in extra {
-            required.push(key.clone());
-            properties.insert(key, value);
-        }
-        serde_json::json!({
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": false
-        })
-    };
-
-    let mut content = serde_json::Map::new();
-    content.insert("content".to_owned(), string.clone());
-
-    let mut blocks = serde_json::Map::new();
-    blocks.insert(
-        "blocks".to_owned(),
-        serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": { "search": string, "replace": string },
-                "required": ["search", "replace"],
-                "additionalProperties": false
-            }
-        }),
-    );
-
     serde_json::json!({
         "type": "object",
-        "properties": {
-            "summary": { "type": "string" },
-            "edits": {
-                "anyOf": [
-                    {
-                        "type": "array",
-                        "items": {
-                            "anyOf": [
-                                variant("create", content.clone()),
-                                variant("replace", content),
-                                variant("patch", blocks),
-                                variant("delete", serde_json::Map::new())
-                            ]
-                        }
-                    },
-                    { "type": "null" }
-                ]
-            },
-            "draft_revision": { "type": ["string", "null"] }
-        },
+        "additionalProperties": false,
         "required": ["summary", "edits", "draft_revision"],
-        "additionalProperties": false
+        "properties": {
+            "summary": string,
+            "draft_revision": { "type": ["string", "null"] },
+            "edits": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op", "path", "content", "blocks"],
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["create", "replace", "patch", "delete"],
+                            "description": "create: the path does not exist. replace: rewrite an existing file. patch: change part of an existing file. delete: remove an existing file, only when removal is the request."
+                        },
+                        "path": { "type": "string" },
+                        "content": {
+                            "type": ["string", "null"],
+                            "description": "The complete file contents. Required for create and replace; null for patch and delete."
+                        },
+                        "blocks": {
+                            "type": ["array", "null"],
+                            "description": "Search-and-replace pairs. Required for patch; null for every other operation.",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["search", "replace"],
+                                "properties": { "search": string, "replace": string }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     })
 }
 
@@ -174,43 +231,106 @@ pub fn json_schema() -> serde_json::Value {
 mod schema_tests {
     use super::*;
 
-    /// The provider must be offered all four operations. If `create` ever
-    /// stops reaching the wire, every "add a file" request degrades into the
-    /// nearest op the model is still allowed to pick.
+    /// The schema must be union-free. This is the whole fix: `delete` used to
+    /// be the only branch that closed at two required fields, so under strict
+    /// decoding it was the cheapest shape to emit, and every proposal the app
+    /// ever produced chose it — including ones whose summary said "Create …".
     #[test]
-    fn offers_every_operation_to_the_provider() {
+    fn the_edit_shape_carries_no_union() {
         let schema = json_schema();
-        let variants = schema["properties"]["edits"]["anyOf"][0]["items"]["anyOf"]
+        let blob = schema.to_string();
+        for union in ["anyOf", "oneOf", "allOf"] {
+            assert!(
+                !blob.contains(union),
+                "the terminal schema still contains `{union}`"
+            );
+        }
+    }
+
+    /// Every operation costs the model exactly the same to emit: the same four
+    /// keys, all required. There is no cheapest branch to fall into.
+    #[test]
+    fn every_operation_has_identical_arity() {
+        let schema = json_schema();
+        let item = &schema["properties"]["edits"]["items"];
+        let required: Vec<&str> = item["required"]
             .as_array()
-            .expect("edit variants");
-        let ops: Vec<&str> = variants
+            .expect("required")
             .iter()
-            .map(|v| v["properties"]["op"]["enum"][0].as_str().unwrap())
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(required, vec!["op", "path", "content", "blocks"]);
+        assert_eq!(item["additionalProperties"], false);
+
+        let ops: Vec<&str> = item["properties"]["op"]["enum"]
+            .as_array()
+            .expect("op enum")
+            .iter()
+            .map(|value| value.as_str().unwrap())
             .collect();
         assert_eq!(ops, vec!["create", "replace", "patch", "delete"]);
     }
 
-    /// `create` must carry a required `content`; a create variant that only
-    /// required `op` and `path` would be indistinguishable from `delete`.
+    /// The fields that do not apply to an operation are nullable rather than
+    /// absent — that is what keeps the arity uniform.
     #[test]
-    fn create_requires_a_body() {
+    fn inapplicable_fields_are_nullable_not_missing() {
         let schema = json_schema();
-        let create = &schema["properties"]["edits"]["anyOf"][0]["items"]["anyOf"][0];
-        let required: Vec<&str> = create["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(required.contains(&"content"), "create must require content");
-        assert_eq!(create["additionalProperties"], false);
+        let properties = &schema["properties"]["edits"]["items"]["properties"];
+        assert_eq!(
+            properties["content"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        assert_eq!(
+            properties["blocks"]["type"],
+            serde_json::json!(["array", "null"])
+        );
+    }
+
+    /// Uniform arity moves the create/delete distinction out of the schema, so
+    /// the conversion has to hold it instead: a create without content is a
+    /// clear, recoverable error rather than a silently easier path.
+    #[test]
+    fn a_create_without_content_is_a_named_error() {
+        let error = parse(
+            r#"{"summary":"add ping","draft_revision":null,
+                "edits":[{"op":"create","path":"app/routes/ping.ts","content":null,"blocks":null}]}"#,
+        )
+        .expect_err("a create with no content must not parse");
+        let message = error.to_string();
+        assert!(message.contains("create"), "{message}");
+        assert!(message.contains("content"), "{message}");
+        assert!(message.contains("app/routes/ping.ts"), "{message}");
+    }
+
+    #[test]
+    fn a_patch_without_blocks_is_a_named_error() {
+        let error = parse(
+            r#"{"summary":"tweak","draft_revision":null,
+                "edits":[{"op":"patch","path":"a.ts","content":null,"blocks":null}]}"#,
+        )
+        .expect_err("a patch with no blocks must not parse");
+        assert!(error.to_string().contains("blocks"));
+    }
+
+    /// A delete carries neither, and that is legitimate — the point was never
+    /// to make deletes hard, only to stop them being the path of least
+    /// resistance for every other operation.
+    #[test]
+    fn a_delete_needs_neither_content_nor_blocks() {
+        let changeset = parse(
+            r#"{"summary":"remove old route","draft_revision":null,
+                "edits":[{"op":"delete","path":"app/routes/old.ts","content":null,"blocks":null}]}"#,
+        )
+        .expect("a delete must parse");
+        assert_eq!(changeset.edits[0].op(), EditOp::Delete);
     }
 
     #[test]
     fn parses_a_create_edit_round_trip() {
         let changeset = parse(
             r#"{"summary":"add ping route",
-                "edits":[{"op":"create","path":"app/routes/ping.ts","content":"export const x=1"}],
+                "edits":[{"op":"create","path":"app/routes/ping.ts","content":"export const x=1","blocks":null}],
                 "draft_revision":null}"#,
         )
         .expect("a well-formed create must parse");

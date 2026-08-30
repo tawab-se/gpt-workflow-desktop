@@ -1,5 +1,6 @@
 //! Bounded read-only agent orchestration.
 
+pub mod catalog;
 pub mod orchestrator;
 pub mod proposal;
 pub mod tools;

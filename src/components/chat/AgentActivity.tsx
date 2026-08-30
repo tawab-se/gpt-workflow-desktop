@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Braces, Check, ChevronRight, Circle, CircleAlert, FileCheck2, FolderSearch, Gauge, GitBranch, Globe2, Hammer, ListChecks, Loader2, MessageCircleQuestion, PencilLine, ScanSearch, Search, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BookOpen, Braces, Check, ChevronRight, Circle, CircleAlert, FileCheck2, FileCode2, FilePlus2, FolderSearch, Gauge, GitBranch, Globe2, Hammer, ListChecks, Loader2, Map, MessageCircleQuestion, PencilLine, ScanSearch, Search, Sparkles, Terminal, Trash2 } from "lucide-react";
 
 import type { AgentToolCall } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -20,6 +20,13 @@ const LABEL: Record<string, string> = {
   request_user_input: "Requested input",
   get_context_remaining: "Checked remaining capacity",
   web_search: "Searched the web",
+  get_project_overview: "Surveyed the project",
+  list_project_commands: "Checked configured commands",
+  fetch_url: "Read an external page",
+  create_file: "Added a file",
+  patch_file: "Changed a file",
+  replace_file: "Rewrote a file",
+  delete_file: "Removed a file",
   verify_proposal: "Verified proposal",
   propose_changeset: "Submitted proposal",
 };
@@ -39,6 +46,13 @@ const ACTIVE_LABEL: Record<string, string> = {
   request_user_input: "Waiting for your input…",
   get_context_remaining: "Checking remaining capacity…",
   web_search: "Searching the web…",
+  get_project_overview: "Surveying the project…",
+  list_project_commands: "Checking configured commands…",
+  fetch_url: "Reading an external page…",
+  create_file: "Adding a file…",
+  patch_file: "Changing a file…",
+  replace_file: "Rewriting a file…",
+  delete_file: "Removing a file…",
   verify_proposal: "Running the project build…",
   propose_changeset: "Submitting proposal…",
 };
@@ -49,25 +63,41 @@ export function AgentActivity({ messageId }: { messageId: number }) {
   const [open, setOpen] = useState(false);
   const calls = useAgentActivityStore((s) => s.callsByMessage[messageId] ?? EMPTY_CALLS);
   const plan = useAgentActivityStore((s) => s.plansByMessage[messageId]);
+  const thinking = useAgentActivityStore((s) => s.thinkingByMessage[messageId]);
+  const round = useAgentActivityStore((s) => s.roundByMessage[messageId]);
   const ensureLoaded = useAgentActivityStore((s) => s.ensureLoaded);
+  const narrationRef = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
     void ensureLoaded(messageId);
   }, [messageId, ensureLoaded]);
 
-  const running = calls.some((call) => call.status === "requested" || call.status === "running");
+  // Follow the narration as it streams, the way a terminal follows output.
+  useEffect(() => {
+    narrationRef.current?.scrollTo({ top: narrationRef.current.scrollHeight });
+  }, [thinking]);
+
+  // A turn is live from the moment the first round opens, not from the first
+  // tool call: the seconds before that are exactly when a blank panel reads as
+  // a hang.
+  const running =
+    round !== undefined ||
+    calls.some((call) => call.status === "requested" || call.status === "running");
   const failed = calls.filter((call) => call.status === "failed" || call.status === "blocked").length;
   const summary = useMemo(() => {
     if (running) {
       const active = [...calls].reverse().find((call) => call.status === "running" || call.status === "requested");
-      return active ? (ACTIVE_LABEL[active.toolName] ?? "Using agent tool…") : "Exploring project…";
+      const doing = active ? (ACTIVE_LABEL[active.toolName] ?? "Using agent tool…") : "Thinking…";
+      // Naming the round is what tells the user a long turn is progressing
+      // rather than stuck.
+      return round && round.round > 1 ? `${doing} · round ${round.round} of ${round.maxRounds}` : doing;
     }
     if (failed > 0) return `Activity needs attention · ${failed} failed`;
     if (calls.length === 0 && plan) return `Working plan · ${plan.steps.length} steps`;
     return `Explored context · ${calls.length} action${calls.length === 1 ? "" : "s"}`;
-  }, [calls, running, failed, plan]);
+  }, [calls, running, failed, plan, round]);
 
-  if (calls.length === 0 && !plan) return null;
+  if (calls.length === 0 && !plan && !thinking && !round) return null;
 
   return (
     <div className="border-border bg-tool-surface relative overflow-hidden rounded-lg border">
@@ -85,6 +115,19 @@ export function AgentActivity({ messageId }: { messageId: number }) {
         )}
         <span>{summary}</span>
       </button>
+
+      {/* Live narration, shown while the turn runs and dropped when the durable
+          answer arrives. It is never persisted, so it is deliberately quieter
+          than the message it precedes. */}
+      {running && thinking && (
+        <p
+          ref={narrationRef}
+          aria-live="polite"
+          className="text-muted-foreground mx-3 mb-2 max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed"
+        >
+          {thinking}
+        </p>
+      )}
 
       {open && (
         <div className="mx-3 mb-2 space-y-2">
@@ -125,6 +168,13 @@ function ActivityRow({ call }: { call: AgentToolCall }) {
     request_user_input: MessageCircleQuestion,
     get_context_remaining: Gauge,
     web_search: Globe2,
+    get_project_overview: Map,
+    list_project_commands: Terminal,
+    fetch_url: Globe2,
+    create_file: FilePlus2,
+    patch_file: PencilLine,
+    replace_file: FileCode2,
+    delete_file: Trash2,
     verify_proposal: Hammer,
     propose_changeset: FileCheck2,
   };
@@ -164,6 +214,28 @@ function activityDetail(call: AgentToolCall): string | undefined {
     }
     if (call.toolName === "apply_patch_to_proposal") return "draft only · project unchanged";
     if (call.toolName === "inspect_proposal") return `${Number(meta.fileCount ?? 0)} draft files`;
+    if (["create_file", "patch_file", "replace_file", "delete_file"].includes(call.toolName)) {
+      // The path this call touched comes from its own arguments. `resultMeta`
+      // carries the whole draft's sorted path list, so reading the last entry
+      // showed every edit as the alphabetically-last file in the draft —
+      // ten distinct creates all rendered as "vite.config.ts".
+      const args = call.argumentsJson ? (JSON.parse(call.argumentsJson) as Record<string, unknown>) : {};
+      const path = typeof args.path === "string" ? args.path : undefined;
+      const files = Number(meta.fileCount ?? 0);
+      return path ? `${path} · ${files} in draft` : "draft only · project unchanged";
+    }
+    if (call.toolName === "get_project_overview") {
+      const frameworks = Array.isArray(meta.frameworks) ? (meta.frameworks as string[]) : [];
+      const files = Number(meta.fileCount ?? 0);
+      return frameworks.length > 0 ? `${files} files · ${frameworks.join(", ")}` : `${files} files`;
+    }
+    if (call.toolName === "list_project_commands") {
+      const configured = Array.isArray(meta.configured) ? (meta.configured as string[]) : [];
+      return configured.length > 0 ? configured.join(", ") : "none configured";
+    }
+    if (call.toolName === "fetch_url") {
+      return [meta.host, meta.status].filter(Boolean).join(" · ") || undefined;
+    }
     if (call.toolName === "verify_proposal") {
       if (meta.ran !== true) return `not run · ${String(meta.reason ?? "unavailable")}`;
       const stage = String(meta.stage ?? "build");

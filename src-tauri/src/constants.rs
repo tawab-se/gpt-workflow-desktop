@@ -17,10 +17,10 @@ pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
 pub const START_TIMEOUT_SECONDS: u64 = 120;
 pub const TEST_TIMEOUT_SECONDS: u64 = 600;
 pub const READINESS_TIMEOUT_SECONDS: u64 = 60;
-pub const MAX_CONTEXT_FILES: usize = 20;
-pub const MAX_CONTEXT_TOKENS: usize = 24_000;
-pub const MAX_MAP_TOKENS: usize = 2_000;
-pub const MAX_SEARCH_RESULTS: usize = 40;
+pub const MAX_CONTEXT_FILES: usize = 400;
+pub const MAX_CONTEXT_TOKENS: usize = 200_000;
+pub const MAX_MAP_TOKENS: usize = 60_000;
+pub const MAX_SEARCH_RESULTS: usize = 120;
 pub const DISCOVERY_TIMEOUT_SECONDS: u64 = 15;
 
 /// Image attachments (design references sent alongside a message). 8 MB
@@ -79,8 +79,8 @@ pub const EXPECTED_COMPLETION_TOKENS: i64 = 4_000;
 
 /// Section 18: activity-log retention, pruned at startup.
 pub const LOG_RETENTION_DAYS: i64 = 30;
-pub const MAX_AGENT_ROUNDS: i64 = 6;
-pub const MAX_LOCAL_TOOL_CALLS: i64 = 12;
+pub const MAX_AGENT_ROUNDS: i64 = 16;
+pub const MAX_LOCAL_TOOL_CALLS: i64 = 60;
 pub const MAX_WEB_SEARCH_CALLS: i64 = 3;
 /// Verifications the Agent may run in one turn. Each spawns the project's own
 /// build or test command, so this is deliberately small.
@@ -88,8 +88,13 @@ pub const MAX_VERIFY_CALLS: i64 = 2;
 /// Ceiling on one verification. Well under a stage timeout: a build slow
 /// enough to exceed this belongs in a run, not inside a turn.
 pub const VERIFY_TIMEOUT_SECONDS: i64 = 180;
-pub const MAX_AGENT_TOOL_TOKENS: i64 = 16_000;
-pub const MAX_FILES_PER_TOOL_CALL: i64 = 5;
+/// Deliberately close to, but under, a 200k context window. The Agent should
+/// read whatever it needs, so this is not a rationing budget — it is the last
+/// thing standing between a long retrieval turn and a hard provider error when
+/// the request exceeds the window. Lower it only to cap spend, never to shape
+/// behaviour.
+pub const MAX_AGENT_TOOL_TOKENS: i64 = 150_000;
+pub const MAX_FILES_PER_TOOL_CALL: i64 = 25;
 
 /// Section 12 default shell, `cfg`-gated per PLAN decision 10 so Phase 5 has a
 /// boundary to build against rather than a hardcode to unpick.

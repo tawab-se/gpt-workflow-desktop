@@ -46,17 +46,55 @@ pub struct AgentCompletion {
 /// its text is only forwarded to the real sink — and thereby into the durable
 /// assistant message — once the round is known to be terminal. Intermediate
 /// retrieval narration is discarded, never persisted or shown as the answer.
+/// Sits between the model and the durable sink for the length of one round.
+///
+/// Two different questions get two different answers here. *What is persisted*
+/// is only the terminal round's prose — retrieval narration is working-out, not
+/// the answer, and it would pollute the saved transcript. *What is shown* is
+/// every delta as it arrives, because a turn that spends four rounds reading
+/// files with a blank screen in front of the user looks indistinguishable from
+/// one that has hung.
+///
+/// So deltas are buffered for the durable sink and simultaneously emitted live
+/// as `agent:thinking`. The UI renders those in a transient area it clears when
+/// the durable message lands.
 struct RoundSink<'a> {
     inner: &'a mut dyn Sink,
     round_text: String,
+    app: AppHandle,
+    conversation_id: i64,
+    message_id: i64,
+    round: i64,
 }
 
 impl<'a> RoundSink<'a> {
-    fn new(inner: &'a mut dyn Sink) -> Self {
+    fn new(inner: &'a mut dyn Sink, app: &AppHandle, ctx: &AgentRunContext<'_>) -> Self {
         Self {
             inner,
             round_text: String::new(),
+            app: app.clone(),
+            conversation_id: ctx.conversation_id,
+            message_id: ctx.message_id,
+            round: 0,
         }
+    }
+
+    /// Announces a round so the UI can say which one is running and why the
+    /// turn is still going.
+    fn begin_round(&mut self, round: i64, of: i64) {
+        self.round = round;
+        self.round_text.clear();
+        self.app
+            .emit(
+                "agent:round_started",
+                json!({
+                    "conversationId": self.conversation_id,
+                    "messageId": self.message_id,
+                    "round": round,
+                    "maxRounds": of,
+                }),
+            )
+            .ok();
     }
 
     /// Forward the current round's text to the durable sink because the round
@@ -69,7 +107,9 @@ impl<'a> RoundSink<'a> {
     }
 
     /// Discard the current round's text because the round was intermediate or
-    /// an invalid mixed round; nothing reaches the durable message.
+    /// an invalid mixed round; nothing reaches the durable message. The live
+    /// narration stays on screen until the round that replaces it, so the user
+    /// keeps seeing what happened rather than watching text vanish.
     fn discard(&mut self) {
         self.round_text.clear();
     }
@@ -97,7 +137,7 @@ async fn run_chat_completions(
 ) -> Result<AgentCompletion, ModelError> {
     let db = app.state::<Db>();
     let provider = crate::model::openai::OpenAiProvider::new(ctx.provider);
-    let mut round_sink = RoundSink::new(sink);
+    let mut round_sink = RoundSink::new(sink, app, &ctx);
     let mut messages = crate::model::openai::initial_messages(req)?;
     let changeset = req
         .provider_tools()
@@ -136,6 +176,7 @@ async fn run_chat_completions(
     }
 
     for round in 1..=req.agent.max_rounds {
+        round_sink.begin_round(round, req.agent.max_rounds);
         if token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
@@ -205,7 +246,15 @@ async fn run_chat_completions(
         let cost = record_usage(app, &db, &ctx, completed.usage)?;
         audit_round_completed(&db, &ctx, round, started, completed.usage, cost);
         if completed.tool_calls.is_empty() {
+            let prose = round_sink.round_text.clone();
             round_sink.commit();
+            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
+                audit_auto_seal(&db, &ctx, round);
+                return Ok(AgentCompletion {
+                    outcome: AgentTurnOutcome::Proposed { changeset_call },
+                    citations: Vec::new(),
+                });
+            }
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Responded,
                 citations: Vec::new(),
@@ -429,7 +478,129 @@ fn chat_tools_unsupported(error: &ModelError) -> bool {
 impl Sink for RoundSink<'_> {
     fn on_delta(&mut self, text: &str) {
         self.round_text.push_str(text);
+        // Live and ephemeral: this is what the user watches. Whether it also
+        // becomes part of the saved message is decided later, by commit or
+        // discard, and does not change what is shown now.
+        self.app
+            .emit(
+                "agent:thinking",
+                json!({
+                    "conversationId": self.conversation_id,
+                    "messageId": self.message_id,
+                    "round": self.round,
+                    "text": text,
+                }),
+            )
+            .ok();
     }
+}
+
+/// Sent once when a turn tries to end on a promise. It states a fact about the
+/// harness the model cannot observe: there is no later turn to finish in.
+const CONTINUE_NUDGE: &str = "This turn ends the moment you stop calling tools, and the proposal draft is discarded with it — there is no later turn to finish in. Do the work you just described now, in this turn, and end with propose_changeset. If you genuinely cannot continue, say what is blocking you instead.";
+
+fn audit_continuation(db: &Db, ctx: &AgentRunContext<'_>, round: i64) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "turn tried to end on a promise; asked it to finish",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "round": round,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Whether prose ends by promising work rather than delivering it.
+///
+/// A round with no tool calls ends the turn, so a model that signs off with
+/// "next I will implement the page" has silently abandoned the task — there is
+/// no next round to do it in. Recorded turns ended exactly that way, after a
+/// single `list_project_files`, with nothing built.
+///
+/// Deliberately conservative and last-line only: a false negative leaves the
+/// old behaviour untouched, while a false positive costs one extra round.
+fn announces_unfinished_work(prose: &str) -> bool {
+    let Some(tail) = prose.lines().rfind(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let tail = tail.to_ascii_lowercase();
+    const PROMISES: [&str; 10] = [
+        "i will ",
+        "i'll ",
+        "next, i",
+        "next i ",
+        "let me ",
+        "let's ",
+        "proceeding",
+        "proceed with",
+        "i am going to",
+        "i'm going to",
+    ];
+    PROMISES.iter().any(|promise| tail.contains(promise))
+}
+
+fn audit_auto_seal(db: &Db, ctx: &AgentRunContext<'_>, round: i64) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "sealed a draft the turn built but never submitted",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "round": round,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Seals a draft the turn built but never submitted.
+///
+/// A turn can reach an ending — terminal prose, or a runtime ceiling — with
+/// files sitting in the proposal workspace and no `propose_changeset` call. The
+/// draft is turn-local, so it was silently discarded and the user saw an answer
+/// about work that no longer existed. Two recorded turns lost a three-file and
+/// a ten-file scaffold that way.
+///
+/// Every `apply` validates the whole draft, so a non-empty draft is already
+/// applicable; sealing it changes nothing about safety, because the user still
+/// reviews the diff and still clicks Apply. `summary` is the prose the turn
+/// produced, which is what the model was writing *about* the draft.
+fn seal_unsubmitted_draft(
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    root: &Path,
+    summary: &str,
+) -> Option<ToolCall> {
+    let guard = proposal.lock().ok()?;
+    if !guard.is_active() {
+        return None;
+    }
+    let changeset = guard.finalize(root, guard.revision()?).ok()?;
+    let summary = summary.trim();
+    let summary = if summary.is_empty() {
+        changeset.summary.clone()
+    } else {
+        summary.lines().next().unwrap_or(summary).trim().to_owned()
+    };
+    let arguments = serde_json::to_string(&json!({
+        "summary": summary,
+        "draft_revision": null,
+        "edits": changeset.edits,
+    }))
+    .ok()?;
+    Some(ToolCall {
+        call_id: format!("devloop-auto-seal-{}", changeset.edits.len()),
+        name: crate::changeset::schema::TOOL_NAME.to_owned(),
+        arguments,
+    })
 }
 
 pub async fn run(
@@ -447,7 +618,7 @@ pub async fn run(
     }
     let db = app.state::<Db>();
     let provider = ResponsesProvider::new(ctx.provider);
-    let mut round_sink = RoundSink::new(sink);
+    let mut round_sink = RoundSink::new(sink, app, &ctx);
     let mut input = initial_input(req)?;
     let system_prompt = req.system_prompt();
     let changeset = req
@@ -461,6 +632,7 @@ pub async fn run(
     let mut tool_tokens = 0i64;
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
+    let mut continuation_used = false;
     let mut seen_local_calls = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
     let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
@@ -469,6 +641,7 @@ pub async fn run(
     let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
+        round_sink.begin_round(round, req.agent.max_rounds);
         if token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
@@ -554,7 +727,35 @@ pub async fn run(
         let function_calls = completed.function_calls;
         if function_calls.is_empty() {
             // Terminal prose: this round's text is the durable answer.
+            let prose = round_sink.round_text.clone();
+            // A model that signed off with "next I will…" has not finished:
+            // stopping here is what ends the turn. Give it one round to do the
+            // work it just promised, rather than shipping the promise.
+            if !continuation_used
+                && round < req.agent.max_rounds
+                && announces_unfinished_work(&prose)
+            {
+                continuation_used = true;
+                round_sink.discard();
+                audit_continuation(&db, &ctx, round);
+                input.extend(completed.output);
+                input.push(json!({
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": CONTINUE_NUDGE}]
+                }));
+                continue;
+            }
             round_sink.commit();
+            // A draft built this turn and never submitted would otherwise be
+            // discarded with the workspace, leaving prose that describes work
+            // the user never gets to review.
+            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
+                audit_auto_seal(&db, &ctx, round);
+                return Ok(AgentCompletion {
+                    outcome: AgentTurnOutcome::Proposed { changeset_call },
+                    citations,
+                });
+            }
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Responded,
                 citations,
@@ -1125,7 +1326,7 @@ async fn run_anthropic(
 ) -> Result<AgentCompletion, ModelError> {
     let db = app.state::<Db>();
     let provider = AnthropicProvider::new(ctx.provider);
-    let mut round_sink = RoundSink::new(sink);
+    let mut round_sink = RoundSink::new(sink, app, &ctx);
     let mut messages = initial_messages(req)?;
     let system_prompt = req.system_prompt();
     let changeset = req
@@ -1151,6 +1352,7 @@ async fn run_anthropic(
     let mut tool_tokens = 0i64;
     let mut citations = Vec::new();
     let mut protocol_correction_used = false;
+    let mut continuation_used = false;
     let mut seen_local_calls = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
     let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
@@ -1159,6 +1361,7 @@ async fn run_anthropic(
     let mut pending_limit: Option<AgentLimitKind> = None;
 
     for round in 1..=req.agent.max_rounds {
+        round_sink.begin_round(round, req.agent.max_rounds);
         if token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
@@ -1244,7 +1447,32 @@ async fn run_anthropic(
         let function_calls = completed.tool_calls;
         if function_calls.is_empty() {
             // Terminal prose: this round's text is the durable answer.
+            let prose = round_sink.round_text.clone();
+            // A model that signed off with "next I will…" has not finished:
+            // stopping here is what ends the turn. Give it one round to do the
+            // work it just promised, rather than shipping the promise.
+            if !continuation_used
+                && round < req.agent.max_rounds
+                && announces_unfinished_work(&prose)
+            {
+                continuation_used = true;
+                round_sink.discard();
+                audit_continuation(&db, &ctx, round);
+                messages.push(json!({"role":"assistant","content":completed.output}));
+                messages.push(json!({"role":"user","content":CONTINUE_NUDGE}));
+                continue;
+            }
             round_sink.commit();
+            // A draft built this turn and never submitted would otherwise be
+            // discarded with the workspace, leaving prose that describes work
+            // the user never gets to review.
+            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
+                audit_auto_seal(&db, &ctx, round);
+                return Ok(AgentCompletion {
+                    outcome: AgentTurnOutcome::Proposed { changeset_call },
+                    citations,
+                });
+            }
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Responded,
                 citations,
@@ -1702,7 +1930,42 @@ fn sanitize_arguments(name: &str, arguments: &str) -> String {
             "option_count": value.get("options").and_then(Value::as_array).map_or(0, Vec::len),
             "question_chars": value.get("question").and_then(Value::as_str).map_or(0, str::len)
         }),
-        tools::GET_CONTEXT_REMAINING => json!({}),
+        tools::GET_CONTEXT_REMAINING | tools::LIST_PROJECT_COMMANDS => json!({}),
+        // The edit tools must sanitize to something that distinguishes one
+        // call from another. They previously fell through to the catch-all
+        // below, which made every `create_file` share the key
+        // `create_file:{}` — so the second create of a turn was blocked as a
+        // duplicate of the first no matter which file it named.
+        tools::CREATE_FILE | tools::REPLACE_FILE => json!({
+            "path": safe_path(value.get("path")),
+            "content_chars": value.get("content").and_then(Value::as_str).map_or(-1i64, |c| c.len() as i64)
+        }),
+        tools::PATCH_FILE => json!({
+            "path": safe_path(value.get("path")),
+            "block_count": value.get("blocks").and_then(Value::as_array).map_or(0, Vec::len),
+            "search_chars": value.get("blocks").and_then(Value::as_array).map(|blocks| blocks.iter()
+                .map(|block| block.get("search").and_then(Value::as_str).map_or(0, str::len)).collect::<Vec<_>>()).unwrap_or_default()
+        }),
+        tools::DELETE_FILE => json!({ "path": safe_path(value.get("path")) }),
+        // Without this, verifying `build` and then `test` looked like the same
+        // call and the second was blocked.
+        tools::VERIFY_PROPOSAL => json!({ "stage": value.get("stage") }),
+        tools::GET_PROJECT_OVERVIEW => json!({
+            "max_directories": value.get("max_directories"),
+            "max_files": value.get("max_files")
+        }),
+        // Host and path distinguish one page from another; the query string is
+        // reduced to a length because it is where a token would hide.
+        tools::FETCH_URL => {
+            let raw = value.get("url").and_then(Value::as_str).unwrap_or_default();
+            let parsed = reqwest::Url::parse(raw).ok();
+            json!({
+                "host": parsed.as_ref().and_then(|url| url.host_str().map(str::to_owned)),
+                "path": parsed.as_ref().map(|url| url.path().to_owned()),
+                "query_chars": parsed.as_ref().and_then(|url| url.query()).map_or(0, str::len),
+                "max_chars": value.get("max_chars")
+            })
+        }
         tools::INSPECT_PROPOSAL => json!({
             "paths":value.get("paths").and_then(Value::as_array).map(|items|items.iter().map(|item|safe_path(Some(item))).collect::<Vec<_>>()).unwrap_or_default(),
             "include_diff":value.get("include_diff"),"max_diff_chars":value.get("max_diff_chars")
@@ -1749,13 +2012,29 @@ fn tool_error_code(error: &str) -> &'static str {
     }
 }
 
+/// What the audit trail records for a failed tool call.
+///
+/// This used to replace three codes with a fixed sentence — `invalid_path`
+/// became "Path failed project safety validation" whatever the actual cause —
+/// which made those failures undiagnosable after the fact: the trail said a
+/// path was rejected but never which rule rejected it. The real message is kept
+/// instead, redacted, which is what every other code already did.
 fn audit_error_message(error: &str) -> String {
-    match tool_error_code(error) {
-        "invalid_path" => "Path failed project safety validation".into(),
-        "invalid_regex" => "Regular expression failed bounded validation".into(),
-        "invalid_arguments" => "Tool arguments failed schema validation".into(),
-        code => crate::secrets::redact(&format!("Tool failed with {code}")),
-    }
+    let code = tool_error_code(error);
+    // Errors are conventionally `code: detail`; keep the detail, drop the
+    // duplicated prefix.
+    let detail = error
+        .split_once(": ")
+        .filter(|(prefix, _)| *prefix == code)
+        .map(|(_, detail)| detail)
+        .unwrap_or(error)
+        .trim();
+    let message = if detail.is_empty() {
+        format!("Tool failed with {code}")
+    } else {
+        format!("{code}: {detail}")
+    };
+    crate::secrets::redact(&message)
 }
 
 fn enforce_budget(
@@ -1989,6 +2268,192 @@ fn record_web_calls(
 }
 
 #[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_arguments;
+    use crate::agent::tools::TOOL_CATALOG;
+
+    /// Representative arguments per tool, differing only in the field that
+    /// should make two calls distinct.
+    fn two_distinct_calls(name: &str) -> Option<(String, String)> {
+        let pair = match name {
+            "create_file" | "replace_file" => (
+                r#"{"path":"a/one.ts","content":"one"}"#,
+                r#"{"path":"a/two.ts","content":"two"}"#,
+            ),
+            "delete_file" => (r#"{"path":"a/one.ts"}"#, r#"{"path":"a/two.ts"}"#),
+            "patch_file" => (
+                r#"{"path":"a/one.ts","blocks":[{"search":"x","replace":"y"}]}"#,
+                r#"{"path":"a/two.ts","blocks":[{"search":"x","replace":"y"}]}"#,
+            ),
+            "read_project_files" => (
+                r#"{"files":[{"path":"a.ts","start_line":null,"end_line":null}]}"#,
+                r#"{"files":[{"path":"b.ts","start_line":null,"end_line":null}]}"#,
+            ),
+            "list_project_files" => (
+                r#"{"path_prefix":"src","query":null,"extensions":null,"max_results":null}"#,
+                r#"{"path_prefix":"app","query":null,"extensions":null,"max_results":null}"#,
+            ),
+            "inspect_project_paths" => (
+                r#"{"paths":[{"path":"a.ts","intended_operation":"create"}]}"#,
+                r#"{"paths":[{"path":"b.ts","intended_operation":"create"}]}"#,
+            ),
+            "search_project" => (
+                r#"{"query":"one","path_prefix":"src","max_results":null}"#,
+                r#"{"query":"one","path_prefix":"app","max_results":null}"#,
+            ),
+            "search_project_text" => (
+                r#"{"query":"a","mode":"literal","path_prefix":"src","include_globs":[],"case_sensitive":false,"context_lines":0,"max_results":10}"#,
+                r#"{"query":"a","mode":"literal","path_prefix":"app","include_globs":[],"case_sensitive":false,"context_lines":0,"max_results":10}"#,
+            ),
+            "inspect_symbols" => (
+                r#"{"files":["a.ts"],"symbol_query":null,"max_symbols_per_file":null}"#,
+                r#"{"files":["b.ts"],"symbol_query":null,"max_symbols_per_file":null}"#,
+            ),
+            "get_git_context" => (
+                r#"{"paths":["a.ts"],"include_diff":true,"max_diff_chars":null}"#,
+                r#"{"paths":["b.ts"],"include_diff":true,"max_diff_chars":null}"#,
+            ),
+            "get_run_diagnostics" => (
+                r#"{"run_id":1,"failed_only":true,"max_excerpt_chars":null}"#,
+                r#"{"run_id":2,"failed_only":true,"max_excerpt_chars":null}"#,
+            ),
+            "inspect_proposal" => (
+                r#"{"paths":["a.ts"],"include_diff":true,"max_diff_chars":100}"#,
+                r#"{"paths":["b.ts"],"include_diff":true,"max_diff_chars":100}"#,
+            ),
+            "get_project_overview" => (
+                r#"{"max_directories":10,"max_files":10}"#,
+                r#"{"max_directories":60,"max_files":40}"#,
+            ),
+            "fetch_url" => (
+                r#"{"url":"https://example.com/a","max_chars":null}"#,
+                r#"{"url":"https://example.com/b","max_chars":null}"#,
+            ),
+            "apply_patch_to_proposal" | "propose_changeset" => (
+                r#"{"summary":"s","draft_revision":null,"edits":[{"op":"create","path":"a.ts","content":"x","blocks":null}]}"#,
+                r#"{"summary":"s","draft_revision":null,"edits":[{"op":"create","path":"b.ts","content":"x","blocks":null}]}"#,
+            ),
+            "update_plan" => (
+                r#"{"explanation":null,"steps":[{"step":"a","status":"pending"}]}"#,
+                r#"{"explanation":null,"steps":[{"step":"a","status":"pending"},{"step":"b","status":"pending"}]}"#,
+            ),
+            "request_user_input" => (
+                r#"{"question":"a","options":[]}"#,
+                r#"{"question":"a longer question","options":[]}"#,
+            ),
+            "verify_proposal" => (r#"{"stage":"build"}"#, r#"{"stage":"test"}"#),
+            // Genuinely argument-free: two calls really are the same call.
+            "get_context_remaining" | "list_project_commands" | "web_search" => return None,
+            _ => return None,
+        };
+        Some((pair.0.to_owned(), pair.1.to_owned()))
+    }
+
+    /// The duplicate guard keys on the *sanitized* arguments, so a tool that
+    /// sanitizes two different calls to the same value makes the second one
+    /// unrepeatable for the rest of the turn.
+    ///
+    /// This is not hypothetical: the four edit tools shipped without a match
+    /// arm, fell through to the catch-all `{}`, and every `create_file` after
+    /// the first was blocked as a duplicate of it — whatever file it named. A
+    /// turn burned five of its sixteen rounds that way and never proposed.
+    #[test]
+    fn distinct_calls_never_sanitize_to_the_same_key() {
+        for tool in TOOL_CATALOG {
+            let Some((first, second)) = two_distinct_calls(tool.name) else {
+                continue;
+            };
+            let one = sanitize_arguments(tool.name, &first);
+            let two = sanitize_arguments(tool.name, &second);
+            assert_ne!(
+                one, two,
+                "`{}` collapses two different calls to the same duplicate key: {one}",
+                tool.name
+            );
+        }
+    }
+
+    /// A tool with arguments that sanitizes to `{}` has fallen through to the
+    /// catch-all, which is how the collision above happened silently.
+    #[test]
+    fn no_tool_with_arguments_falls_through_to_the_catch_all() {
+        for tool in TOOL_CATALOG {
+            let Some((first, _)) = two_distinct_calls(tool.name) else {
+                continue;
+            };
+            assert_ne!(
+                sanitize_arguments(tool.name, &first),
+                "{}",
+                "`{}` has no sanitize arm — add one beside the others",
+                tool.name
+            );
+        }
+    }
+
+    /// Sanitizing is also what the audit trail stores, so it must stay
+    /// metadata: shapes and sizes, never file contents.
+    #[test]
+    fn file_contents_never_reach_the_audit_trail() {
+        let sanitized = sanitize_arguments(
+            "create_file",
+            r#"{"path":"src/secret.ts","content":"const apiKey = 'sk-live-do-not-store';"}"#,
+        );
+        assert!(!sanitized.contains("sk-live"), "{sanitized}");
+        assert!(!sanitized.contains("apiKey"), "{sanitized}");
+        assert!(sanitized.contains("src/secret.ts"));
+        assert!(sanitized.contains("content_chars"));
+    }
+
+    /// A path that escapes the project is recorded as such rather than stored.
+    #[test]
+    fn escaping_paths_are_marked_not_recorded() {
+        let sanitized = sanitize_arguments("delete_file", r#"{"path":"../../etc/passwd"}"#);
+        assert!(sanitized.contains("<invalid-path>"), "{sanitized}");
+        assert!(!sanitized.contains("passwd"), "{sanitized}");
+    }
+
+    /// A failed call has to say why, or a failure like round 12 of the turn
+    /// that prompted these tests -- `apply_patch_to_proposal` rejecting three
+    /// ordinary-looking paths -- leaves nothing to diagnose from.
+    #[test]
+    fn a_failure_records_its_actual_cause() {
+        let message = super::audit_error_message(
+            "invalid_path: `app/x.tsx` resolves outside the project root",
+        );
+        assert!(
+            message.contains("resolves outside the project root"),
+            "{message}"
+        );
+        assert!(message.starts_with("invalid_path:"), "{message}");
+        assert!(
+            !message.contains("failed project safety validation"),
+            "{message}"
+        );
+    }
+
+    /// An error with no `code: detail` shape keeps its text rather than being
+    /// flattened to a category, which is the whole point.
+    #[test]
+    fn an_unprefixed_error_keeps_its_text() {
+        let message = super::audit_error_message("proposal_empty");
+        assert!(message.contains("proposal_empty"), "{message}");
+    }
+
+    /// A URL's query string is where a token hides, so it is reduced to a
+    /// length while host and path stay legible.
+    #[test]
+    fn fetch_url_keeps_the_page_but_not_the_query() {
+        let sanitized = sanitize_arguments(
+            "fetch_url",
+            r#"{"url":"https://api.example.com/docs?token=secret-value","max_chars":null}"#,
+        );
+        assert!(sanitized.contains("api.example.com"), "{sanitized}");
+        assert!(sanitized.contains("/docs"), "{sanitized}");
+        assert!(!sanitized.contains("secret-value"), "{sanitized}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::proposal_shape;
     use serde_json::json;
@@ -2058,5 +2523,54 @@ mod tests {
         assert_eq!(shape["operations"], json!(["<missing>", "create"]));
         assert_eq!(shape["paths"], json!(["a.ts", "<missing>"]));
         assert_eq!(shape["edit_count"], 2);
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::announces_unfinished_work;
+
+    /// A turn ends the moment the model stops calling tools, so prose that
+    /// promises the next step has abandoned the task. These are the shapes that
+    /// actually ended recorded turns with nothing built.
+    #[test]
+    fn a_promise_of_more_work_is_recognised() {
+        for prose in [
+            "There are no files yet.\n\nNext, I will plan the page structure and then proceed with the implementation.",
+            "I'll now create the landing page files.",
+            "Let me start by scaffolding the project.",
+            "Understood. Proceeding with the implementation.",
+            "I am going to add the missing route.",
+        ] {
+            assert!(
+                announces_unfinished_work(prose),
+                "should have been treated as unfinished: {prose:?}"
+            );
+        }
+    }
+
+    /// A finished answer must not be nudged: that would cost a round and read
+    /// as the agent talking to itself.
+    #[test]
+    fn a_finished_answer_is_left_alone() {
+        for prose in [
+            "The project is a Remix app with three routes: /, /health, and /ping.",
+            "I cannot answer that without the build output; no run has been recorded yet.",
+            "Done — the proposal adds app/routes/ping.ts and updates the route table.",
+            "",
+        ] {
+            assert!(
+                !announces_unfinished_work(prose),
+                "should have been treated as finished: {prose:?}"
+            );
+        }
+    }
+
+    /// Only the closing line decides. A plan that mentions future steps in the
+    /// middle and then delivers is finished.
+    #[test]
+    fn only_the_closing_line_counts() {
+        let prose = "I will need to check the router first.\n\nThe route table lives in app/root.tsx and already registers every page.";
+        assert!(!announces_unfinished_work(prose));
     }
 }

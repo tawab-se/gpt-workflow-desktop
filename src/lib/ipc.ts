@@ -706,6 +706,26 @@ export interface AgentFallbackEvent { conversationId: number; message: string; }
 export function onAgentFallback(handler: (event: AgentFallbackEvent) => void): Promise<UnlistenFn> {
   return listen<AgentFallbackEvent>("agent:fallback", (e) => handler(e.payload));
 }
+/** Live narration from the model while a turn is still running. Ephemeral: it
+ *  is never persisted, and it is replaced when the durable message arrives. */
+export interface AgentThinkingEvent {
+  conversationId: number;
+  messageId: number;
+  round: number;
+  text: string;
+}
+export function onAgentThinking(handler: (event: AgentThinkingEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentThinkingEvent>("agent:thinking", (e) => handler(e.payload));
+}
+export interface AgentRoundEvent {
+  conversationId: number;
+  messageId: number;
+  round: number;
+  maxRounds: number;
+}
+export function onAgentRoundStarted(handler: (event: AgentRoundEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentRoundEvent>("agent:round_started", (e) => handler(e.payload));
+}
 export function onAgentPlanUpdated(handler: (event: AgentPlanEvent) => void): Promise<UnlistenFn> {
   return listen<AgentPlanEvent>("agent:plan_updated", (e) => handler(e.payload));
 }

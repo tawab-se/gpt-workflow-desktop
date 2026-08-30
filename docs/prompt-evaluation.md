@@ -5,7 +5,7 @@ providers, and the worksheet for recording results. This document is the
 authoritative acceptance record for V3 (see `prompts/v3-phase-6-*`); V3 is not
 considered fully accepted from static checks alone.
 
-- Prompt version: `devloop-agent-v3.3`
+- Prompt version: `devloop-agent-v3.4`
 - Renderer version: `devloop-renderer-v3.6`
 
 ## Provider parity matrix

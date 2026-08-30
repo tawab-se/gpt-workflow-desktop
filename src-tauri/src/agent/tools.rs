@@ -41,6 +41,27 @@ pub const UPDATE_PLAN: &str = "update_plan";
 pub const REQUEST_USER_INPUT: &str = "request_user_input";
 pub const GET_CONTEXT_REMAINING: &str = "get_context_remaining";
 pub const VERIFY_PROPOSAL: &str = "verify_proposal";
+/// The four single-purpose edit tools, declared in `tools.json`. An operation
+/// is chosen by picking one of these, never by a tag inside a union.
+pub const CREATE_FILE: &str = "create_file";
+pub const PATCH_FILE: &str = "patch_file";
+pub const REPLACE_FILE: &str = "replace_file";
+pub const DELETE_FILE: &str = "delete_file";
+pub const EDIT_TOOLS: [&str; 4] = [CREATE_FILE, PATCH_FILE, REPLACE_FILE, DELETE_FILE];
+pub const GET_PROJECT_OVERVIEW: &str = "get_project_overview";
+pub const LIST_PROJECT_COMMANDS: &str = "list_project_commands";
+pub const FETCH_URL: &str = "fetch_url";
+/// Tools whose schema, description, and roster line all come from
+/// `tools.json`. Everything else is still declared inline below.
+pub const DECLARED_TOOLS: [&str; 7] = [
+    GET_PROJECT_OVERVIEW,
+    LIST_PROJECT_COMMANDS,
+    FETCH_URL,
+    CREATE_FILE,
+    PATCH_FILE,
+    REPLACE_FILE,
+    DELETE_FILE,
+];
 
 const MAX_LIST_RESULTS: i64 = 200;
 const MAX_EXTENSIONS: usize = 20;
@@ -145,6 +166,37 @@ pub const TOOL_CATALOG: &[ToolDefinition] = &[
     definition(
         GET_CONTEXT_REMAINING,
         ToolAuthority::ControlTurn,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        GET_PROJECT_OVERVIEW,
+        ToolAuthority::ReadProject,
+        BudgetClass::Content,
+    ),
+    definition(
+        LIST_PROJECT_COMMANDS,
+        ToolAuthority::ReadProject,
+        BudgetClass::Metadata,
+    ),
+    definition(FETCH_URL, ToolAuthority::ReadExternal, BudgetClass::Hosted),
+    definition(
+        CREATE_FILE,
+        ToolAuthority::MutateProposalOverlay,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        PATCH_FILE,
+        ToolAuthority::MutateProposalOverlay,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        REPLACE_FILE,
+        ToolAuthority::MutateProposalOverlay,
+        BudgetClass::Metadata,
+    ),
+    definition(
+        DELETE_FILE,
+        ToolAuthority::MutateProposalOverlay,
         BudgetClass::Metadata,
     ),
     definition(
@@ -270,12 +322,20 @@ impl ToolRegistry {
                 .into_iter()
                 .collect();
         }
-        specs(
+        let mut specs = specs(
             changeset,
             self.availability,
             self.interactive,
             self.proposal_enabled,
-        )
+        );
+        // `fetch_url` rides the same external-access gate as hosted web search:
+        // both reach outside the project, and one switch governs that.
+        if self.web_search_enabled {
+            if let Some(tool) = super::catalog::find(FETCH_URL) {
+                specs.push(super::catalog::spec(tool));
+            }
+        }
+        specs
     }
 
     pub fn web_search_enabled(&self) -> bool {
@@ -293,6 +353,8 @@ impl ToolRegistry {
                 GET_RUN_DIAGNOSTICS => self.availability.diagnostics,
                 REQUEST_USER_INPUT => self.interactive,
                 APPLY_PATCH_TO_PROPOSAL | INSPECT_PROPOSAL => self.proposal_enabled,
+                name if EDIT_TOOLS.contains(&name) => self.proposal_enabled,
+                GET_PROJECT_OVERVIEW | LIST_PROJECT_COMMANDS => true,
                 // Needs a draft to rehearse and a committed tree to export.
                 VERIFY_PROPOSAL => self.proposal_enabled && self.availability.git,
                 _ => true,
@@ -368,6 +430,11 @@ pub fn specs(
             "run_id":{"type":["integer","null"]},"failed_only":{"type":"boolean"},
             "max_excerpt_chars":{"type":["integer","null"]}},"required":["run_id","failed_only","max_excerpt_chars"]}}));
     }
+    for name in [GET_PROJECT_OVERVIEW, LIST_PROJECT_COMMANDS] {
+        if let Some(tool) = super::catalog::find(name) {
+            specs.push(super::catalog::spec(tool));
+        }
+    }
     specs.push(json!({"type":"function","name":INSPECT_PROJECT_PATHS,"description":DESC_INSPECT_PROJECT_PATHS,"strict":true,
       "parameters":{"type":"object","additionalProperties":false,"properties":{
         "paths":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
@@ -403,6 +470,11 @@ pub fn specs(
           "parameters":{"type":"object","additionalProperties":false,"properties":{
             "paths":{"type":"array","items":{"type":"string"}},"include_diff":{"type":"boolean"},"max_diff_chars":{"type":"integer"}},
             "required":["paths","include_diff","max_diff_chars"]}}));
+        for name in EDIT_TOOLS {
+            if let Some(tool) = super::catalog::find(name) {
+                specs.push(super::catalog::spec(tool));
+            }
+        }
         if available.git {
             specs.push(json!({"type":"function","name":VERIFY_PROPOSAL,"description":DESC_VERIFY_PROPOSAL,"strict":true,
               "parameters":{"type":"object","additionalProperties":false,"properties":{
@@ -477,6 +549,10 @@ fn roster_line(name: &str) -> Option<&'static str> {
         VERIFY_PROPOSAL => {
             "run the project's own build or test against the draft before submitting it"
         }
+        // Declared in tools.json, so the roster and the schema cannot drift.
+        name if DECLARED_TOOLS.contains(&name) => {
+            return super::catalog::find(name).map(|tool| tool.roster.as_str())
+        }
         "web_search" => "consult external documentation",
         crate::changeset::schema::TOOL_NAME => "submit the finished proposal; this ends the turn",
         _ => return None,
@@ -507,6 +583,30 @@ pub struct ToolOutput {
     pub provider_output: String,
     pub result_meta: Value,
     pub tokens: i64,
+}
+
+#[derive(Deserialize)]
+struct OverviewArgs {
+    #[serde(default)]
+    max_directories: Option<i64>,
+    #[serde(default)]
+    max_files: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct FetchUrlArgs {
+    url: String,
+    #[serde(default)]
+    max_chars: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct EditFileArgs {
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    blocks: Option<Vec<crate::changeset::schema::PatchBlock>>,
 }
 
 #[derive(Deserialize)]
@@ -700,6 +800,10 @@ impl ToolExecution<'_> {
             UPDATE_PLAN => self.update_plan(arguments),
             REQUEST_USER_INPUT => self.request_user_input(arguments).await,
             VERIFY_PROPOSAL => self.verify_proposal(arguments).await,
+            name if EDIT_TOOLS.contains(&name) => self.edit_file(name, arguments),
+            GET_PROJECT_OVERVIEW => self.project_overview(arguments),
+            LIST_PROJECT_COMMANDS => self.project_commands(),
+            FETCH_URL => self.fetch_url(arguments).await,
             GET_CONTEXT_REMAINING => self.context_remaining(arguments),
             _ => Err(format!("unknown local tool `{name}`")),
         }
@@ -1602,6 +1706,303 @@ impl ToolExecution<'_> {
         )
     }
 
+    /// The whole project's shape in one call.
+    ///
+    /// The Agent used to reconstruct this from a run of list and read calls and
+    /// usually ran out of budget before it understood anything, which is why it
+    /// could describe a file but not the project. Metadata only — this names
+    /// what exists so a follow-up read can be aimed.
+    fn project_overview(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: OverviewArgs = parse_args(arguments)?;
+        let max_directories = args.max_directories.unwrap_or(60).clamp(1, 400) as usize;
+        let max_files = args.max_files.unwrap_or(40).clamp(1, 400) as usize;
+        let (excludes, denies) = self.rules()?;
+
+        // No query, no prefix, no extension filter: the overview is the whole
+        // visible tree. The cap is generous because this is metadata only.
+        let files = list_project_file_metadata(self.root, "", None, &[], 20_000);
+        let visible: Vec<&ProjectFileMetadata> = files
+            .iter()
+            .filter(|file| denied(&file.path, "", &excludes, &denies).is_none())
+            .collect();
+
+        let mut per_directory: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+        let mut per_extension: BTreeMap<&str, usize> = BTreeMap::new();
+        for file in &visible {
+            let directory = file
+                .path
+                .rsplit_once('/')
+                .map(|(head, _)| head)
+                .unwrap_or(".");
+            let entry = per_directory.entry(directory).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += file.size_bytes;
+            if let Some(extension) = file.extension.as_deref() {
+                *per_extension.entry(extension).or_insert(0) += 1;
+            }
+        }
+
+        let mut directories: Vec<Value> = per_directory
+            .iter()
+            .map(|(path, (count, bytes))| json!({"path": path, "files": count, "bytes": bytes}))
+            .collect();
+        directories.sort_by_key(|entry| std::cmp::Reverse(entry["files"].as_u64().unwrap_or(0)));
+        let directory_total = directories.len();
+        directories.truncate(max_directories);
+
+        let mut languages: Vec<Value> = per_extension
+            .iter()
+            .map(|(extension, count)| json!({"extension": extension, "files": count}))
+            .collect();
+        languages.sort_by_key(|entry| std::cmp::Reverse(entry["files"].as_u64().unwrap_or(0)));
+        languages.truncate(24);
+
+        // Manifests and entry points are named, never inlined: the model asks
+        // for the ones it wants with read_project_files.
+        const MANIFESTS: [&str; 12] = [
+            "package.json",
+            "Cargo.toml",
+            "pyproject.toml",
+            "requirements.txt",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "Gemfile",
+            "composer.json",
+            "pubspec.yaml",
+            "Dockerfile",
+            "docker-compose.yml",
+        ];
+        let manifests: Vec<&str> = visible
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| {
+                MANIFESTS
+                    .iter()
+                    .any(|name| *path == *name || path.ends_with(&format!("/{name}")))
+            })
+            .collect();
+
+        let frameworks = detect_frameworks(self.root, &manifests);
+
+        const ENTRY_HINTS: [&str; 10] = [
+            "src/main.",
+            "src/index.",
+            "src/lib.",
+            "main.",
+            "index.",
+            "app/root.",
+            "app/layout.",
+            "cmd/",
+            "src/app.",
+            "server.",
+        ];
+        let entry_points: Vec<&str> = visible
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| ENTRY_HINTS.iter().any(|hint| path.starts_with(hint)))
+            .take(24)
+            .collect();
+
+        let mut largest: Vec<&&ProjectFileMetadata> = visible.iter().collect();
+        largest.sort_by_key(|file| std::cmp::Reverse(file.size_bytes));
+        let largest_files: Vec<Value> = largest
+            .iter()
+            .take(max_files)
+            .map(|file| json!({"path": file.path, "sizeBytes": file.size_bytes}))
+            .collect();
+
+        let provider_output = json!({
+            "root": self.root.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "fileCount": visible.len(),
+            "withheld": files.len().saturating_sub(visible.len()),
+            "directoryCount": directory_total,
+            "languages": languages,
+            "frameworks": frameworks,
+            "manifests": manifests,
+            "entryPoints": entry_points,
+            "directories": directories,
+            "largestFiles": largest_files,
+        });
+        let meta = json!({
+            "fileCount": visible.len(),
+            "directoryCount": directory_total,
+            "frameworks": frameworks,
+        });
+        output(provider_output, meta)
+    }
+
+    /// Which stages the user has configured, so the Agent knows what
+    /// `verify_proposal` can actually run. Never the command text: section 12
+    /// keeps that the user's to set and the model's only to select.
+    fn project_commands(&self) -> Result<ToolOutput, String> {
+        let commands = self
+            .db
+            .with(|connection| crate::store::projects::commands_for(connection, self.project_id))
+            .map_err(|error| format!("project_unavailable: {error}"))?;
+        let listed: Vec<Value> = commands
+            .iter()
+            .map(|command| {
+                json!({
+                    "stage": command.stage.as_str(),
+                    "configured": command
+                        .command
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    "enabled": command.enabled,
+                    "workingDir": command.working_dir,
+                    "timeoutSeconds": command.timeout_seconds,
+                })
+            })
+            .collect();
+        let configured: Vec<&str> = commands
+            .iter()
+            .filter(|command| {
+                command.enabled
+                    && command
+                        .command
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+            .map(|command| command.stage.as_str())
+            .collect();
+        output(
+            json!({ "commands": listed }),
+            json!({ "configured": configured }),
+        )
+    }
+
+    /// One external page, as text.
+    ///
+    /// The guard matters more than the fetch: without it this is an SSRF hole
+    /// pointed at whatever the user's machine can reach.
+    async fn fetch_url(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: FetchUrlArgs = parse_args(arguments)?;
+        let max_chars = args.max_chars.unwrap_or(20_000).clamp(500, 200_000) as usize;
+        let url = reqwest::Url::parse(args.url.trim())
+            .map_err(|error| format!("invalid_url: {error}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!(
+                "invalid_url: `{}` is not http or https",
+                url.scheme()
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or("invalid_url: the address has no host")?
+            .to_owned();
+        if is_private_host(&host) {
+            return Err(format!(
+                "blocked_host: `{host}` is a private, loopback, or link-local address"
+            ));
+        }
+
+        let response = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(
+                self.timeout_seconds.clamp(1, 60) as u64,
+            ))
+            // A redirect can leave the public internet for a private address,
+            // so every hop is re-checked rather than trusted.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                match attempt.url().host_str() {
+                    Some(host) if is_private_host(host) => {
+                        attempt.error("blocked_host: redirected to a private address")
+                    }
+                    _ if attempt.previous().len() > 5 => attempt.stop(),
+                    _ => attempt.follow(),
+                }
+            }))
+            .build()
+            .map_err(|error| format!("fetch_failed: {error}"))?
+            .get(url.clone())
+            .header(
+                "accept",
+                "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
+            )
+            .send()
+            .await
+            .map_err(|error| format!("fetch_failed: {error}"))?;
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| format!("fetch_failed: {error}"))?;
+        if body.len() > 8 * 1024 * 1024 {
+            return Err("too_large: the page exceeds 8 MB".into());
+        }
+        let text = strip_markup(&body);
+        let truncated = text.chars().count() > max_chars;
+        let text: String = text.chars().take(max_chars).collect();
+
+        output(
+            json!({
+                "url": url.as_str(),
+                "status": status,
+                "contentType": content_type,
+                "truncated": truncated,
+                "text": text,
+            }),
+            json!({ "host": host, "status": status, "chars": text.len() }),
+        )
+    }
+
+    /// One edit into the turn-local draft, from one of the four single-purpose
+    /// tools declared in `tools.json`.
+    ///
+    /// The operation comes from the tool name, so the model never picks it by
+    /// emitting a discriminator inside a union — the construct under which
+    /// every proposal collapsed to `delete`. The draft validates on every call,
+    /// so a wrong operation is a message the model can act on in this turn,
+    /// rather than a rejection after the terminal call when only one forced
+    /// reformat attempt remains.
+    fn edit_file(&self, tool: &str, arguments: &str) -> Result<ToolOutput, String> {
+        let args: EditFileArgs = parse_args(arguments)?;
+        let edit = match tool {
+            CREATE_FILE => Edit::Create {
+                path: args.path,
+                content: args
+                    .content
+                    .ok_or("invalid_arguments: create_file requires content")?,
+            },
+            REPLACE_FILE => Edit::Replace {
+                path: args.path,
+                content: args
+                    .content
+                    .ok_or("invalid_arguments: replace_file requires content")?,
+            },
+            PATCH_FILE => {
+                let blocks = args
+                    .blocks
+                    .filter(|blocks| !blocks.is_empty())
+                    .ok_or("invalid_arguments: patch_file requires at least one block")?;
+                Edit::Patch {
+                    path: args.path,
+                    blocks,
+                }
+            }
+            DELETE_FILE => Edit::Delete { path: args.path },
+            other => return Err(format!("invalid_arguments: unknown edit tool `{other}`")),
+        };
+
+        let mut proposal = self
+            .proposal
+            .lock()
+            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
+        // `apply` validates the whole draft and returns the reasons on failure,
+        // which become the model's recovery path.
+        // The draft's summary is incidental: the user-facing one is stated once
+        // at the seal, where `resolve_proposal_submission` overrides it.
+        let applied = proposal.apply(self.root, String::new(), vec![edit])?;
+        output(applied.provider_output, applied.result_meta)
+    }
+
     /// Rehearses the draft against the project's own build or test command.
     /// The model chooses a stage; the command comes from `project_commands`,
     /// exactly as the Runner reads it (section 12: the model may never propose,
@@ -1847,12 +2248,22 @@ pub fn resolve_proposal_submission(
     let changeset = match (submission.edits, submission.draft_revision) {
         (Some(edits), None) => Changeset {
             summary: submission.summary,
-            edits,
+            edits: edits
+                .into_iter()
+                .map(crate::changeset::schema::WireEdit::into_edit)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("invalid_arguments: {error}"))?,
         },
-        (None, Some(revision)) => proposal
-            .lock()
-            .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
-            .finalize(root, &revision)?,
+        (None, Some(revision)) => {
+            let mut changeset = proposal
+                .lock()
+                .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
+                .finalize(root, &revision)?;
+            // The seal states the summary the user reads; edits built the draft
+            // one at a time and had no view of the whole.
+            changeset.summary = submission.summary;
+            changeset
+        }
         (Some(_), Some(_)) => {
             return Err("invalid_arguments: provide edits or draft_revision, not both".into())
         }
@@ -1877,6 +2288,140 @@ fn operation_compatibility(
         "replace" | "patch" | "delete" => Ok((Some(false), Some("file_missing"))),
         _ => Err("invalid_arguments: intended_operation is invalid".into()),
     }
+}
+
+/// Whether a host is one the Agent must not reach. A tool that fetches an
+/// arbitrary address from inside the user's machine is an SSRF primitive unless
+/// this holds, so it fails closed: anything that does not parse as a public IP
+/// and is not a plain public hostname is refused.
+fn is_private_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(address) = bare.parse::<std::net::IpAddr>() {
+        return match address {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_unspecified()
+                    // 100.64.0.0/10, carrier-grade NAT.
+                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+                    // 169.254/16 is link-local, which covers cloud metadata.
+                    || v4.octets()[..2] == [169, 254]
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    // Unique-local and link-local.
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    })
+            }
+        };
+    }
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+}
+
+/// Reduces a fetched page to readable text. Not a parser — it drops script and
+/// style bodies, strips tags, and collapses whitespace, which is enough for
+/// documentation and keeps a page of markup from eating the token budget.
+fn strip_markup(body: &str) -> String {
+    let mut out = String::with_capacity(body.len() / 2);
+    let mut depth_tag = false;
+    let lower = body.to_ascii_lowercase();
+    let mut skip_to: Option<usize> = None;
+
+    for (index, character) in body.char_indices() {
+        if let Some(end) = skip_to {
+            if index < end {
+                continue;
+            }
+            skip_to = None;
+        }
+        if character == '<' {
+            for (open, close) in [("<script", "</script>"), ("<style", "</style>")] {
+                if lower[index..].starts_with(open) {
+                    skip_to = lower[index..]
+                        .find(close)
+                        .map(|offset| index + offset + close.len());
+                    break;
+                }
+            }
+            if skip_to.is_some() {
+                continue;
+            }
+            depth_tag = true;
+            continue;
+        }
+        if character == '>' {
+            depth_tag = false;
+            out.push(' ');
+            continue;
+        }
+        if !depth_tag {
+            out.push(character);
+        }
+    }
+
+    let collapsed: Vec<&str> = out.split_whitespace().collect();
+    let text = collapsed.join(" ");
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// Frameworks named by the manifests actually present. Cheap and shallow on
+/// purpose: it points the model at what to read, it does not stand in for
+/// reading it.
+fn detect_frameworks(root: &Path, manifests: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for manifest in manifests {
+        let Ok(text) = std::fs::read_to_string(root.join(manifest)) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        for (needle, label) in [
+            ("\"next\"", "Next.js"),
+            ("@remix-run", "Remix"),
+            ("react-router", "React Router"),
+            ("\"react\"", "React"),
+            ("\"vue\"", "Vue"),
+            ("\"svelte\"", "Svelte"),
+            ("\"@angular/core\"", "Angular"),
+            ("\"express\"", "Express"),
+            ("\"fastify\"", "Fastify"),
+            ("@nestjs/core", "NestJS"),
+            ("\"vite\"", "Vite"),
+            ("\"tailwindcss\"", "Tailwind CSS"),
+            ("\"prisma\"", "Prisma"),
+            ("\"drizzle-orm\"", "Drizzle"),
+            ("\"jest\"", "Jest"),
+            ("\"vitest\"", "Vitest"),
+            ("\"playwright\"", "Playwright"),
+            ("tauri", "Tauri"),
+            ("axum", "Axum"),
+            ("actix-web", "Actix Web"),
+            ("django", "Django"),
+            ("flask", "Flask"),
+            ("fastapi", "FastAPI"),
+        ] {
+            if lower.contains(needle) && !found.iter().any(|entry| entry == label) {
+                found.push(label.to_owned());
+            }
+        }
+    }
+    found
 }
 
 fn build_globs(patterns: &[String]) -> Result<Option<GlobSet>, String> {
@@ -2105,5 +2650,96 @@ mod roster_tests {
                 &description[..60.min(description.len())]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fetch_guard_tests {
+    use super::{is_private_host, strip_markup};
+
+    /// `fetch_url` takes an address the model chose and requests it from inside
+    /// the user's machine. Without this guard that is a server-side request
+    /// forgery primitive aimed at whatever the machine can reach — a cloud
+    /// metadata endpoint, a router admin page, a service bound to localhost.
+    #[test]
+    fn private_and_local_addresses_are_refused() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "app.localhost",
+            "printer.local",
+            "db.internal",
+            "metadata.google.internal",
+            "127.0.0.1",
+            "127.53.1.9",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.4.9",
+            "172.31.255.255",
+            "192.168.1.1",
+            // Cloud metadata lives here on every major provider.
+            "169.254.169.254",
+            // Carrier-grade NAT.
+            "100.64.0.1",
+            "::1",
+            "[::1]",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_private_host(host), "`{host}` must be refused");
+        }
+    }
+
+    #[test]
+    fn ordinary_public_hosts_are_allowed() {
+        for host in [
+            "example.com",
+            "docs.rs",
+            "api.github.com",
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_private_host(host), "`{host}` should be reachable");
+        }
+    }
+
+    /// 172.16/12 is private but 172.32 is not, and 100.64/10 is shared address
+    /// space while 100.128 is not. Off-by-one here is the whole guard.
+    #[test]
+    fn the_range_boundaries_are_right() {
+        assert!(is_private_host("172.16.0.0"));
+        assert!(is_private_host("172.31.255.255"));
+        assert!(!is_private_host("172.15.255.255"));
+        assert!(!is_private_host("172.32.0.0"));
+        assert!(is_private_host("100.64.0.0"));
+        assert!(is_private_host("100.127.255.255"));
+        assert!(!is_private_host("100.63.255.255"));
+        assert!(!is_private_host("100.128.0.0"));
+        assert!(is_private_host("169.254.0.1"));
+        assert!(!is_private_host("169.253.0.1"));
+    }
+
+    #[test]
+    fn script_and_style_bodies_never_reach_the_model() {
+        let page = "<html><head><style>.a{color:red}</style>\
+                    <script>var secret = 'do not surface this';</script></head>\
+                    <body><h1>Title</h1><p>Real  text   here.</p></body></html>";
+        let text = strip_markup(page);
+        assert!(!text.contains("do not surface this"));
+        assert!(!text.contains("color:red"));
+        assert!(text.contains("Title"));
+        assert!(text.contains("Real text here."), "{text}");
+        assert!(!text.contains('<'), "markup leaked: {text}");
+    }
+
+    #[test]
+    fn entities_are_decoded_and_whitespace_collapsed() {
+        let text = strip_markup("<p>a &amp; b</p>\n\n\n   <p>c&nbsp;d</p>");
+        assert_eq!(text, "a & b c d");
     }
 }

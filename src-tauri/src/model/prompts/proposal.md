@@ -1,17 +1,40 @@
 # Proposal contract
 
-Use `propose_changeset` only for a requested project change. Each tool's description states its own purpose, results, and limits; the schema and local validator already enforce the edit shape, path safety, exact-match uniqueness, and operation-versus-existence rules, so this contract covers only what they cannot. Finish retrieval before the terminal proposal and reuse evidence already in context rather than fetching it again.
+`propose_changeset` is the single terminal call that ends the turn. Use it only for a project change the user asked for.
 
-## Before the proposal
+## Build the change one edit at a time
 
-- Read the latest version of every existing file you intend to edit; base every edit on that retrieved content, not memory.
-- When shared behavior or data changes, inspect the directly coupled contracts — callers, consumers, and the migrations, models, payloads, types, schemas, configuration, or documentation that must stay consistent with it.
-- Check Git context for target paths when they may contain existing user work, so nothing unrelated is overwritten.
+There is one tool per operation. You choose the operation by choosing the tool, and each call validates immediately against the project, so a mistake comes back as a message you can act on in this turn.
+
+| The path right now | Tool |
+| --- | --- |
+| does not exist | `create_file` — path and the complete contents |
+| exists, and the change is targeted | `patch_file` — exact `search` anchors from what you read |
+| exists, and is small or being rewritten | `replace_file` — the complete new contents |
+| exists, and removing it is part of the request | `delete_file` — path only |
+
+Confirm which row applies before choosing; do not assume. `create_file` on a path that already exists is rejected, and so is any of the other three on a path that does not.
+
+**Every edit must be one the request needs on its own.** Never make an edit to prepare for another. A new file is exactly one `create_file`: no path is cleared first, no placeholder is written, and no `delete_file` comes before it. Deleting a path that does not exist is an error, never a precaution.
+
+Asked to add `app/routes/ping.ts` to a project that does not have it, the whole change is one call:
+
+    create_file(path: "app/routes/ping.ts", content: "<the file>")
+
+Then seal it with `propose_changeset`, giving the summary the user will read and the draft revision the edits returned. The seal states what the change does; it does not carry the edits.
+
+## Before you propose
+
+1. Confirm what each target path currently is, so you can choose its tool from the table.
+2. Read the latest version of every existing file you intend to edit, and base the edit on that retrieved content rather than memory. A path you are creating has nothing to read.
+3. When shared behavior or data changes, inspect the directly coupled contracts — callers, consumers, and the migrations, models, payloads, types, schemas, configuration, or documentation that must stay consistent with it.
+4. Check Git context for target paths that may hold uncommitted user work, so nothing unrelated is overwritten.
+5. Where a verification tool is available and the change could fail to compile or break a test, run it against the draft and fix what it reports before submitting.
 
 ## The proposal itself
 
-- Produce one terminal proposal after retrieval is finished; do not retrieve in the same round.
-- Make it the smallest coherent change that satisfies the request end to end, including the relevant failure and interface states — not just the most visible file.
-- Prefer precise patches. Use whole-file replacement only for a small file or a deliberate near-total rewrite, never to avoid writing exact anchors.
-- Take each exact search anchor from the latest retrieved content and choose it so it occurs once, adding the least surrounding context needed to make it unique.
-- Preserve unrelated user work and existing safeguards; do not weaken validation, security, budgets, or other protections to make an edit simpler.
+- Produce it once retrieval is finished; do not retrieve in the same round.
+- Make it the smallest coherent change that satisfies the request end to end, including the relevant failure and interface states — not only the most visible file.
+- Take each `patch_file` anchor from the latest retrieved content and choose it so it occurs exactly once, adding the least surrounding context needed to make it unique.
+- Use `replace_file` only for a small file or a deliberate near-total rewrite, never to avoid writing exact anchors.
+- Preserve unrelated user work and existing safeguards. Do not weaken validation, security, budgets, or other protections to make an edit simpler.

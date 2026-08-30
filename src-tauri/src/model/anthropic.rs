@@ -131,7 +131,7 @@ impl Provider for AnthropicProvider {
             messages: initial_messages(req)?,
             tools: req.provider_tools().map(anthropic_tool).collect(),
             tool_choice: match &req.tool_choice {
-                ToolChoice::Auto => json!({"type":"auto","disable_parallel_tool_use":true}),
+                ToolChoice::Auto => json!({"type":"auto","disable_parallel_tool_use":false}),
                 ToolChoice::Required(name) => {
                     json!({"type":"tool","name":name,"disable_parallel_tool_use":true})
                 }

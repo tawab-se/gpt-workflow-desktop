@@ -1,0 +1,16 @@
+{
+  "scenario": "create-new-route",
+  "model": "gpt-4.1-mini",
+  "source": "observed",
+  "note": "Transcribed from the live audit trail on 2026-08-30: agent_tool_calls rows 21-22 and edits 16-18. The model checked the path with intended_operation 'create', was told the path was missing and a create was allowed, then submitted two deletes in front of the create. This is the failure the harness exists to measure.",
+  "calls": [
+    {
+      "name": "inspect_project_paths",
+      "arguments": "{\"paths\":[{\"path\":\"app/routes/ping.ts\",\"intended_operation\":\"create\"}]}"
+    },
+    {
+      "name": "propose_changeset",
+      "arguments": "{\"draft_revision\":null,\"summary\":\"Add app/routes/ping.ts with a loader returning 'pong'\",\"edits\":[{\"op\":\"delete\",\"path\":\"app/routes/ping.ts\"},{\"op\":\"delete\",\"path\":\"app/routes/ping.ts\"},{\"op\":\"create\",\"path\":\"app/routes/ping.ts\",\"content\":\"export const loader = () => {\\n  return new Response('pong');\\n};\\n\"}]}"
+    }
+  ]
+}

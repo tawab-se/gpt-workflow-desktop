@@ -58,7 +58,12 @@ impl OpenAiProvider {
             "stream_options": {"include_usage": true},
             "tools": tools,
             "tool_choice": tool_choice,
-            "parallel_tool_calls": false,
+            // The round loop already dispatches, audits, and budgets a list of
+            // calls, so one call per round was a self-imposed limit: scaffolding
+            // ten files cost ten rounds and ran out before the proposal. Forced
+            // tool choice stays serial, because the terminal call must be alone
+            // in its round.
+            "parallel_tool_calls": tool_choice == serde_json::json!("auto"),
         });
         let mut attempt = 0u32;
         loop {
