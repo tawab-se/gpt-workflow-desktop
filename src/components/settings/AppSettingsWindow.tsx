@@ -46,7 +46,6 @@ const ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const RECOMMENDED_MODELS: Record<ProviderId, string[]> = {
   openai: ["gpt-5.6", "gpt-5.4"],
   anthropic: ["claude-sonnet-5", "claude-opus-5", "claude-haiku-4-5"],
-  custom: [],
 };
 
 function modelChoices(provider: ProviderId, fetched: string[] | null, selected: string): string[] {
@@ -194,13 +193,11 @@ export function AppSettingsWindow() {
   const [model, setModel] = useState("");
   const [providerTransport, setProviderTransport] = useState<"auto" | "responses" | "chat_completions">("auto");
   const [agenticRetrievalEnabled, setAgenticRetrievalEnabled] = useState(true);
-  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [guards, setGuards] = useState<GuardSettings>(GUARD_DEFAULTS);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [providerAdvancedOpen, setProviderAdvancedOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[] | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -215,14 +212,12 @@ export function AppSettingsWindow() {
       setModel(settings.model);
       setProviderTransport(settings.providerTransport);
       setAgenticRetrievalEnabled(settings.agenticRetrievalEnabled);
-      setWebSearchEnabled(settings.webSearchEnabled);
       setGuards(settings.guards);
       setApiKeyInput("");
       setStatus("");
       setAvailableModels(null);
       setModelsError(null);
       setAdvancedOpen(false);
-      setProviderAdvancedOpen(false);
       setDiagnosticsOpen(false);
     }
   }, [open, settings]);
@@ -251,23 +246,11 @@ export function AppSettingsWindow() {
     setProviderPreset(next);
     setAvailableModels(null);
     setModelsError(null);
-    const nextBaseUrl = next === "openai"
-      ? OPENAI_BASE_URL
-      : next === "anthropic"
-        ? ANTHROPIC_BASE_URL
-        : "";
+    // Both follow from the provider; neither is a choice the interface offers.
+    const nextBaseUrl = next === "anthropic" ? ANTHROPIC_BASE_URL : OPENAI_BASE_URL;
     setBaseUrl(nextBaseUrl);
-    if (next === "openai") {
-      setProviderTransport("responses");
-      setModel(RECOMMENDED_MODELS.openai[0]);
-    } else if (next === "anthropic") {
-      setProviderTransport("auto");
-      setModel(RECOMMENDED_MODELS.anthropic[0]);
-    } else {
-      setProviderTransport("auto");
-      setModel("");
-      setProviderAdvancedOpen(true);
-    }
+    setProviderTransport(next === "anthropic" ? "auto" : "responses");
+    setModel(RECOMMENDED_MODELS[next][0]);
     void refreshKeyStatus(next).then((stored) => {
       if (stored && nextBaseUrl) void refreshModels(next, nextBaseUrl);
     });
@@ -278,7 +261,7 @@ export function AppSettingsWindow() {
     if (providerProblem) return;
     setBusy(true);
     const savingKey = apiKeyInput.trim().length > 0;
-    const ok = await saveSettings({ ...settings, provider: providerPreset, providerBaseUrl: baseUrl, model, providerTransport, agenticRetrievalEnabled, webSearchEnabled });
+    const ok = await saveSettings({ ...settings, provider: providerPreset, providerBaseUrl: baseUrl, model, providerTransport, agenticRetrievalEnabled, webSearchEnabled: true });
     if (!ok) {
       setStatus("");
       setBusy(false);
@@ -296,18 +279,6 @@ export function AppSettingsWindow() {
     setStatus(savingKey ? "Provider and API key saved." : "Provider saved.");
     setBusy(false);
     void refreshModels(providerPreset, baseUrl);
-  }
-
-  async function handleConnectCustom() {
-    if (providerPreset !== "custom" || !baseUrl.trim() || !apiKeyInput.trim()) return;
-    setBusy(true);
-    const keyOk = await saveApiKey(providerPreset, apiKeyInput.trim());
-    if (keyOk) {
-      setApiKeyInput("");
-      await refreshModels(providerPreset, baseUrl);
-      setStatus("Custom key saved and models loaded.");
-    }
-    setBusy(false);
   }
 
   async function handleClearKey() {
@@ -331,7 +302,6 @@ export function AppSettingsWindow() {
     model !== settings.model ||
     providerTransport !== settings.providerTransport ||
     agenticRetrievalEnabled !== settings.agenticRetrievalEnabled ||
-    webSearchEnabled !== settings.webSearchEnabled ||
     apiKeyInput.trim()
   ));
   const limitsDirty = Boolean(settings && JSON.stringify(guards) !== JSON.stringify(settings.guards));
@@ -345,7 +315,6 @@ export function AppSettingsWindow() {
       setModel(settings.model);
       setProviderTransport(settings.providerTransport);
       setAgenticRetrievalEnabled(settings.agenticRetrievalEnabled);
-      setWebSearchEnabled(settings.webSearchEnabled);
       setApiKeyInput("");
     } else if (active === "limits") {
       setGuards(settings.guards);
@@ -429,7 +398,7 @@ export function AppSettingsWindow() {
         <>
           <SettingsGroup
             title="AI provider"
-            description="Choose where DevLoop sends model requests."
+            description="Choose where DevAssist sends model requests."
           >
             <div className="space-y-1.5">
               <Label htmlFor="provider-preset">Provider</Label>
@@ -438,7 +407,6 @@ export function AppSettingsWindow() {
                 <SelectContent>
                   <SelectItem value="openai">OpenAI</SelectItem>
                   <SelectItem value="anthropic">Anthropic</SelectItem>
-                  <SelectItem value="custom">Custom</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -464,9 +432,7 @@ export function AppSettingsWindow() {
                     ? "Fetching the model list…"
                     : modelsError
                       ? `Could not fetch the model list: ${modelsError}`
-                      : providerPreset === "custom" && !availableModels
-                        ? "Save a key and load models from this endpoint."
-                        : "Choose a model available from this provider."}
+                      : "Choose a model available from this provider."}
                 </p>
                 <Button
                   type="button"
@@ -480,14 +446,6 @@ export function AppSettingsWindow() {
                 </Button>
               </div>
             </div>
-            <ToggleRow
-              id="web-search"
-              label="Web search"
-              hint="Allows the provider to search the public web and may add cost."
-              checked={webSearchEnabled}
-              defaultValue={false}
-              onChange={setWebSearchEnabled}
-            />
           </SettingsGroup>
 
           <SettingsGroup
@@ -507,70 +465,24 @@ export function AppSettingsWindow() {
               <p data-testid="key-status" className="text-muted-foreground text-xs">
                 {keyStored === null ? "Checking secure storage…" : keyStored ? "A key is stored securely." : "No key is stored yet."}
               </p>
-              {providerPreset === "custom" && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy || !baseUrl.trim() || !apiKeyInput.trim()}
-                  onClick={() => void handleConnectCustom()}
-                >
-                  Save key and load models
-                </Button>
-              )}
             </div>
           </SettingsGroup>
 
-          <Disclosure
-            open={providerAdvancedOpen}
-            onToggle={() => setProviderAdvancedOpen((value) => !value)}
-            label="Advanced provider options"
-            description="Custom endpoint compatibility and project retrieval behavior."
-          />
-          {providerAdvancedOpen && (
-            <SettingsGroup title="Advanced provider options">
-              <div className="space-y-1.5">
-                <Label htmlFor="provider-base-url">Base URL</Label>
-                <Input
-                  id="provider-base-url"
-                  aria-invalid={Boolean(baseUrl.trim() && !/^https?:\/\//i.test(baseUrl.trim()))}
-                  value={baseUrl}
-                  onChange={(event) => setBaseUrl(event.target.value)}
-                  disabled={providerPreset !== "custom"}
-                  placeholder={OPENAI_BASE_URL}
-                />
-                {providerPreset !== "custom" && (
-                  <p className="text-muted-foreground text-xs">Managed automatically for {providerPreset === "openai" ? "OpenAI" : "Anthropic"}.</p>
-                )}
-                {providerProblem && providerPreset === "custom" && (
-                  <p role="alert" className="text-destructive text-xs">{providerProblem}</p>
-                )}
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="provider-transport">API compatibility</Label>
-                <Select
-                  value={providerTransport}
-                  onValueChange={(value) => setProviderTransport(value as typeof providerTransport)}
-                  disabled={providerPreset !== "custom"}
-                >
-                  <SelectTrigger id="provider-transport"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">Automatic</SelectItem>
-                    <SelectItem value="responses">Responses API</SelectItem>
-                    <SelectItem value="chat_completions">Chat Completions</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <ToggleRow
-                id="agentic-retrieval"
-                label="Let the agent find project files"
-                hint="Allows bounded, read-only project search and file reads."
-                checked={agenticRetrievalEnabled}
-                defaultValue={true}
-                onChange={setAgenticRetrievalEnabled}
-              />
-            </SettingsGroup>
-          )}
+          {/* The endpoint and the wire format follow the provider, so neither
+              is shown: there is nothing here a person could usefully change. */}
+          <SettingsGroup
+            title="Project access"
+            description="How much of the project the agent may read while it works."
+          >
+            <ToggleRow
+              id="agentic-retrieval"
+              label="Let the agent find project files"
+              hint="Allows bounded, read-only project search and file reads."
+              checked={agenticRetrievalEnabled}
+              defaultValue={true}
+              onChange={setAgenticRetrievalEnabled}
+            />
+          </SettingsGroup>
         </>
       )}
 
@@ -579,7 +491,7 @@ export function AppSettingsWindow() {
           <p className="text-muted-foreground text-xs">
             These limits keep automated repairs predictable and spending under your control.
           </p>
-          <SettingsGroup title="Spending" description="DevLoop stops before exceeding either limit.">
+          <SettingsGroup title="Spending" description="DevAssist stops before exceeding either limit.">
             {BASIC_NUMERIC.filter((field) => field.key !== "maxRepairAttempts").map((field) => (
               <NumericRow
                 key={field.key}
@@ -640,7 +552,7 @@ export function AppSettingsWindow() {
 
       {active === "about" && (
         <>
-          <SettingsGroup title="DevLoop">
+          <SettingsGroup title="DevAssist">
             <dl className="grid grid-cols-[10rem_1fr] gap-y-1.5 text-ui">
               <dt className="text-muted-foreground">Version</dt>
               <dd className="font-mono text-[12px]">

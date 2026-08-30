@@ -60,26 +60,9 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
             settings.provider
         )));
     }
-    let url = settings.provider_base_url.trim();
-
-    if url.is_empty() {
-        return Err(IpcError::InvalidInput(
-            "The provider base URL cannot be empty.".into(),
-        ));
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(IpcError::InvalidInput(
-            "The provider base URL must start with http:// or https://.".into(),
-        ));
-    }
-    if !matches!(
-        settings.provider_transport.as_str(),
-        "auto" | "responses" | "chat_completions"
-    ) {
-        return Err(IpcError::InvalidInput(
-            "Provider transport must be auto, responses, or chat_completions.".into(),
-        ));
-    }
+    // The base URL and the transport are no longer accepted from the caller:
+    // `settings::update` writes both from the provider. Validating what this
+    // layer ignores would only reject a request it is about to correct.
 
     let ui = &settings.ui;
     if !PANEL_TABS.contains(&ui.panel_tab.as_str()) {

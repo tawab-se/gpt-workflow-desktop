@@ -66,7 +66,7 @@ export interface Settings {
   guards: GuardSettings;
 }
 
-export type ProviderId = "openai" | "anthropic" | "custom";
+export type ProviderId = "openai" | "anthropic";
 
 /** Mirrors src-tauri/src/store/logs.rs::LogRow. */
 export interface LogRow {

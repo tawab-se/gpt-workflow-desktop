@@ -9,13 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use super::StoreError;
 use crate::constants::{
-    BUILD_TIMEOUT_SECONDS, CANVAS_WIDTH_DEFAULT, DAILY_BUDGET_USD, DEFAULT_PROVIDER,
-    DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS,
-    MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS,
-    MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS,
-    MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT,
-    RAIL_WIDTH_DEFAULT, READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS,
-    TEST_TIMEOUT_SECONDS, VERIFY_TIMEOUT_SECONDS,
+    provider_base_url, ANTHROPIC_PROVIDER_ACCOUNT, BUILD_TIMEOUT_SECONDS, CANVAS_WIDTH_DEFAULT,
+    DAILY_BUDGET_USD, DEFAULT_PROVIDER, DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS,
+    LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS, MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES,
+    MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS, MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS,
+    MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS,
+    MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, PROVIDERS, RAIL_WIDTH_DEFAULT,
+    READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS,
+    VERIFY_TIMEOUT_SECONDS,
 };
 
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
@@ -65,6 +66,17 @@ const KEY_GUARD_MAX_WEB_SEARCH_CALLS: &str = "guard_max_web_search_calls";
 const KEY_GUARD_MAX_AGENT_TOOL_TOKENS: &str = "guard_max_agent_tool_tokens";
 const KEY_GUARD_MAX_FILES_PER_TOOL_CALL: &str = "guard_max_files_per_tool_call";
 
+/// The wire format a provider speaks. OpenAI takes the Responses API and
+/// Anthropic its Messages API, so this follows the provider rather than being
+/// chosen: there is no combination a user could pick that would work better.
+fn provider_transport_for(provider: &str) -> &'static str {
+    if provider == ANTHROPIC_PROVIDER_ACCOUNT {
+        "auto"
+    } else {
+        "responses"
+    }
+}
+
 /// User-facing settings that survive a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,9 +103,9 @@ impl Default for Settings {
             provider: DEFAULT_PROVIDER.to_owned(),
             provider_base_url: DEFAULT_PROVIDER_BASE_URL.to_owned(),
             model: "gpt-5.6".to_owned(),
-            provider_transport: "responses".to_owned(),
+            provider_transport: provider_transport_for(DEFAULT_PROVIDER).to_owned(),
             agentic_retrieval_enabled: true,
-            web_search_enabled: false,
+            web_search_enabled: true,
             active_project_id: None,
             ui: UiSettings::default(),
             guards: GuardSettings::default(),
@@ -103,20 +115,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn responses_enabled(&self) -> bool {
-        if self.provider == "anthropic" {
-            return false;
-        }
-        if self.provider == "openai" {
-            return true;
-        }
-        match self.provider_transport.as_str() {
-            "responses" => true,
-            "chat_completions" => false,
-            _ => {
-                self.provider_base_url.trim_end_matches('/')
-                    == crate::constants::DEFAULT_PROVIDER_BASE_URL
-            }
-        }
+        self.provider != ANTHROPIC_PROVIDER_ACCOUNT
     }
 
     pub fn agent_enabled(&self) -> bool {
@@ -223,26 +222,25 @@ impl Default for GuardSettings {
 pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
     let defaults = Settings::default();
     let g = &defaults.guards;
+    // Only two providers exist. A row saved by an older build may still say
+    // `custom`; it is read as the default rather than handed back, so the app
+    // never starts on a provider the interface cannot represent.
+    let provider = read(conn, KEY_PROVIDER)?
+        .filter(|saved| PROVIDERS.contains(&saved.as_str()))
+        .unwrap_or_else(|| defaults.provider.clone());
     Ok(Settings {
-        provider: read(conn, KEY_PROVIDER)?.unwrap_or_else(|| {
-            let base = read(conn, KEY_PROVIDER_BASE_URL)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| defaults.provider_base_url.clone());
-            if base.trim_end_matches('/') == DEFAULT_PROVIDER_BASE_URL {
-                "openai".to_owned()
-            } else {
-                "custom".to_owned()
-            }
-        }),
-        provider_base_url: read(conn, KEY_PROVIDER_BASE_URL)?.unwrap_or(defaults.provider_base_url),
+        // Both derived from the provider, never read back from the table: the
+        // endpoint is published, and the transport each provider speaks is a
+        // property of that provider rather than a user preference.
+        provider_base_url: provider_base_url(&provider).to_owned(),
+        provider_transport: provider_transport_for(&provider).to_owned(),
+        provider,
         model: read(conn, KEY_MODEL)?.unwrap_or(defaults.model),
-        provider_transport: read(conn, KEY_PROVIDER_TRANSPORT)?
-            .unwrap_or(defaults.provider_transport),
         agentic_retrieval_enabled: read_bool(conn, KEY_AGENTIC_RETRIEVAL_ENABLED)?
             .unwrap_or(defaults.agentic_retrieval_enabled),
-        web_search_enabled: read_bool(conn, KEY_WEB_SEARCH_ENABLED)?
-            .unwrap_or(defaults.web_search_enabled),
+        // Always on. Kept in the struct because the Agent and the prompt both
+        // read it, but no longer a setting anyone can turn off.
+        web_search_enabled: true,
         active_project_id: read_i64(conn, KEY_ACTIVE_PROJECT_ID)?,
         ui: UiSettings {
             rail_collapsed: read_bool(conn, KEY_UI_RAIL_COLLAPSED)?
@@ -305,9 +303,20 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
 
 pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> {
     write(conn, KEY_PROVIDER, &settings.provider)?;
-    write(conn, KEY_PROVIDER_BASE_URL, &settings.provider_base_url)?;
+    // The base URL and the transport follow the provider, so they are written
+    // from it rather than from the incoming struct. A stale value in a request
+    // then cannot pin the app to an endpoint the provider does not serve.
+    write(
+        conn,
+        KEY_PROVIDER_BASE_URL,
+        provider_base_url(&settings.provider),
+    )?;
     write(conn, KEY_MODEL, &settings.model)?;
-    write(conn, KEY_PROVIDER_TRANSPORT, &settings.provider_transport)?;
+    write(
+        conn,
+        KEY_PROVIDER_TRANSPORT,
+        provider_transport_for(&settings.provider),
+    )?;
     write(
         conn,
         KEY_AGENTIC_RETRIEVAL_ENABLED,
@@ -577,4 +586,39 @@ fn write(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
 fn delete(conn: &Connection, key: &str) -> Result<(), StoreError> {
     conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn a_saved_custom_provider_falls_back_to_the_default() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_PROVIDER, "custom").unwrap();
+        write(&conn, KEY_PROVIDER_BASE_URL, "https://my-endpoint.test/v1").unwrap();
+        let s = get(&conn).unwrap();
+        assert_eq!(s.provider, DEFAULT_PROVIDER);
+        assert_eq!(s.provider_base_url, DEFAULT_PROVIDER_BASE_URL);
+    }
+
+    #[test]
+    fn the_base_url_follows_the_provider() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_PROVIDER, ANTHROPIC_PROVIDER_ACCOUNT).unwrap();
+        let s = get(&conn).unwrap();
+        assert_eq!(s.provider_base_url, crate::constants::ANTHROPIC_BASE_URL);
+        assert!(!s.responses_enabled());
+    }
+
+    #[test]
+    fn web_search_is_always_on() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_WEB_SEARCH_ENABLED, "false").unwrap();
+        assert!(get(&conn).unwrap().web_search_enabled);
+    }
 }
