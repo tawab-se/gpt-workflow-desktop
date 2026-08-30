@@ -588,10 +588,8 @@ pub fn get_project_usage(
     Ok(db.with(|conn| usage::project_usage(conn, project_id))?)
 }
 
+/// Account-wide, so it takes no project: one API key pays for all of them.
 #[tauri::command]
-pub fn get_usage_by_model(
-    db: tauri::State<'_, Db>,
-    project_id: i64,
-) -> Result<Vec<usage::ModelCost>, IpcError> {
-    Ok(db.with(|conn| usage::cost_by_model_for_project(conn, project_id))?)
+pub fn get_usage_by_model(db: tauri::State<'_, Db>) -> Result<Vec<usage::ModelCost>, IpcError> {
+    Ok(db.with(usage::cost_by_model)?)
 }

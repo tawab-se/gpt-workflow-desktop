@@ -1,22 +1,25 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Gauge, RefreshCw } from "lucide-react";
 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { formatUsd } from "@/lib/cost";
-import { getProjectUsage, getUsageByModel } from "@/lib/ipc";
+import { getProjectUsage, getUsageByModel, onUsageUpdated } from "@/lib/ipc";
 import type { ModelCost, ProjectUsage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store/useAppStore";
 import { useActiveProject } from "@/store/useProjectStore";
 
 /**
- * The Usage rail destination: today's spend against the configured daily
- * budget (the same figure the budget guard checks — AGENTS.md §14/§17),
- * this project's all-time spend, and a per-model breakdown. Project-scoped,
- * not tied to any open conversation — unlike `UsageSummary`, which answers
- * "what did this chat cost."
+ * The Usage rail destination: what this API key has spent.
+ *
+ * Account-wide, not per project. The key is configured once in App Settings
+ * and every project bills the same account, so a per-project total cannot be
+ * reconciled against the provider's own dashboard and under-reports what was
+ * actually spent. The budget guards were always account-wide (§14/§17); this
+ * screen now agrees with them. A project's own share is shown underneath, for
+ * the question "how much of that was this project".
  *
  * A figure that includes an unpriced call is labelled, never summed
  * silently (§17 G7) — `formatModelCost` below follows the same rule as
@@ -33,13 +36,16 @@ export function UsageTab() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function load(id: number) {
+  // The account figures need no project. One is passed only so the screen can
+  // also show the active project's share; without one, that panel is omitted
+  // rather than the whole screen being blank.
+  const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const [nextUsage, nextModels] = await Promise.all([
-        getProjectUsage(id),
-        getUsageByModel(id),
+        getProjectUsage(projectId ?? 0),
+        getUsageByModel(),
       ]);
       setUsage(nextUsage);
       setModels(nextModels);
@@ -48,31 +54,31 @@ export function UsageTab() {
     } finally {
       setLoading(false);
     }
-  }
-
-  useEffect(() => {
-    if (projectId === null) {
-      setUsage(null);
-      setModels([]);
-      return;
-    }
-    void load(projectId);
   }, [projectId]);
 
-  if (projectId === null) {
-    return <EmptyState icon={Gauge} title="No project selected" />;
-  }
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // Spend changes as calls complete, and a stale total is the one thing this
+  // screen must not show.
+  useEffect(() => {
+    const unlisten = onUsageUpdated(() => void load());
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [load]);
 
   return (
     <div className="flex h-full flex-col">
       <div className="border-border flex shrink-0 items-center gap-2 border-b px-3 py-2">
-        <p className="text-muted-foreground text-ui">Spend for {project?.name}</p>
+        <p className="text-muted-foreground text-ui">Spend on this API key</p>
         <Button
           variant="ghost"
           size="sm"
           className="text-muted-foreground hover:text-foreground ml-auto h-7"
           disabled={loading}
-          onClick={() => void load(projectId)}
+          onClick={() => void load()}
         >
           <RefreshCw className="size-4" strokeWidth={1.5} />
           Refresh
@@ -86,7 +92,7 @@ export function UsageTab() {
             title="Usage could not be loaded"
             description={error}
             action={
-              <Button size="sm" variant="outline" onClick={() => void load(projectId)}>
+              <Button size="sm" variant="outline" onClick={() => void load()}>
                 Try again
               </Button>
             }
@@ -97,7 +103,8 @@ export function UsageTab() {
           <ScrollArea className="h-full">
             <div className="space-y-5 px-3 py-3">
               <TodaySpend spent={usage?.today.usd ?? 0} budget={dailyBudgetUsd} />
-              <ProjectAllTime total={usage?.project} />
+              <AccountAllTime total={usage?.account} />
+              {project && <ProjectShare name={project.name} total={usage?.project} />}
               <ModelBreakdown models={models} />
             </div>
           </ScrollArea>
@@ -160,7 +167,7 @@ function TodaySpend({ spent, budget }: { spent: number; budget: number }) {
   );
 }
 
-function ProjectAllTime({ total }: { total: ProjectUsage["project"] | undefined }) {
+function AccountAllTime({ total }: { total: ProjectUsage["account"] | undefined }) {
   const usd = total?.usd ?? 0;
   const calls = total?.calls ?? 0;
   const unpriced = total?.unpricedCalls ?? 0;
@@ -168,7 +175,36 @@ function ProjectAllTime({ total }: { total: ProjectUsage["project"] | undefined 
     <section className="border-border flex items-center justify-between rounded-md border px-3 py-2.5">
       <div>
         <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
-          This project, all time
+          All time, every project
+        </p>
+        <p className="text-foreground text-ui font-medium tabular-nums">
+          {calls === 0 ? "No spend yet" : formatUsd(usd)}
+        </p>
+      </div>
+      <p className="text-muted-foreground text-[11px] tabular-nums">
+        {calls} call{calls === 1 ? "" : "s"}
+        {unpriced > 0 ? ` · ${unpriced} unpriced` : ""}
+      </p>
+    </section>
+  );
+}
+
+/** The active project's share of the account total. */
+function ProjectShare({
+  name,
+  total,
+}: {
+  name: string;
+  total: ProjectUsage["project"] | undefined;
+}) {
+  const usd = total?.usd ?? 0;
+  const calls = total?.calls ?? 0;
+  const unpriced = total?.unpricedCalls ?? 0;
+  return (
+    <section className="border-border flex items-center justify-between rounded-md border px-3 py-2.5">
+      <div className="min-w-0">
+        <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
+          Of that, {name}
         </p>
         <p className="text-foreground text-ui font-medium tabular-nums">
           {calls === 0 ? "No spend yet" : formatUsd(usd)}
@@ -189,7 +225,7 @@ function ModelBreakdown({ models }: { models: ModelCost[] }) {
         <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
           By model
         </p>
-        <p className="text-muted-foreground text-ui">No calls recorded for this project yet.</p>
+        <p className="text-muted-foreground text-ui">No calls recorded yet.</p>
       </section>
     );
   }

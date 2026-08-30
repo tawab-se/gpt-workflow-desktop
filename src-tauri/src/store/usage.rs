@@ -184,15 +184,21 @@ pub fn local_today(conn: &Connection) -> Result<String, StoreError> {
         .map_err(Into::into)
 }
 
-/// The Usage screen's top-level figures — project-scoped, not tied to any
-/// open conversation, since Usage is a standalone rail destination (unlike
-/// `UsageSummary`, which exists to answer "what did *this chat* cost").
+/// The Usage screen's top-level figures.
+///
+/// Both are account-wide. The API key is configured once in App Settings and
+/// every project bills the same account, so a per-project total answers a
+/// question nobody asked: it cannot be reconciled against the provider's own
+/// dashboard, and it under-reports what was actually spent. `project` is kept
+/// alongside so a project's share of the account is still visible.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUsage {
     /// Today, local time, every project — what the daily budget guard checks.
     pub today: CostTotal,
-    /// All time, this project.
+    /// All time, every project: what this API key has spent.
+    pub account: CostTotal,
+    /// All time, this project — its share of the account total.
     pub project: CostTotal,
 }
 
@@ -202,6 +208,7 @@ pub struct ProjectUsage {
 pub fn project_usage(conn: &Connection, project_id: i64) -> Result<ProjectUsage, StoreError> {
     Ok(ProjectUsage {
         today: cost_total_today(conn)?,
+        account: cost_total_all_time(conn)?,
         project: cost_total(
             conn,
             "SELECT COALESCE(SUM(u.cost_usd), 0), SUM(u.cost_usd IS NULL), COUNT(*)
@@ -210,6 +217,16 @@ pub fn project_usage(conn: &Connection, project_id: i64) -> Result<ProjectUsage,
             params![project_id],
         )?,
     })
+}
+
+/// Everything this API key has spent, across every project.
+pub fn cost_total_all_time(conn: &Connection) -> Result<CostTotal, StoreError> {
+    cost_total(
+        conn,
+        "SELECT COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL), COUNT(*)
+         FROM usage_events",
+        [],
+    )
 }
 
 /// One model's share of a cost breakdown — the Usage screen's per-model
@@ -226,26 +243,26 @@ pub struct ModelCost {
     pub completion_tokens: i64,
 }
 
-/// Cost grouped by model, all time, for one project — the Usage screen's
+/// Cost grouped by model, all time, across every project — the Usage screen's
 /// breakdown table. Ordered by spend, highest first, so the model actually
 /// driving the bill is always the first row.
-pub fn cost_by_model_for_project(
-    conn: &Connection,
-    project_id: i64,
-) -> Result<Vec<ModelCost>, StoreError> {
+///
+/// Account-wide for the same reason as `ProjectUsage::account`: one API key
+/// pays for every project, and a per-project breakdown cannot be reconciled
+/// against the provider's own figures.
+pub fn cost_by_model(conn: &Connection) -> Result<Vec<ModelCost>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT u.model,
-                COALESCE(SUM(u.cost_usd), 0),
-                SUM(u.cost_usd IS NULL),
+        "SELECT model,
+                COALESCE(SUM(cost_usd), 0),
+                SUM(cost_usd IS NULL),
                 COUNT(*),
-                COALESCE(SUM(u.prompt_tokens), 0),
-                COALESCE(SUM(u.completion_tokens), 0)
-         FROM usage_events u JOIN conversations c ON c.id = u.conversation_id
-         WHERE c.project_id = ?1
-         GROUP BY u.model
+                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM(completion_tokens), 0)
+         FROM usage_events
+         GROUP BY model
          ORDER BY 2 DESC",
     )?;
-    let rows = stmt.query_map(params![project_id], |row| {
+    let rows = stmt.query_map([], |row| {
         Ok(ModelCost {
             model: row.get(0)?,
             usd: row.get(1)?,
@@ -271,4 +288,68 @@ fn cost_total<P: rusqlite::Params>(
         })
     })
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    /// Two projects, each with its own conversation and one priced call.
+    fn seeded() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, root_path) VALUES (1, 'a', '/a'), (2, 'b', '/b');
+             INSERT INTO conversations (id, project_id, title) VALUES (1, 1, 'x'), (2, 2, 'y');",
+        )
+        .unwrap();
+        let usage = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 10,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        record(&conn, 1, None, "openai", "gpt-5.4", &usage, Some(0.10)).unwrap();
+        record(&conn, 2, None, "openai", "gpt-5.4", &usage, Some(0.05)).unwrap();
+        conn
+    }
+
+    /// The bug this replaced: one API key's spend split across projects, so
+    /// neither figure matched the provider's own dashboard.
+    #[test]
+    fn the_account_total_spans_every_project() {
+        let conn = seeded();
+        let total = cost_total_all_time(&conn).unwrap();
+        assert_eq!(total.calls, 2, "both projects' calls are counted");
+        assert!((total.usd - 0.15).abs() < 1e-9, "{} != 0.15", total.usd);
+    }
+
+    #[test]
+    fn a_project_still_reports_its_own_share() {
+        let conn = seeded();
+        let usage = project_usage(&conn, 1).unwrap();
+        assert_eq!(usage.account.calls, 2, "the account sees both");
+        assert_eq!(usage.project.calls, 1, "the project sees only its own");
+        assert!((usage.project.usd - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_model_breakdown_spans_every_project() {
+        let conn = seeded();
+        let models = cost_by_model(&conn).unwrap();
+        assert_eq!(models.len(), 1, "one model, both projects merged");
+        assert_eq!(models[0].calls, 2);
+        assert!((models[0].usd - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_unknown_project_reports_zero_without_failing() {
+        // The Usage screen passes 0 when no project is selected.
+        let conn = seeded();
+        let usage = project_usage(&conn, 0).unwrap();
+        assert_eq!(usage.project.calls, 0);
+        assert_eq!(usage.account.calls, 2, "the account total still stands");
+    }
 }
