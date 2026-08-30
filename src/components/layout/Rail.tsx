@@ -35,15 +35,12 @@ export function Rail() {
   const collapsed = useLayoutStore((s) => s.railCollapsed);
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
   const projects = useProjectStore((s) => s.projects);
-  const archivedProjects = useProjectStore((s) => s.archivedProjects);
   const project = useActiveProject();
   const setActiveProjectId = useProjectStore((s) => s.setActiveProjectId);
   const importProject = useProjectStore((s) => s.importProject);
   const projectError = useProjectStore((s) => s.error);
   const importStatus = useProjectStore((s) => s.importStatus);
-  const lastArchivedProject = useProjectStore((s) => s.lastArchivedProject);
   const importing = useProjectStore((s) => s.importing);
-  const restoreProject = useProjectStore((s) => s.restoreArchived);
 
   const conversations = useChatStore((s) => s.conversations);
   const archivedConversations = useChatStore((s) => s.archivedConversations);
@@ -128,13 +125,11 @@ export function Rail() {
 
         <ProjectSwitcher
           projects={projects}
-          archivedProjects={archivedProjects}
           streamingProjectIds={new Set(Object.values(activeStreams).map((stream) => stream.projectId))}
           activeId={project?.id ?? null}
           activeName={project?.name ?? "Select a project"}
           onSelect={setActiveProjectId}
           onAdd={() => void importProject()}
-          onRestore={(id) => void restoreProject(id)}
           onSettings={() => project && openProjectSettings(project.id)}
         />
 
@@ -288,7 +283,6 @@ export function Rail() {
       {importStatus && !projectError && (
         <div role="status" className="text-success flex items-center gap-2 px-2 py-1 text-ui">
           <span className="min-w-0 flex-1 break-words">{importStatus}</span>
-          {lastArchivedProject && <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={() => void restoreProject(lastArchivedProject.id)}>Undo</Button>}
         </div>
       )}
 
@@ -307,23 +301,19 @@ export function Rail() {
 
 function ProjectSwitcher({
   projects,
-  archivedProjects,
   streamingProjectIds,
   activeId,
   activeName,
   onSelect,
   onAdd,
-  onRestore,
   onSettings,
 }: {
   projects: ReturnType<typeof useProjectStore.getState>["projects"];
-  archivedProjects: ReturnType<typeof useProjectStore.getState>["archivedProjects"];
   streamingProjectIds: Set<number>;
   activeId: number | null;
   activeName: string;
   onSelect: (id: number) => void;
   onAdd: () => void;
-  onRestore: (id: number) => void;
   onSettings: () => void;
 }) {
   return (
@@ -348,18 +338,6 @@ function ProjectSwitcher({
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        {archivedProjects.length > 0 && (
-          <>
-            <DropdownMenuLabel>Archived</DropdownMenuLabel>
-            {archivedProjects.map((item) => (
-              <DropdownMenuItem key={item.id} onSelect={() => onRestore(item.id)}>
-                <ArchiveRestore strokeWidth={1.5} />
-                <span className="min-w-0 flex-1 truncate">Restore {item.name}</span>
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuSeparator />
-          </>
-        )}
         <DropdownMenuItem onSelect={onAdd}>
           <FolderPlus strokeWidth={1.5} />
           Add project
