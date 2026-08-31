@@ -190,10 +190,14 @@ export function AppSettingsWindow() {
   }
 
   // §16: the list is fetched once a key is stored — no point before.
+  //
+  // `baseUrl` is a dependency because it is seeded by the effect above rather
+  // than being known when the window opens. Without it this ran once with an
+  // empty URL, skipped the fetch, and never tried again — so the list stayed
+  // empty until the user pressed Refresh.
   useEffect(() => {
     if (open && baseUrl && keyStored) void refreshModels(providerPreset, baseUrl);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, keyStored]);
+  }, [open, keyStored, baseUrl, providerPreset]);
 
   function handleProviderPreset(next: ProviderId) {
     setProviderPreset(next);

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent } from "react";
 import {
   FileCode2,
@@ -21,6 +21,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ModelPicker } from "@/components/chat/ModelPicker";
 import { Textarea } from "@/components/ui/textarea";
 import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
 import { formatUsd } from "@/lib/cost";
@@ -111,6 +112,10 @@ interface PendingImage {
   previewUrl: string;
 }
 
+/** Edit steps kept for undo. Enough for a long message, bounded so a
+ *  dictation session cannot grow it without limit. */
+const UNDO_LIMIT = 100;
+
 export function Composer({
   projectId,
   conversationId,
@@ -122,6 +127,9 @@ export function Composer({
   variant = "docked",
 }: ComposerProps) {
   const [value, setValue] = useState("");
+  /** Edit history for Ctrl+Z / Ctrl+Shift+Z, which a controlled textarea loses. */
+  const undoStack = useRef<string[]>([]);
+  const redoStack = useRef<string[]>([]);
   const [contextOpen, setContextOpen] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [pickingImage, setPickingImage] = useState(false);
@@ -148,8 +156,53 @@ export function Composer({
   const speech = useSpeechRecognition();
 
   function handleChange(next: string) {
+    remember(value);
     setValue(next);
     setDraft(projectId, conversationId, next);
+  }
+
+  /**
+   * Record a value the user can come back to.
+   *
+   * The textarea is controlled from React state, so the browser's own undo
+   * stack is discarded on every re-render and Ctrl+Z does nothing. This keeps
+   * a small history instead, coalescing runs of typing: a new entry is only
+   * pushed when the edit is a jump rather than another character, so undo
+   * steps back a word or a paste, not one letter.
+   */
+  function remember(previous: string) {
+    redoStack.current = [];
+    const history = undoStack.current;
+    const last = history[history.length - 1];
+    if (last === previous) return;
+    const continuous =
+      last !== undefined &&
+      Math.abs(previous.length - last.length) <= 1 &&
+      (previous.startsWith(last) || last.startsWith(previous));
+    if (continuous) {
+      history[history.length - 1] = previous;
+    } else {
+      history.push(previous);
+      if (history.length > UNDO_LIMIT) history.shift();
+    }
+  }
+
+  function undo() {
+    const previous = undoStack.current.pop();
+    if (previous === undefined) return;
+    redoStack.current.push(value);
+    setValue(previous);
+    setDraft(projectId, conversationId, previous);
+    speech.syncText(previous);
+  }
+
+  function redo() {
+    const next = redoStack.current.pop();
+    if (next === undefined) return;
+    undoStack.current.push(value);
+    setValue(next);
+    setDraft(projectId, conversationId, next);
+    speech.syncText(next);
   }
 
   /**
@@ -323,6 +376,20 @@ export function Composer({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    // Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS). Handled here because a controlled
+    // textarea has no browser undo stack left to fall back on.
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+      return;
+    }
+    // Ctrl+Y is the other redo people reach for on Windows.
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+      event.preventDefault();
+      redo();
+      return;
+    }
     if (event.key === "@" && !disabled) {
       // `@` at the start of a word opens the picker (U5), Codex-style.
       const { selectionStart, value: text } = event.currentTarget;
@@ -519,6 +586,8 @@ export function Composer({
             active={speech.listening}
             onClick={toggleDictation}
           />
+
+          <ModelPicker disabled={disabled} />
 
           {isStreaming ? (
             <Button size="sm" variant="outline" className="ml-auto h-7" disabled={stopping} onClick={() => void onStop()}>

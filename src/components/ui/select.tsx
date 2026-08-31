@@ -57,10 +57,13 @@ function SelectContent({
         )}
         {...props}
       >
-        <SelectScrollUpButton />
+        {/* No scroll buttons: Radix's arrows replace the scrollbar and only
+            move the list while the pointer rests on them, which reads as a
+            stuck list. An ordinary scrollbar is what every other list in the
+            app uses, and it takes a wheel, a drag, and a trackpad. */}
         <SelectPrimitive.Viewport
           className={cn(
-            "p-1",
+            "overflow-y-auto p-1",
             // A long options list (e.g. every model from a provider) must
             // scroll within the viewport's available screen space rather
             // than grow past it — the CSS var Radix exposes is the only way
@@ -71,7 +74,6 @@ function SelectContent({
         >
           {children}
         </SelectPrimitive.Viewport>
-        <SelectScrollDownButton />
       </SelectPrimitive.Content>
     </SelectPrimitive.Portal>
   );
