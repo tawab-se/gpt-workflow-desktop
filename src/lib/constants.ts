@@ -20,11 +20,11 @@ export const MAX_CONTEXT_TOKENS = 24_000;
 export const MAX_MAP_TOKENS = 2_000;
 export const MAX_SEARCH_RESULTS = 40;
 export const DISCOVERY_TIMEOUT_SECONDS = 15;
-export const MAX_AGENT_ROUNDS = 6;
-export const MAX_LOCAL_TOOL_CALLS = 12;
+export const MAX_AGENT_ROUNDS = 16;
+export const MAX_LOCAL_TOOL_CALLS = 60;
 export const MAX_WEB_SEARCH_CALLS = 3;
-export const MAX_AGENT_TOOL_TOKENS = 16_000;
-export const MAX_FILES_PER_TOOL_CALL = 5;
+export const MAX_AGENT_TOOL_TOKENS = 150_000;
+export const MAX_FILES_PER_TOOL_CALL = 25;
 
 /** Section 16: the endpoint has a default, the model name never does. */
 export const DEFAULT_PROVIDER_BASE_URL = "https://api.openai.com/v1";

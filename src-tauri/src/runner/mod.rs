@@ -483,6 +483,35 @@ fn reverted_paths(db: &Db, run: &Run) -> Vec<String> {
     paths
 }
 
+/// How long to wait for the app's own address to answer before deciding no
+/// server is there. Loopback answers immediately or not at all.
+const SERVING_PROBE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether something is already serving this project's address.
+///
+/// The tracked pid is the fast answer, but it is in-memory and does not
+/// survive a restart of this app: a dev server the user left running would be
+/// forgotten, and the START stage would spawn a second one onto a port the
+/// first still holds. So a project that reports no tracked process is also
+/// asked over TCP, which is the fact that actually matters.
+fn serving(ctx: &RunContext) -> bool {
+    if ctx.processes().has_start(ctx.project.id) {
+        return true;
+    }
+    let Some(url) = ctx.project.app_url.as_deref().map(str::trim) else {
+        return false;
+    };
+    let Some(address) = crate::ipc::open::listen_address(url) else {
+        return false;
+    };
+    // Resolve and connect synchronously: this runs on a blocking stage path,
+    // and the whole probe is bounded well under a second.
+    let Ok(mut resolved) = std::net::ToSocketAddrs::to_socket_addrs(&address) else {
+        return false;
+    };
+    resolved.any(|socket| std::net::TcpStream::connect_timeout(&socket, SERVING_PROBE).is_ok())
+}
+
 /// Whether this run's START stage can leave the running server alone.
 ///
 /// True only when a server is actually up for this project and nothing the run
@@ -490,7 +519,7 @@ fn reverted_paths(db: &Db, run: &Run) -> Vec<String> {
 /// kill-and-respawn, so a first run, a stopped server, or a config edit all
 /// behave exactly as before.
 pub(crate) fn reuse_running_server(ctx: &RunContext) -> bool {
-    if !ctx.processes().has_start(ctx.project.id) {
+    if !serving(ctx) {
         return false;
     }
     let db = ctx.db();
@@ -1140,7 +1169,7 @@ pub fn is_paused_repair(changeset: &Changeset) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_restart;
+    use super::{needs_restart, SERVING_PROBE};
 
     #[test]
     fn ordinary_source_edits_are_left_to_hot_reload() {
@@ -1192,6 +1221,38 @@ mod tests {
 
     /// The decision the revert path makes: keep the server when every restored
     /// path hot-reloads, restart when any one of them does not.
+    /// The recorded failure: a dev server the user left running was not in
+    /// this app's process table after a restart, so START tried to spawn a
+    /// second one and hit EADDRINUSE. The address is the fact that matters.
+    #[test]
+    fn a_listening_address_is_found_even_when_untracked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        let address = crate::ipc::open::listen_address(&url).expect("an address");
+        let socket: std::net::SocketAddr = address.parse().expect("parsed");
+        assert!(
+            std::net::TcpStream::connect_timeout(&socket, SERVING_PROBE).is_ok(),
+            "a bound port answers"
+        );
+    }
+
+    #[test]
+    fn a_closed_port_is_not_mistaken_for_a_server() {
+        // Bind, read the port, then drop the listener so nothing is there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let address = crate::ipc::open::listen_address(&format!("http://127.0.0.1:{port}"))
+            .expect("an address");
+        let socket: std::net::SocketAddr = address.parse().expect("parsed");
+        assert!(
+            std::net::TcpStream::connect_timeout(&socket, SERVING_PROBE).is_err(),
+            "a closed port does not answer"
+        );
+    }
+
     #[test]
     fn one_config_among_many_source_edits_still_forces_a_restart() {
         let source_only = ["src/a.tsx", "src/b.css", "app/page.tsx"];

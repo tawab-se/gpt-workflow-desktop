@@ -874,7 +874,7 @@ pub async fn run(
             }
             // Terminal proposal round: keep any concise prose it emitted.
             round_sink.commit();
-            let arguments = audit_terminal_proposal(
+            let arguments = match audit_terminal_proposal(
                 app,
                 &db,
                 &ctx,
@@ -884,7 +884,25 @@ pub async fn run(
                 &change.call_id,
                 &change.name,
                 &change.arguments,
-            )?;
+            ) {
+                Ok(arguments) => arguments,
+                // A malformed terminal call is the same class of mistake as a
+                // malformed retrieval call, and every other tool gets to see
+                // its error and correct it. Ending the turn here discarded a
+                // finished draft over an argument shape — the one moment there
+                // is most to lose. One correction, then it stands as before.
+                Err(error) if !protocol_correction_used => {
+                    protocol_correction_used = true;
+                    audit_protocol_error(&db, &ctx, round, "invalid_proposal_arguments");
+                    input.extend(completed.output);
+                    input.push(
+                        json!({"type":"function_call_output","call_id":change.call_id,
+                        "output":tool_failure_output(&error.to_string())}),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Proposed {
                     changeset_call: ToolCall {
@@ -1391,6 +1409,15 @@ fn recovery_hint(code: &str) -> &'static str {
         "draft_limit" => "Reduce the proposal to the smallest coherent set of files and edits.",
         "proposal_empty" => "Add validated draft edits before inspecting or submitting a draft revision.",
         "no_effect" => "Do not repeat the same edit; inspect the draft or submit its current revision.",
+        // The message now lists the lines the search matched, so the fix is to
+        // extend the anchor. The generic hint used to send the model away to
+        // read something instead, which is the opposite of what it needed.
+        "ambiguous_match" => {
+            "Extend the search to include a neighbouring line that differs between the places listed in the message, then call patch_file again."
+        }
+        "no_match" => {
+            "Copy the search text exactly from the file's current content, whitespace included, then call patch_file again."
+        }
         "cancelled" => "Stop the turn and report that the user cancelled the pending action.",
         _ => "Try a different safe read-only call rather than repeating this one.",
     }
@@ -1606,7 +1633,7 @@ async fn run_anthropic(
             }
             // Terminal proposal round: keep any concise prose it emitted.
             round_sink.commit();
-            let arguments = audit_terminal_proposal(
+            let arguments = match audit_terminal_proposal(
                 app,
                 &db,
                 &ctx,
@@ -1616,7 +1643,22 @@ async fn run_anthropic(
                 &change.call_id,
                 &change.name,
                 &change.arguments,
-            )?;
+            ) {
+                Ok(arguments) => arguments,
+                // As in the Responses loop: a malformed terminal call is a
+                // correctable mistake, and ending the turn here would discard
+                // a finished draft over an argument shape.
+                Err(error) if !protocol_correction_used => {
+                    protocol_correction_used = true;
+                    audit_protocol_error(&db, &ctx, round, "invalid_proposal_arguments");
+                    messages.push(json!({"role":"assistant","content":completed.output.clone()}));
+                    messages.push(json!({"role":"user","content":[json!({
+                        "type":"tool_result","tool_use_id":change.call_id,
+                        "content":tool_failure_output(&error.to_string())})]}));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Proposed {
                     changeset_call: ToolCall {
@@ -2080,6 +2122,8 @@ fn sanitize_arguments(name: &str, arguments: &str) -> String {
 
 fn tool_error_code(error: &str) -> &'static str {
     const PREFIX_CODES: &[&str] = &[
+        "ambiguous_match",
+        "no_match",
         "discovery_unavailable",
         "invalid_arguments",
         "invalid_path",

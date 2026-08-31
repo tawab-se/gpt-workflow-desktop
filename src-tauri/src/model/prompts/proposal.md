@@ -35,6 +35,7 @@ Then seal it with `propose_changeset`, giving the summary the user will read and
 
 - Produce it once retrieval is finished; do not retrieve in the same round.
 - Make it the smallest coherent change that satisfies the request end to end, including the relevant failure and interface states — not only the most visible file.
+- When the request names text or a symbol to change and it occurs in more than one file, decide which file the user meant before editing. Prefer the one the request describes — the rendered heading over a default prop, the page over a helper. If the request does not choose between them, ask with `request_user_input`, offering the candidate paths. Editing the wrong file looks like success and reaches the user as a change that did nothing.
 - Take each `patch_file` anchor from the latest retrieved content and choose it so it occurs exactly once, adding the least surrounding context needed to make it unique.
 - Use `replace_file` only for a small file or a deliberate near-total rewrite, never to avoid writing exact anchors.
 - Preserve unrelated user work and existing safeguards. Do not weaken validation, security, budgets, or other protections to make an edit simpler.

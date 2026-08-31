@@ -149,6 +149,66 @@ fn validate_one(
     }
 }
 
+/// How many matches to describe before the list stops being useful.
+const MAX_REPORTED_SITES: usize = 4;
+
+/// Where each occurrence of an ambiguous search sits, as `line N: <text>`.
+///
+/// A bare "matched 2 times" tells the model the patch failed but not how to
+/// fix it; a weaker model then retries the same ambiguous search until the
+/// turn runs out. Naming the lines makes the difference between them visible,
+/// which is exactly what the search has to capture to become unique.
+fn match_sites(text: &str, search: &str) -> String {
+    let first_line = search.lines().next().unwrap_or(search).trim();
+    let mut out = String::new();
+    let mut shown = 0;
+    for (index, line) in text.lines().enumerate() {
+        if !line.contains(first_line) {
+            continue;
+        }
+        if shown == MAX_REPORTED_SITES {
+            out.push_str("\n  …");
+            break;
+        }
+        out.push_str(&format!("\n  line {}: {}", index + 1, excerpt_line(line)));
+        shown += 1;
+    }
+    out
+}
+
+/// A search that matched nothing is usually right about the text and wrong
+/// about the whitespace, so the closest line is worth naming: it shows the
+/// model what the file actually contains where it expected its search.
+fn near_miss_hint(text: &str, search: &str) -> String {
+    let needle = search.lines().next().unwrap_or(search).trim();
+    if needle.is_empty() {
+        return String::new();
+    }
+    for (index, line) in text.lines().enumerate() {
+        if line.trim() == needle {
+            return format!(
+                " Line {} reads `{}` — the text matches but the surrounding \
+                 whitespace does not, so copy the line exactly as it appears.",
+                index + 1,
+                excerpt_line(line)
+            );
+        }
+    }
+    // Nothing close: say so plainly rather than implying the file is wrong.
+    " Read the file again and copy the search text from what it actually contains.".to_owned()
+}
+
+/// One line, trimmed and shortened, for an error the model has to read.
+fn excerpt_line(line: &str) -> String {
+    const MAX: usize = 120;
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX {
+        return trimmed.to_owned();
+    }
+    let cut: String = trimmed.chars().take(MAX).collect();
+    format!("{cut}…")
+}
+
 /// Section 9: each `search` must occur exactly once; blocks apply in order,
 /// each against the result of the previous.
 fn apply_blocks(
@@ -176,7 +236,10 @@ fn apply_blocks(
             0 => {
                 return fail(
                     ValidationStatus::NoMatch,
-                    format!("{relative}: patch block {n} search text was not found in the file"),
+                    format!(
+                        "no_match: {relative}: patch block {n} search text was not found in the file.{}",
+                        near_miss_hint(&working, &block.search)
+                    ),
                 )
             }
             1 => working = working.replacen(&block.search, &block.replace, 1),
@@ -184,7 +247,10 @@ fn apply_blocks(
                 return fail(
                     ValidationStatus::AmbiguousMatch,
                     format!(
-                        "{relative}: patch block {n} search text matched {count} times; it must be unique"
+                        "ambiguous_match: {relative}: patch block {n} search text matched {count} times, and a \
+                         patch must name one place. Extend the search to include a nearby line \
+                         that differs between them. Found at:{}",
+                        match_sites(&working, &block.search)
                     ),
                 )
             }
@@ -237,4 +303,67 @@ fn fail(
     reason: String,
 ) -> (ValidationStatus, Option<String>, Option<String>) {
     (status, Some(reason), None)
+}
+
+#[cfg(test)]
+mod patch_feedback_tests {
+    use super::*;
+
+    /// The recorded failure: a heading that also appears in the file's doc
+    /// comment. The model retried the same ambiguous search three times and
+    /// the turn died, because the error named the problem but not the places.
+    const FILE: &str = "\
+import React from \"react\";
+
+/**
+ * \"Who Auto Accident Help Center Treats\" — 6 cards in a grid.
+ */
+export function WhoWeTreatSection() {
+  return (
+    <section>
+      <h2 className=\"text-center\">
+          Who Auto Accident Help Center Treats
+      </h2>
+    </section>
+  );
+}
+";
+
+    #[test]
+    fn an_ambiguous_search_names_every_place_it_matched() {
+        let sites = match_sites(FILE, "Who Auto Accident Help Center Treats");
+        assert!(sites.contains("line 4"), "the comment: {sites}");
+        assert!(sites.contains("line 10"), "the real heading: {sites}");
+    }
+
+    #[test]
+    fn the_list_of_places_is_bounded() {
+        let text = "needle\n".repeat(50);
+        let sites = match_sites(&text, "needle");
+        assert!(sites.contains('…'), "long lists are cut: {sites}");
+        assert!(
+            sites.matches("line ").count() <= MAX_REPORTED_SITES,
+            "{sites}"
+        );
+    }
+
+    #[test]
+    fn a_whitespace_only_miss_names_the_line_it_almost_matched() {
+        let hint = near_miss_hint(FILE, "Who Auto Accident Help Center Treats  ");
+        assert!(hint.contains("Line 10"), "the indented heading: {hint}");
+        assert!(hint.contains("whitespace"), "{hint}");
+    }
+
+    #[test]
+    fn a_search_with_nothing_close_says_to_read_the_file_again() {
+        let hint = near_miss_hint(FILE, "text that is simply not present");
+        assert!(hint.contains("Read the file again"), "{hint}");
+    }
+
+    #[test]
+    fn a_very_long_line_is_shortened_for_the_error() {
+        let long = "x".repeat(400);
+        assert!(excerpt_line(&long).chars().count() <= 121, "bounded");
+        assert!(excerpt_line(&long).ends_with('…'));
+    }
 }

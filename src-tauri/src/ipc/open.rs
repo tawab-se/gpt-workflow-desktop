@@ -182,7 +182,7 @@ fn refusal<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Framing {
 /// An IPv6 literal keeps its brackets, which is the form the resolver wants,
 /// and its colons are not mistaken for a port separator. Userinfo is dropped:
 /// it addresses no host.
-fn listen_address(url: &str) -> Option<String> {
+pub(crate) fn listen_address(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest[..end].rsplit('@').next()?;

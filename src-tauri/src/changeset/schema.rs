@@ -156,9 +156,17 @@ pub fn parse(json: &str) -> Result<Changeset, ChangesetError> {
         (None, Some(_)) => Err(ChangesetError::Parse(
             "draft_revision must be resolved by the active agent turn".into(),
         )),
-        (Some(_), Some(_)) => Err(ChangesetError::Parse(
-            "provide either edits or draft_revision, not both".into(),
-        )),
+        // The agent turn resolves a revision before this runs, so reaching
+        // here with both means the inline edits are the resolved changeset
+        // and the revision is a leftover. Taking the edits keeps a valid
+        // proposal rather than failing on a field that has done its job.
+        (Some(edits), Some(_)) => Ok(Changeset {
+            summary: submission.summary,
+            edits: edits
+                .into_iter()
+                .map(WireEdit::into_edit)
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
         (None, None) => Err(ChangesetError::Parse(
             "provide edits or draft_revision".into(),
         )),
@@ -192,9 +200,18 @@ pub fn json_schema() -> serde_json::Value {
         "required": ["summary", "edits", "draft_revision"],
         "properties": {
             "summary": string,
-            "draft_revision": { "type": ["string", "null"] },
+            // The mutual exclusion cannot be a `oneOf` — unions are banned
+            // here, because under strict decoding the model picks whichever
+            // branch closes the object soonest. So it is stated on both
+            // fields instead, where the model reads them, rather than only in
+            // the tool description where a smaller model reliably misses it.
+            "draft_revision": {
+                "type": ["string", "null"],
+                "description": "EITHER this OR `edits`, never both. The active proposal workspace revision, when the draft was built with the edit tools this turn. Set it to null whenever you supply `edits`."
+            },
             "edits": {
                 "type": ["array", "null"],
+                "description": "EITHER this OR `draft_revision`, never both. The changeset given inline. Set it to null whenever you supply `draft_revision`.",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -230,6 +247,44 @@ pub fn json_schema() -> serde_json::Value {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    /// The recorded failure: a smaller model emitted both `edits` and
+    /// `draft_revision` on every attempt, because the schema requires all
+    /// three keys and nothing on the fields said one had to be null. It cost
+    /// a round each time. Both keys now describe the same changeset, so the
+    /// submission resolves instead of being rejected.
+    #[test]
+    fn both_keys_together_still_yield_a_changeset() {
+        let json = r#"{"summary":"Rename the heading","draft_revision":"rev-2",
+            "edits":[{"op":"patch","path":"src/a.tsx","content":null,
+            "blocks":[{"search":"old","replace":"new"}]}]}"#;
+        let changeset = parse(json).expect("both keys resolve");
+        assert_eq!(changeset.summary, "Rename the heading");
+        assert_eq!(changeset.edits.len(), 1);
+    }
+
+    #[test]
+    fn the_exclusive_rule_is_stated_on_both_fields() {
+        // The tool description is far from the fields; a smaller model reads
+        // the schema. Both sides must say it, or neither is reliable.
+        let schema = json_schema();
+        for field in ["edits", "draft_revision"] {
+            let described = schema["properties"][field]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                described.contains("never both"),
+                "`{field}` must state the exclusion: {described}"
+            );
+        }
+    }
+
+    #[test]
+    fn neither_key_is_still_an_error() {
+        // Nothing to propose is a real mistake, not a shape to reconcile.
+        let json = r#"{"summary":"x","draft_revision":null,"edits":null}"#;
+        assert!(parse(json).is_err());
+    }
 
     /// The schema must be union-free. This is the whole fix: `delete` used to
     /// be the only branch that closed at two required fields, so under strict

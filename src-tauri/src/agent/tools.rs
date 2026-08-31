@@ -444,7 +444,7 @@ pub fn specs(
       "parameters":{"type":"object","additionalProperties":false,"properties":{
         "query":{"type":"string"},"mode":{"type":"string","enum":["literal","regex"]},
         "path_prefix":{"type":["string","null"]},"include_globs":{"type":"array","items":{"type":"string"},"maxItems":20},
-        "case_sensitive":{"type":"boolean"},"context_lines":{"type":"integer"},"max_results":{"type":"integer"}},
+        "case_sensitive":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0,"maximum":5},"max_results":{"type":"integer","minimum":1,"maximum":200}},
         "required":["query","mode","path_prefix","include_globs","case_sensitive","context_lines","max_results"]}}));
     specs.push(json!({"type":"function","name":UPDATE_PLAN,"description":DESC_UPDATE_PLAN,"strict":true,
       "parameters":{"type":"object","additionalProperties":false,"properties":{
@@ -513,7 +513,42 @@ pub const DESC_INSPECT_PROPOSAL: &str = "Purpose: validate and inspect the activ
 
 pub const DESC_UPDATE_PLAN: &str = "Purpose: replace the concise turn-local plan for work with dependent steps. Trigger: when the work has several steps you will carry across rounds; skip it for single-step work. Accepts 1-10 steps with at most one in_progress step and emits a sanitized Agent Activity update. It does not modify the project or create a durable project-management object. Errors (recover by fixing the argument): `invalid_arguments`, `too_many_steps`, `invalid_plan_state`. A rejected call has not run; correct it and call again.";
 
-pub const DESC_REQUEST_USER_INPUT: &str = "Purpose: pause for one focused user decision only when the missing answer would materially change the result. Trigger: last resort, after retrieval has failed to recover the answer — never for something a read or a search would settle. Accepts one short question and zero or 2-3 options; free-form answers remain available. Unavailable during repair, reformat, and finalization. It does not loosen safety or modify the project. Errors: `invalid_arguments`, `input_already_pending`, `cancelled`, `interaction_unavailable`.";
+pub const DESC_REQUEST_USER_INPUT: &str = "Purpose: pause for one focused user decision only when the missing answer would materially change the result. Trigger: last resort, after retrieval has failed to recover the answer — never for something a read or a search would settle. One case where retrieval has NOT settled it: the request names text or a symbol to change, and it occurs in more than one file, with no wording in the request choosing between them. Editing the wrong one looks like success and reaches the user as a change that did nothing, so ask which file is meant, offering each candidate path as an option. Accepts one short question and zero or 2-3 options; free-form answers remain available. Unavailable during repair, reformat, and finalization. It does not loosen safety or modify the project. Errors: `invalid_arguments`, `input_already_pending`, `cancelled`, `interaction_unavailable`.";
+
+#[cfg(test)]
+mod ambiguity_guidance_tests {
+    use super::*;
+
+    /// The recorded failure: the request named a heading, the text existed in
+    /// two files, and the model silently edited the wrong one — a default prop
+    /// in a component the page never renders. The apply succeeded and the user
+    /// saw nothing change. Asking is the correct move, so the tool that asks
+    /// must say so where the model reads it.
+    #[test]
+    fn the_ask_tool_names_the_several_files_case() {
+        assert!(
+            DESC_REQUEST_USER_INPUT.contains("more than one file"),
+            "the trigger must name it: {DESC_REQUEST_USER_INPUT}"
+        );
+        assert!(
+            DESC_REQUEST_USER_INPUT.contains("last resort"),
+            "without keeping the last-resort framing it would ask constantly"
+        );
+    }
+
+    #[test]
+    fn the_proposal_contract_says_to_choose_or_ask() {
+        let contract = include_str!("../model/prompts/proposal.md");
+        assert!(
+            contract.contains("occurs in more than one file"),
+            "the rule belongs in the contract too, not only the tool"
+        );
+        assert!(
+            contract.contains("request_user_input"),
+            "and it must name the tool that asks"
+        );
+    }
+}
 
 pub const DESC_VERIFY_PROPOSAL: &str = "Purpose: run this project's own saved build or test command against the current proposal draft and return the result. Trigger: after assembling a draft and before submitting it, whenever the change could fail to compile or break a test — this is the only way to find out before the user reviews it. Accepts a `stage` of `build` or `test`; you choose the stage, never the command, and the command is the one the user configured. Returns `ran`, `stage`, `passed`, `exitCode`, `timedOut`, `durationMs`, and a bounded `excerpt` of the output — read the excerpt, fix the draft with apply_patch_to_proposal, and verify again. When it cannot run it returns `ran: false` with `reason` `not_git`, `unborn_head`, `not_configured` (no command saved for that stage), or `budget_exhausted`; none of those means the draft is wrong, so proceed and say the change is unverified. The draft is rehearsed in a throwaway export of HEAD: the registered project is never written to. Strictly limited per turn because each call runs a real build.";
 
@@ -544,7 +579,9 @@ fn roster_line(name: &str) -> Option<&'static str> {
         APPLY_PATCH_TO_PROPOSAL => "rehearse dependent edits in the draft workspace",
         INSPECT_PROPOSAL => "review the assembled draft before submitting it",
         UPDATE_PLAN => "record multi-step work as it progresses",
-        REQUEST_USER_INPUT => "ask one decisive question retrieval cannot answer",
+        REQUEST_USER_INPUT => {
+            "ask one decisive question retrieval cannot answer, including which file was meant when the target text is in several"
+        }
         GET_CONTEXT_REMAINING => "check remaining rounds and budget before spending another",
         VERIFY_PROPOSAL => {
             "run the project's own build or test against the draft before submitting it"
@@ -2264,8 +2301,34 @@ pub fn resolve_proposal_submission(
             changeset.summary = submission.summary;
             changeset
         }
-        (Some(_), Some(_)) => {
-            return Err("invalid_arguments: provide edits or draft_revision, not both".into())
+        // Both supplied. The schema requires all three keys, so a smaller
+        // model that built a draft with the edit tools and then also restated
+        // it inline is describing one changeset twice, not asking for two
+        // different things. Rejecting cost the turn a round to say something
+        // the draft already answered, so the draft — the thing the tools
+        // actually validated and the user is about to review — wins, and the
+        // duplicate inline copy is dropped.
+        (Some(edits), Some(revision)) => {
+            let sealed = proposal
+                .lock()
+                .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?
+                .finalize(root, &revision);
+            match sealed {
+                Ok(mut changeset) => {
+                    changeset.summary = submission.summary;
+                    changeset
+                }
+                // The revision did not resolve, so the inline edits are the
+                // only description of the change that is left.
+                Err(_) => Changeset {
+                    summary: submission.summary,
+                    edits: edits
+                        .into_iter()
+                        .map(crate::changeset::schema::WireEdit::into_edit)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| format!("invalid_arguments: {error}"))?,
+                },
+            }
         }
         (None, None) => return Err("invalid_arguments: provide edits or draft_revision".into()),
     };
