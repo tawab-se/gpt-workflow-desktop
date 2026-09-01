@@ -81,6 +81,14 @@ pub const CANVAS_WIDTH_MAX: i64 = 1300;
 /// the persisted `ui_panel_tab` setting.
 pub const PANEL_TABS: [&str; 6] = ["activity", "diff", "history", "usage", "runs", "logs"];
 
+/// The accepted values of the persisted `ui_theme` setting.
+///
+/// `system` follows the desktop's own light/dark preference; the other two are
+/// the user overriding it. Dark is the default because it is the palette the
+/// app was designed in.
+pub const THEMES: [&str; 3] = ["system", "dark", "light"];
+pub const DEFAULT_THEME: &str = "dark";
+
 /// Ceiling on how many activity-log rows one `get_logs` call may return.
 /// Section 13's spirit: never hand the UI an unbounded result set.
 pub const MAX_LOG_ROWS: u32 = 500;

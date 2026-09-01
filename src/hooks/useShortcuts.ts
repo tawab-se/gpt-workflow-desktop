@@ -193,6 +193,21 @@ export function bindings(): Binding[] {
       },
     },
 
+    {
+      key: "t",
+      chord: "primary-shift",
+      group: "Layout",
+      description: "Switch between the light and dark theme",
+      run: () => {
+        // Cycles the two palettes rather than stepping through `system`: a
+        // keyboard shortcut is for flipping the look, and landing on "follow
+        // the system" would appear to do nothing when the system agrees with
+        // where you just were. `system` stays available in the menu.
+        const layout = useLayoutStore.getState();
+        layout.setTheme(layout.resolvedTheme === "dark" ? "light" : "dark");
+      },
+    },
+
     // --- Settings and help -----------------------------------------------
     {
       key: ",",

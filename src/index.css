@@ -2,16 +2,43 @@
 @import "tw-animate-css";
 
 /*
+ * Bind Tailwind's `dark:` variant to the app's own attribute.
+ *
+ * By default it follows `prefers-color-scheme`, which is the desktop's setting
+ * rather than the user's choice here — so a `dark:` utility would have applied
+ * on a dark desktop even with light selected, styling one control against the
+ * palette around it. There are only two such utilities today, both shadcn
+ * leftovers on the input, but leaving the variant pointing somewhere else is a
+ * trap for the next one anybody writes.
+ */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/*
  * DevLoop theme — PLAN decision 14.
  *
- * Dark only, taking the palette from the client's design concept. Defined once,
- * here, as tokens. Never as literals in a component.
+ * Two palettes, defined once, here, as tokens. Never as literals in a
+ * component: that rule is what made adding the second palette a matter of
+ * values rather than a sweep through every file.
  *
- * The structure on top of that palette is PLAN decision 17 — Vercel-style:
+ * The structure on top of the palette is PLAN decision 17 — Vercel-style:
  * flat surfaces separated by 1 px hairlines, a tight radius scale, and the
- * accent reserved for primary actions and active indicators.
+ * accent reserved for primary actions and active indicators. The light palette
+ * keeps that structure exactly; only the values move.
+ *
+ * `:root` holds dark, because that is the palette the app was designed in and
+ * the one it opens with. `[data-theme="light"]` overrides it, and the attribute
+ * is set on `<html>` before the first paint so there is no flash of the wrong
+ * theme.
+ *
+ * A user who picks "system" has that resolved to `light` or `dark` in
+ * `lib/theme.ts` before it reaches the DOM, so CSS only ever sees a concrete
+ * value. Expressing it in CSS instead would mean a second copy of every light
+ * declaration inside a `prefers-color-scheme` query, and the two would drift
+ * the first time one token was tuned.
  */
 :root {
+  color-scheme: dark;
+
   /* 8 px base. Controls land on 6 px, cards on 8 px, the dialog on 10 px. */
   --radius: 0.5rem;
 
@@ -37,7 +64,11 @@
 
   /* Status. Section 20 keeps these distinguishable by label as well as hue. */
   --destructive: #ff6b6b;
-  --destructive-foreground: #ffffff;
+  /* Dark ink on the light-red fill, not white: white on `#ff6b6b` measures
+     2.78:1, so the label on a destructive button was the least readable text
+     in the app. The fill itself is unchanged — this is the one token that
+     could be corrected without altering a surface. */
+  --destructive-foreground: #1a1005;
   --success: #42d981;
   --warning: #f3c75f;
   --info: #64a8ff;
@@ -57,6 +88,95 @@
   --inspector-toolbar: #0f1216;
   --activity-line: #343b46;
   --transcript-width: 50rem;
+
+  /* The modal scrim. Heavier on dark, where the dialog has to separate from a
+     ground that is already near-black; 70% of that on a light ground reads as
+     a blackout rather than a dim. */
+  --scrim: rgb(0 0 0 / 0.7);
+}
+
+/*
+ * Light palette.
+ *
+ * Not an inversion of the dark one — inverting a dark theme gives grey text on
+ * grey panels, because the two grounds need opposite relationships between
+ * surface and depth. Dark separates surfaces by making them *lighter* than the
+ * background; light separates them by making them lighter still and leaning on
+ * the hairline border, which is why `--card` here is pure white against a
+ * tinted background rather than the other way round.
+ *
+ * Three deliberate choices:
+ *
+ * - The accent keeps its hue but darkens. `#7c5cff` on white is legible but
+ *   thin; `#6644e8` holds the same identity at a contrast that passes against
+ *   both white and the muted surfaces.
+ * - Status colours darken more than they lighten. `--success: #42d981` reads as
+ *   a glow on black and as highlighter on white, so each one moves to the
+ *   value that carries the same meaning at 4.5:1 on a light ground.
+ * - `--activity-line` and the hairlines get *darker* than their dark-theme
+ *   counterparts in relative terms: a 1 px line at low contrast disappears
+ *   entirely on white, where on black it still catches the eye.
+ */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Ground and surfaces. The background is faintly cool rather than pure
+     white, so a white card reads as raised without needing a shadow. */
+  --background: #f7f8fa;
+  --foreground: #12151a;
+  --card: #ffffff;
+  --card-foreground: #12151a;
+  --popover: #ffffff;
+  --popover-foreground: #12151a;
+
+  /* Accent, darkened to stay legible on white while keeping its hue. */
+  --primary: #6644e8;
+  --primary-foreground: #ffffff;
+
+  /* Raised surfaces. Each step is a shade cooler and darker than the last,
+     mirroring how the dark palette steps lighter. */
+  --secondary: #eceef2;
+  --secondary-foreground: #12151a;
+  --muted: #f0f2f5;
+  --muted-foreground: #556070;
+  --accent: #eceef2;
+  --accent-foreground: #12151a;
+
+  /* Status. Each value is set by where it is *used*, not by how it looks on
+     white: these appear as `text-success` on a `bg-success/10` panel, and a
+     10% tint lifts the ground enough to cost roughly 1.4 of contrast. The
+     first pass picked values that passed on white and failed on the panels.
+     Measured: each now clears 4.5:1 against its own tinted ground.
+
+     Section 20 keeps these distinguishable by label as well as hue, which is
+     what makes the darkening safe. */
+  --destructive: #b42318;
+  --destructive-foreground: #ffffff;
+  --success: #087443;
+  --warning: #8a5300;
+  --info: #155cad;
+
+  /* Lines and focus. Stronger than a dark theme's hairline needs to be: on
+     white a faint line is no line. */
+  --border: #cfd4dc;
+  --input: #aab2bf;
+  --ring: #6644e8;
+
+  /* The shell's own surfaces, in the same order of depth as the dark set. */
+  --sidebar: #f2f4f7;
+  --nav-rail: #f0f2f6;
+  --composer: #ffffff;
+  /* Hover and selection carry more separation than their dark counterparts,
+     not less. A light ground adapts the eye to high luminance, so the same
+     step reads as less change — and `--hover-surface` originally sat one
+     channel value from `--nav-rail`, which meant the utility rail had no
+     hover state at all. */
+  --hover-surface: #e2e6ed;
+  --selected-surface: #d8dee9;
+  --tool-surface: #f4f6f8;
+  --inspector-toolbar: #f2f4f7;
+  --activity-line: #b4bcc8;
+  --scrim: rgb(15 20 28 / 0.5);
 }
 
 @theme inline {
@@ -110,6 +230,7 @@
   --color-tool-surface: var(--tool-surface);
   --color-inspector-toolbar: var(--inspector-toolbar);
   --color-activity-line: var(--activity-line);
+  --color-scrim: var(--scrim);
 }
 
 @layer base {

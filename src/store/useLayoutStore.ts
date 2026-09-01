@@ -7,6 +7,12 @@ import {
   RAIL_WIDTH_DEFAULT,
 } from "@/lib/constants";
 import type { SuggestedCommand, UiSettings } from "@/lib/ipc";
+import {
+  applyTheme,
+  isThemePreference,
+  type ResolvedTheme,
+  type ThemePreference,
+} from "@/lib/theme";
 import { useAppStore } from "@/store/useAppStore";
 
 /**
@@ -76,6 +82,10 @@ interface LayoutState {
   /** The live preview of the running project, beside the chat. */
   canvasOpen: boolean;
   canvasWidth: number;
+  /** The user's choice: `system`, `dark`, or `light`. */
+  theme: ThemePreference;
+  /** Which palette is actually painted, with `system` resolved. */
+  resolvedTheme: ResolvedTheme;
   /** App Settings window: null means closed. */
   appSettings: AppSettingsSection | null;
   /** Project Settings window: null means closed. */
@@ -90,6 +100,9 @@ interface LayoutState {
   /** Select a tool and guarantee that the inspector is visible. */
   openInspector: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
+  setTheme: (theme: ThemePreference) => void;
+  /** Re-resolve `system` after the desktop's own setting changed. */
+  refreshSystemTheme: () => void;
   /** Show the preview, whatever state it is in. */
   openCanvas: () => void;
   toggleCanvas: () => void;
@@ -130,6 +143,7 @@ function snapshot(state: LayoutState): UiSettings {
     panelWidth: state.panelWidth,
     canvasOpen: state.canvasOpen,
     canvasWidth: state.canvasWidth,
+    theme: state.theme,
   };
 }
 
@@ -161,6 +175,8 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
     panelWidth: PANEL_WIDTH_DEFAULT,
     canvasOpen: false,
     canvasWidth: CANVAS_WIDTH_DEFAULT,
+    theme: "dark",
+    resolvedTheme: "dark",
     appSettings: null,
     projectSettings: null,
 
@@ -175,7 +191,27 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
         panelWidth: ui.panelWidth,
         canvasOpen: ui.canvasOpen,
         canvasWidth: ui.canvasWidth,
+        // Applied as it is read, so the palette is right on the first paint
+        // rather than flashing dark and correcting itself.
+        ...(() => {
+          const theme = isThemePreference(ui.theme) ? ui.theme : "dark";
+          return { theme, resolvedTheme: applyTheme(theme) };
+        })(),
       }),
+
+    setTheme: (theme) => {
+      const resolvedTheme = applyTheme(theme);
+      set({ resolvedTheme });
+      update({ theme });
+    },
+
+    // Only matters while the choice is `system`; harmless otherwise, and
+    // checking here rather than at the listener means switching to `system`
+    // takes effect without a restart.
+    refreshSystemTheme: () => {
+      if (get().theme !== "system") return;
+      set({ resolvedTheme: applyTheme("system") });
+    },
 
     toggleRail: () => update({ railCollapsed: !get().railCollapsed }),
     togglePanel: () => {

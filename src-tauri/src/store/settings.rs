@@ -11,12 +11,12 @@ use super::StoreError;
 use crate::constants::{
     provider_base_url, ANTHROPIC_PROVIDER_ACCOUNT, BUILD_TIMEOUT_SECONDS, CANVAS_WIDTH_DEFAULT,
     CANVAS_WIDTH_MAX, CANVAS_WIDTH_MIN, DAILY_BUDGET_USD, DEFAULT_PROVIDER,
-    DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS,
-    MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS,
-    MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS,
-    MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT,
-    PROVIDERS, RAIL_WIDTH_DEFAULT, READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD,
-    START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS, VERIFY_TIMEOUT_SECONDS,
+    DEFAULT_PROVIDER_BASE_URL, DEFAULT_THEME, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS,
+    MAX_AGENT_ROUNDS, MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS,
+    MAX_EXCERPT_CHARS, MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS,
+    MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS, MAX_WEB_SEARCH_CALLS, PANEL_TABS,
+    PANEL_WIDTH_DEFAULT, PROVIDERS, RAIL_WIDTH_DEFAULT, READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD,
+    START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS, THEMES, VERIFY_TIMEOUT_SECONDS,
 };
 
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
@@ -43,6 +43,7 @@ const KEY_UI_RAIL_WIDTH: &str = "ui_rail_width";
 const KEY_UI_PANEL_WIDTH: &str = "ui_panel_width";
 const KEY_UI_CANVAS_OPEN: &str = "ui_canvas_open";
 const KEY_UI_CANVAS_WIDTH: &str = "ui_canvas_width";
+const KEY_UI_THEME: &str = "ui_theme";
 const KEY_GUARD_MAX_REPAIR_ATTEMPTS: &str = "guard_max_repair_attempts";
 const KEY_GUARD_CONFIRM_EACH_REPAIR: &str = "guard_confirm_each_repair";
 const KEY_GUARD_STOP_ON_REPEATED_ERROR: &str = "guard_stop_on_repeated_error";
@@ -161,6 +162,12 @@ pub struct UiSettings {
     pub panel_width: i64,
     pub canvas_open: bool,
     pub canvas_width: i64,
+    /// `dark`, `light`, or `system` to follow the desktop's own setting.
+    ///
+    /// Stored rather than inferred every launch: someone who chose light meant
+    /// light, and having it flip because the operating system changed at sunset
+    /// would be the app overriding them.
+    pub theme: String,
 }
 
 impl Default for UiSettings {
@@ -169,6 +176,7 @@ impl Default for UiSettings {
             rail_collapsed: false,
             panel_open: true,
             panel_tab: PANEL_TABS[0].to_owned(),
+            theme: DEFAULT_THEME.to_owned(),
             rail_width: RAIL_WIDTH_DEFAULT,
             panel_width: PANEL_WIDTH_DEFAULT,
             canvas_open: false,
@@ -279,6 +287,11 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
             canvas_width: read_i64(conn, KEY_UI_CANVAS_WIDTH)?
                 .unwrap_or(defaults.ui.canvas_width)
                 .clamp(CANVAS_WIDTH_MIN, CANVAS_WIDTH_MAX),
+            // An unrecognised value falls back rather than failing: a settings
+            // row from a newer build must not stop this one from starting.
+            theme: read(conn, KEY_UI_THEME)?
+                .filter(|value| THEMES.contains(&value.as_str()))
+                .unwrap_or_else(|| defaults.ui.theme.clone()),
         },
         guards: GuardSettings {
             max_repair_attempts: read_i64(conn, KEY_GUARD_MAX_REPAIR_ATTEMPTS)?
@@ -370,6 +383,7 @@ pub fn update(conn: &Connection, settings: &Settings) -> Result<(), StoreError> 
     write(conn, KEY_UI_PANEL_WIDTH, &ui.panel_width.to_string())?;
     write(conn, KEY_UI_CANVAS_OPEN, bool_to_str(ui.canvas_open))?;
     write(conn, KEY_UI_CANVAS_WIDTH, &ui.canvas_width.to_string())?;
+    write(conn, KEY_UI_THEME, &ui.theme)?;
 
     let g = &settings.guards;
     write(
@@ -640,6 +654,35 @@ mod tests {
         crate::store::migrate(&conn).unwrap();
         write(&conn, KEY_UI_CANVAS_WIDTH, "820").unwrap();
         assert_eq!(get(&conn).unwrap().ui.canvas_width, 820);
+    }
+
+    /// The theme survives a restart, which is the whole point of storing it
+    /// rather than resolving the system preference every launch.
+    #[test]
+    fn a_saved_theme_is_read_back() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_UI_THEME, "light").unwrap();
+        assert_eq!(get(&conn).unwrap().ui.theme, "light");
+    }
+
+    /// A value this build does not know — a row written by a newer one — must
+    /// fall back rather than stop the app from starting.
+    #[test]
+    fn an_unrecognised_theme_falls_back_to_the_default() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_UI_THEME, "solarized").unwrap();
+        assert_eq!(get(&conn).unwrap().ui.theme, DEFAULT_THEME);
+    }
+
+    /// An install from before the theme existed opens dark, which is the
+    /// palette it was already using.
+    #[test]
+    fn an_install_with_no_theme_row_opens_dark() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        assert_eq!(get(&conn).unwrap().ui.theme, "dark");
     }
 
     #[test]

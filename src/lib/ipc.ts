@@ -26,6 +26,8 @@ export interface UiSettings {
   panelWidth: number;
   canvasOpen: boolean;
   canvasWidth: number;
+  /** `system`, `dark`, or `light`. Mirrors `constants.rs::THEMES`. */
+  theme: string;
 }
 
 /** Mirrors src-tauri/src/store/settings.rs::Settings, which serialises camelCase. */
@@ -1273,6 +1275,12 @@ export interface StartPlan {
   command: string | null;
   /** Whether a start process for this project is already running. */
   running: boolean;
+  /**
+   * Whether the address is answering, whoever started it. `running` is only
+   * true for a server this app can stop; a server left from before a restart
+   * serves the preview but is not ours to kill.
+   */
+  serving: boolean;
 }
 
 /** What a start attempt came to. */

@@ -5,7 +5,7 @@ use tauri::State;
 use super::error::IpcError;
 use crate::constants::{
     CANVAS_WIDTH_MAX, CANVAS_WIDTH_MIN, PANEL_TABS, PANEL_WIDTH_MAX, PANEL_WIDTH_MIN, PROVIDERS,
-    RAIL_WIDTH_MAX, RAIL_WIDTH_MIN,
+    RAIL_WIDTH_MAX, RAIL_WIDTH_MIN, THEMES,
 };
 use crate::logging;
 use crate::store::logs::Level;
@@ -84,6 +84,12 @@ fn validate(settings: &Settings) -> Result<(), IpcError> {
     if !(CANVAS_WIDTH_MIN..=CANVAS_WIDTH_MAX).contains(&ui.canvas_width) {
         return Err(IpcError::InvalidInput(format!(
             "The canvas width must be between {CANVAS_WIDTH_MIN} and {CANVAS_WIDTH_MAX} pixels."
+        )));
+    }
+    if !THEMES.contains(&ui.theme.as_str()) {
+        return Err(IpcError::InvalidInput(format!(
+            "The theme must be one of: {}.",
+            THEMES.join(", ")
         )));
     }
 

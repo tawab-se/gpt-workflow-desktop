@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/useAppStore";
+import { watchSystemTheme } from "@/lib/theme";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useProjectStore } from "@/store/useProjectStore";
 
@@ -22,6 +23,7 @@ function App() {
   const loadProjects = useProjectStore((s) => s.load);
   const projectsLoading = useProjectStore((s) => s.loading);
   const hydrate = useLayoutStore((s) => s.hydrate);
+  const refreshSystemTheme = useLayoutStore((s) => s.refreshSystemTheme);
 
   const hydrated = useRef(false);
 
@@ -29,6 +31,12 @@ function App() {
     void load();
     void loadProjects();
   }, [load, loadProjects]);
+
+  // A desktop that switches at sunset should take the app with it, for a user
+  // who chose to follow it. The store checks the preference on fire, so this
+  // listener is registered regardless and switching to `system` takes effect
+  // without a restart.
+  useEffect(() => watchSystemTheme(refreshSystemTheme), [refreshSystemTheme]);
 
   // Once, on the first settings we see. Later saves come from the layout store
   // itself; re-hydrating from them would fight whatever the user is dragging.
