@@ -255,47 +255,9 @@ pub fn inspect_project_folder(
     let commands = detect::suggest_commands(&root);
     Ok(FolderInspection {
         is_git: detect::detect_git(&root),
-        app_url: suggested_app_url(&root, &commands),
+        app_url: detect::suggested_app_url(&root, &commands),
         commands,
     })
-}
-
-/// The address a newly imported project serves on, read from its start
-/// command and its manifest.
-///
-/// A React project arrives with `http://localhost:3000` and a Vite one with
-/// `:5173`, so the field is already right for the common case and the user
-/// only touches it to choose something else. An unrecognised stack gets
-/// nothing: the first run will report its own address.
-fn suggested_app_url(root: &std::path::Path, commands: &[SuggestedCommand]) -> Option<String> {
-    let start = commands
-        .iter()
-        .find(|command| command.stage == crate::store::projects::Stage::Start)?;
-    // A port already written into the command is the project's own answer and
-    // beats the framework default.
-    let runtime = crate::projects::port::runtime_of(&start.command, root);
-    let port =
-        command_port(&start.command).or_else(|| crate::projects::port::default_port(runtime))?;
-    Some(format!("http://localhost:{port}"))
-}
-
-/// A port written explicitly into a command, e.g. `next dev -p 4100`.
-fn command_port(command: &str) -> Option<u16> {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    for (index, token) in tokens.iter().enumerate() {
-        let value = match *token {
-            "-p" | "--port" => tokens.get(index + 1).copied(),
-            other => other
-                .strip_prefix("--port=")
-                .or_else(|| other.strip_prefix("-p=")),
-        };
-        if let Some(port) = value.and_then(|text| text.parse::<u16>().ok()) {
-            if port > 0 {
-                return Some(port);
-            }
-        }
-    }
-    None
 }
 
 #[tauri::command]

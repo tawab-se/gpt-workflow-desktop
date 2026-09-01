@@ -375,6 +375,23 @@ void ipc.onAppUrlDetected(({ projectId, appUrl }) => {
   useProjectStore.setState({ projects: apply(state.projects) });
 });
 
+// An apply can be the write that first reveals a project's stack — the agent
+// scaffolding into an empty folder — and the backend fills in the commands
+// that were still blank. Re-read them so the Start button and the settings
+// sheet stop saying there is nothing to run. Only the active project's
+// commands are held here, so anyone else's event needs no work.
+void ipc.onProjectCommandsDetected(({ projectId }) => {
+  if (useProjectStore.getState().activeProjectId !== projectId) return;
+  void ipc
+    .getProjectCommands(projectId)
+    .then((commands) => {
+      if (useProjectStore.getState().activeProjectId === projectId) {
+        useProjectStore.setState({ commands });
+      }
+    })
+    .catch(() => {});
+});
+
 /** The active project, or null. A selector so the rail and top bar agree. */
 export function useActiveProject(): Project | null {
   return useProjectStore(
