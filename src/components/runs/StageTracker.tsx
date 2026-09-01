@@ -4,6 +4,7 @@ import { ChevronRight, ExternalLink, FileText, Loader2, Square } from "lucide-re
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatRunCost } from "@/lib/cost";
+import { useAppReachable } from "@/hooks/useAppReachable";
 import * as ipc from "@/lib/ipc";
 import type { Project, RunStage, RunStep, RunSummary, StepStatus } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -63,6 +64,7 @@ export function StageTracker({ run, project }: StageTrackerProps) {
 
   const running = run.status === "running";
   const appUrl = project?.appUrl?.trim() ?? "";
+  const appReachable = useAppReachable(appUrl);
 
   return (
     <div className="border-border border-t">
@@ -113,8 +115,17 @@ export function StageTracker({ run, project }: StageTrackerProps) {
         {run.status === "succeeded" && (
           <Button
             size="sm"
-            disabled={appUrl.length === 0}
-            title={appUrl.length === 0 ? "Set the app URL in project settings" : appUrl}
+            // Gated on something answering, not just on a URL being set: a
+            // run that succeeded earlier says nothing about whether the server
+            // is still up.
+            disabled={appUrl.length === 0 || !appReachable}
+            title={
+              appUrl.length === 0
+                ? "Set the app URL in project settings"
+                : appReachable
+                  ? appUrl
+                  : "Start the app to open it in a browser"
+            }
             onClick={() => void ipc.openAppUrl(appUrl)}
           >
             <ExternalLink className="size-3.5" strokeWidth={1.5} />

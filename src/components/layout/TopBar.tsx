@@ -3,6 +3,7 @@ import { AppWindow, ChevronDown, ChevronRight, ExternalLink, PanelLeft, PanelRig
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAppReachable } from "@/hooks/useAppReachable";
 import * as ipc from "@/lib/ipc";
 import { useAppStore } from "@/store/useAppStore";
 import { useChatStore } from "@/store/useChatStore";
@@ -39,9 +40,12 @@ export function TopBar() {
   const activeRun = projectRuns.find(({ run }) => run.status === "running")?.run;
   const activeRunItem = projectRuns.find(({ run }) => run.status === "running");
   const activeStep = activeRunItem?.steps.find((step) => step.status === "running");
-  const latestRun = projectRuns[0]?.run;
   const appUrl = project?.appUrl?.trim() ?? "";
-  const canOpenApp = Boolean(latestRun?.status === "succeeded" && !latestRun.revertedAt && appUrl);
+  // A succeeded run is not enough on its own: it stays true after the user
+  // stops the server, and the button then sent the browser to a
+  // connection-refused page.
+  const appReachable = useAppReachable(appUrl);
+  const canOpenApp = Boolean(appUrl) && appReachable;
 
   return (
     <header className="border-border bg-background flex h-11 shrink-0 items-center gap-2 border-b px-2">
@@ -105,7 +109,7 @@ export function TopBar() {
           size="sm"
           variant="outline"
           disabled={!canOpenApp}
-          title={canOpenApp ? appUrl : "Enabled after a successful run with an app URL"}
+          title={canOpenApp ? appUrl : "Start the app to open it in a browser"}
           className="h-7"
           onClick={() => void ipc.openAppUrl(appUrl)}
         >

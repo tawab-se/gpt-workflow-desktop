@@ -252,9 +252,17 @@ export function CanvasPanel() {
             size="icon"
             className="text-muted-foreground size-7"
             onClick={() => void ipc.openAppUrl(url)}
-            disabled={!valid}
+            // Also gated on something answering, not just on the address being
+            // a well-formed one. A valid URL with a stopped server sends the
+            // browser to a connection-refused page, which reads as the app
+            // being broken rather than as the server being off.
+            disabled={!valid || reachable !== true}
             aria-label="Open in browser"
-            title="Open in browser"
+            title={
+              reachable === true
+                ? "Open in browser"
+                : "Start the app to open it in a browser"
+            }
           >
             <ExternalLink className="size-3.5" />
           </Button>
