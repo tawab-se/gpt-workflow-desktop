@@ -14,10 +14,16 @@ import { useLayoutStore } from "@/store/useLayoutStore";
  *
  * A responsive site chooses its layout from the viewport it is given, so a
  * frame sized to the pane would show the mobile design whenever the pane is
- * narrow. 1280 is the ordinary desktop breakpoint — above every framework's
- * `lg`, and what a site's desktop layout is designed against.
+ * narrow. This width is what the frame reports instead, so the desktop layout
+ * is what gets shown.
+ *
+ * 1000 is a deliberate choice of the user's, narrow enough that the pane
+ * reaches it without scaling at ordinary window sizes — a scaled frame is a
+ * slightly blurred one. Note it sits just under Tailwind's `lg` (1024) and
+ * Bootstrap's `xl` (1200), so a layout gated on those shows its tablet form
+ * here; anything from `md` (768) up still reads as desktop.
  */
-const DESKTOP_PREVIEW_WIDTH = 1280;
+const DESKTOP_PREVIEW_WIDTH = 1000;
 
 /**
  * Mirrors `is_http_url` in `src-tauri/src/ipc/open.rs`. The app URL is

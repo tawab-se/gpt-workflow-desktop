@@ -70,7 +70,12 @@ pub const PANEL_WIDTH_MIN: i64 = 280;
 pub const PANEL_WIDTH_MAX: i64 = 1100;
 pub const CANVAS_WIDTH_DEFAULT: i64 = 720;
 pub const CANVAS_WIDTH_MIN: i64 = 360;
-pub const CANVAS_WIDTH_MAX: i64 = 1600;
+/// Kept in step with `src/lib/constants.ts`: the preview's ceiling is set by
+/// what the chat still needs beside it, not by how wide a page can be shown.
+/// Lowering it here as well matters because this bound is what a persisted
+/// layout is validated against — a wider value saved by an earlier build would
+/// otherwise be accepted and restored.
+pub const CANVAS_WIDTH_MAX: i64 = 1300;
 
 /// The side panel tabs of section 20, in order. Also the accepted values of
 /// the persisted `ui_panel_tab` setting.

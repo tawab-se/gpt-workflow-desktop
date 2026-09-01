@@ -44,7 +44,20 @@ export const PANEL_WIDTH_MIN = 280;
 export const PANEL_WIDTH_MAX = 1100;
 export const CANVAS_WIDTH_DEFAULT = 720;
 export const CANVAS_WIDTH_MIN = 360;
-export const CANVAS_WIDTH_MAX = 1600;
+/**
+ * The preview shares the window with the chat, so its ceiling is set by what
+ * the chat still needs rather than by how wide a page can be shown.
+ *
+ * The ceiling is only reachable on a screen wide enough to give the chat its
+ * floor as well: `CENTRE_WIDTH_MIN` is what actually holds the line, because
+ * the splitter cannot push a neighbour below its minimum. On the default 1280
+ * window the preview stops well short of this number regardless.
+ *
+ * 1300 sits comfortably above `DESKTOP_PREVIEW_WIDTH`, so a preview dragged to
+ * full width shows the page at its rendering width with room spare rather than
+ * scaling it.
+ */
+export const CANVAS_WIDTH_MAX = 1300;
 /**
  * How often the preview re-checks that its server is still up. A stopped dev
  * server otherwise leaves the last painted page on screen indefinitely. The
@@ -52,7 +65,16 @@ export const CANVAS_WIDTH_MAX = 1600;
  */
 export const PREVIEW_POLL_MS = 5000;
 export const RAIL_COLLAPSED_WIDTH = 48;
-export const CENTRE_WIDTH_MIN = 320;
+/**
+ * The chat column's floor.
+ *
+ * 320 let the preview squeeze the transcript to a width where messages wrapped
+ * every few words and the composer's buttons crowded each other. This is the
+ * narrowest the chat stays readable at, and because the splitter cannot push a
+ * neighbour below its minimum, it is also what stops the preview taking the
+ * window.
+ */
+export const CENTRE_WIDTH_MIN = 440;
 // Expanding the inspector widens it within the split (the centre chat column
 // shrinks to its minimum but stays visible); it does not overlay the chat.
 export const INSPECTOR_EXPANDED_WIDTH = 900;

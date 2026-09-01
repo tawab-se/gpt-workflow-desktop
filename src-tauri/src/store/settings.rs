@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use super::StoreError;
 use crate::constants::{
     provider_base_url, ANTHROPIC_PROVIDER_ACCOUNT, BUILD_TIMEOUT_SECONDS, CANVAS_WIDTH_DEFAULT,
-    DAILY_BUDGET_USD, DEFAULT_PROVIDER, DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS,
-    LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS, MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES,
-    MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS, MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS,
-    MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS, MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS,
-    MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT, PROVIDERS, RAIL_WIDTH_DEFAULT,
-    READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD, START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS,
-    VERIFY_TIMEOUT_SECONDS,
+    CANVAS_WIDTH_MAX, CANVAS_WIDTH_MIN, DAILY_BUDGET_USD, DEFAULT_PROVIDER,
+    DEFAULT_PROVIDER_BASE_URL, DISCOVERY_TIMEOUT_SECONDS, LOG_RETENTION_DAYS, MAX_AGENT_ROUNDS,
+    MAX_AGENT_TOOL_TOKENS, MAX_CONTEXT_FILES, MAX_CONTEXT_TOKENS, MAX_EXCERPT_CHARS,
+    MAX_FILES_PER_TOOL_CALL, MAX_LOCAL_TOOL_CALLS, MAX_MAP_TOKENS, MAX_REPAIR_ATTEMPTS,
+    MAX_SEARCH_RESULTS, MAX_VERIFY_CALLS, MAX_WEB_SEARCH_CALLS, PANEL_TABS, PANEL_WIDTH_DEFAULT,
+    PROVIDERS, RAIL_WIDTH_DEFAULT, READINESS_TIMEOUT_SECONDS, RUN_BUDGET_USD,
+    START_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS, VERIFY_TIMEOUT_SECONDS,
 };
 
 const KEY_PROVIDER_BASE_URL: &str = "provider_base_url";
@@ -272,7 +272,13 @@ pub fn get(conn: &Connection) -> Result<Settings, StoreError> {
             rail_width: read_i64(conn, KEY_UI_RAIL_WIDTH)?.unwrap_or(defaults.ui.rail_width),
             panel_width: read_i64(conn, KEY_UI_PANEL_WIDTH)?.unwrap_or(defaults.ui.panel_width),
             canvas_open: read_bool(conn, KEY_UI_CANVAS_OPEN)?.unwrap_or(defaults.ui.canvas_open),
-            canvas_width: read_i64(conn, KEY_UI_CANVAS_WIDTH)?.unwrap_or(defaults.ui.canvas_width),
+            // Clamped, not just read: a width saved when the ceiling was
+            // higher would otherwise load fine and then be refused by
+            // `update_settings` on the next layout change, leaving the user
+            // with a preview they cannot resize.
+            canvas_width: read_i64(conn, KEY_UI_CANVAS_WIDTH)?
+                .unwrap_or(defaults.ui.canvas_width)
+                .clamp(CANVAS_WIDTH_MIN, CANVAS_WIDTH_MAX),
         },
         guards: GuardSettings {
             max_repair_attempts: read_i64(conn, KEY_GUARD_MAX_REPAIR_ATTEMPTS)?
@@ -615,6 +621,26 @@ fn delete(conn: &Connection, key: &str) -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    /// A width saved when the preview's ceiling was higher must come back
+    /// inside the new range. Left unclamped it loaded fine and was then
+    /// refused by `update_settings` on the next layout change, which left the
+    /// preview unresizable.
+    #[test]
+    fn a_canvas_width_from_a_wider_ceiling_is_brought_into_range() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_UI_CANVAS_WIDTH, "1600").unwrap();
+        assert_eq!(get(&conn).unwrap().ui.canvas_width, CANVAS_WIDTH_MAX);
+    }
+
+    #[test]
+    fn a_canvas_width_inside_the_range_is_left_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        write(&conn, KEY_UI_CANVAS_WIDTH, "820").unwrap();
+        assert_eq!(get(&conn).unwrap().ui.canvas_width, 820);
+    }
 
     #[test]
     fn a_saved_custom_provider_falls_back_to_the_default() {

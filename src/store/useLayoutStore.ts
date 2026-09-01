@@ -64,6 +64,12 @@ interface LayoutState {
   panelOpen: boolean;
   /** Transient wide inspector; deliberately not persisted across restarts. */
   inspectorExpanded: boolean;
+  /**
+   * Whether the rail was expanded when the preview took its space, so closing
+   * the preview can put it back. Transient, like `inspectorExpanded`: it
+   * describes one preview session, not a saved preference.
+   */
+  railCollapsedByCanvas: boolean;
   panelTab: PanelTab;
   railWidth: number;
   panelWidth: number;
@@ -125,6 +131,17 @@ function snapshot(state: LayoutState): UiSettings {
   };
 }
 
+/**
+ * The rail state to return to when the preview closes.
+ *
+ * Only a rail the preview itself collapsed is expanded again. One the user
+ * collapsed stays collapsed, because that is a choice they made and closing
+ * the preview is not a request to undo it.
+ */
+function railAfterCanvas(get: () => LayoutState): { railCollapsed?: boolean } {
+  return get().railCollapsedByCanvas ? { railCollapsed: false } : {};
+}
+
 export const useLayoutStore = create<LayoutState>()((set, get) => {
   /** Apply a change and schedule the write. One place, so none is missed. */
   const update = (patch: Partial<LayoutState>) => {
@@ -136,6 +153,7 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
     railCollapsed: false,
     panelOpen: true,
     inspectorExpanded: false,
+    railCollapsedByCanvas: false,
     panelTab: PANEL_TABS[0],
     railWidth: RAIL_WIDTH_DEFAULT,
     panelWidth: PANEL_WIDTH_DEFAULT,
@@ -194,10 +212,27 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
       // The window's 900 px minimum cannot hold the rail, chat, inspector and
       // canvas at once. Opening the canvas closes the inspector so the chat
       // keeps its width; closing it leaves the inspector as the user left it.
-      if (canvasOpen) set({ inspectorExpanded: false });
-      update(canvasOpen ? { canvasOpen, panelOpen: false } : { canvasOpen });
+      //
+      // The rail goes the same way, and comes back: the preview needs the
+      // width more than the project list does while a page is being watched,
+      // but a rail the preview collapsed is not a preference the user
+      // expressed, so closing the preview restores it. `railCollapsed` is
+      // persisted, hence the transient flag recording who collapsed it —
+      // without it, opening the preview once would quietly rewrite the
+      // user's saved layout.
+      if (canvasOpen) {
+        const collapsedByCanvas = !get().railCollapsed;
+        set({ inspectorExpanded: false, railCollapsedByCanvas: collapsedByCanvas });
+        update({ canvasOpen, panelOpen: false, railCollapsed: true });
+        return;
+      }
+      update({ canvasOpen, ...railAfterCanvas(get) });
+      set({ railCollapsedByCanvas: false });
     },
-    closeCanvas: () => update({ canvasOpen: false }),
+    closeCanvas: () => {
+      update({ canvasOpen: false, ...railAfterCanvas(get) });
+      set({ railCollapsedByCanvas: false });
+    },
     setCanvasWidth: (canvasWidth) => {
       if (canvasWidth === get().canvasWidth) return;
       update({ canvasWidth });
