@@ -534,8 +534,13 @@ export function Composer({
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             disabled={disabled}
-            rows={variant === "hero" ? 4 : 2}
-            className="max-h-48 min-h-20 border-0 bg-transparent px-2 py-2 pb-3 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0"
+            rows={variant === "hero" ? 6 : 5}
+            // `field-sizing-content` on the base Textarea grows the box with
+            // what is typed; these bound it. The floor is five lines rather
+            // than two because a pasted prompt used to land in a box too
+            // short to read it back in, and the ceiling leaves the transcript
+            // most of the pane while still showing a long prompt at a glance.
+            className="scrollbar-visible max-h-80 min-h-28 overflow-y-auto border-0 bg-transparent px-2 py-2 pb-3 text-sm shadow-none focus-visible:border-transparent focus-visible:ring-0"
             placeholder={
               disabledReason ??
               (discoveryEnabled
