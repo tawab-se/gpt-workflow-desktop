@@ -12,14 +12,23 @@ import { useAppStore } from "@/store/useAppStore";
 import { useActiveProject } from "@/store/useProjectStore";
 
 /**
- * The Usage rail destination: what this API key has spent.
+ * The Usage rail destination: what this install has spent.
  *
- * Account-wide, not per project. The key is configured once in App Settings
- * and every project bills the same account, so a per-project total cannot be
- * reconciled against the provider's own dashboard and under-reports what was
- * actually spent. The budget guards were always account-wide (§14/§17); this
- * screen now agrees with them. A project's own share is shown underneath, for
- * the question "how much of that was this project".
+ * Every figure here is computed locally, from the token counts the provider
+ * returns on each call priced against `resources/model-prices.json`. It counts
+ * every project in this install, because the key is configured once in App
+ * Settings and every project bills the same account — but it cannot count
+ * calls made anywhere else. The same key used on a second machine, or in a
+ * script, or on the provider's own playground, spends real money this ledger
+ * never sees, so these totals are a floor on account spend, not the account's
+ * balance.
+ *
+ * That gap is not closable. Neither OpenAI nor Anthropic exposes remaining
+ * credit programmatically at any privilege level, and provider-reported
+ * spend-to-date needs an org-owner Admin key that can also create and delete
+ * API keys and manage members — too much authority to hold for a cost
+ * readout. So the labels below say "this app" and mean it, rather than
+ * implying a dashboard figure they cannot reconcile with.
  *
  * A figure that includes an unpriced call is labelled, never summed
  * silently (§17 G7) — `formatModelCost` below follows the same rule as
@@ -77,7 +86,7 @@ export function UsageTab({ variant = "panel" }: { variant?: "panel" | "settings"
       <div className="space-y-4">
         <div className="flex items-center gap-2">
           <p className="text-muted-foreground text-xs">
-            Every project on this key. The budget guards use these figures.
+            Every project in this app. The budget guards use these figures.
           </p>
           <Button
             variant="ghost"
@@ -108,7 +117,7 @@ export function UsageTab({ variant = "panel" }: { variant?: "panel" | "settings"
   return (
     <div className="flex h-full flex-col">
       <div className="border-border flex shrink-0 items-center gap-2 border-b px-3 py-2">
-        <p className="text-muted-foreground text-ui">Spend on this API key</p>
+        <p className="text-muted-foreground text-ui">Spend from this app</p>
         <Button
           variant="ghost"
           size="sm"
@@ -203,23 +212,37 @@ function TodaySpend({ spent, budget }: { spent: number; budget: number }) {
   );
 }
 
+/**
+ * The all-time total for this install, with the one caveat that makes it
+ * readable: it counts this app's calls only. Without that line, a user who
+ * runs the same key elsewhere sees a number lower than their provider
+ * dashboard and reasonably concludes the app is miscounting.
+ */
 function AccountAllTime({ total }: { total: ProjectUsage["account"] | undefined }) {
   const usd = total?.usd ?? 0;
   const calls = total?.calls ?? 0;
   const unpriced = total?.unpricedCalls ?? 0;
   return (
-    <section className="border-border flex items-center justify-between rounded-md border px-3 py-2.5">
-      <div>
-        <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
-          All time, every project
-        </p>
-        <p className="text-foreground text-ui font-medium tabular-nums">
-          {calls === 0 ? "No spend yet" : formatUsd(usd)}
+    <section className="border-border space-y-1.5 rounded-md border px-3 py-2.5">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
+            All time, every project in this app
+          </p>
+          <p className="text-foreground text-ui font-medium tabular-nums">
+            {calls === 0 ? "No spend yet" : formatUsd(usd)}
+          </p>
+        </div>
+        <p className="text-muted-foreground text-[11px] tabular-nums">
+          {calls} call{calls === 1 ? "" : "s"}
+          {unpriced > 0 ? ` · ${unpriced} unpriced` : ""}
         </p>
       </div>
-      <p className="text-muted-foreground text-[11px] tabular-nums">
-        {calls} call{calls === 1 ? "" : "s"}
-        {unpriced > 0 ? ` · ${unpriced} unpriced` : ""}
+      <p className="text-muted-foreground text-[11px]">
+        Counted from this app&apos;s own calls. Using the same key on another
+        machine, or outside this app, spends more than is shown here — check
+        your provider&apos;s dashboard for the account total and remaining
+        credit.
       </p>
     </section>
   );

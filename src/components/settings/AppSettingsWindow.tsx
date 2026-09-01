@@ -39,7 +39,7 @@ import { useLayoutStore, type AppSettingsSection } from "@/store/useLayoutStore"
 const SECTIONS: ShellSection<AppSettingsSection>[] = [
   { key: "provider", label: "AI Provider", icon: KeyRound, hint: "Provider, key, and model" },
   { key: "limits", label: "Safety & budgets", icon: SlidersHorizontal, hint: "Spend and repair limits" },
-  { key: "usage", label: "Usage", icon: Gauge, hint: "What this API key has spent" },
+  { key: "usage", label: "Usage", icon: Gauge, hint: "What this app has spent" },
   { key: "about", label: "About", icon: Info, hint: "Version and diagnostics" },
 ];
 
@@ -499,7 +499,7 @@ export function AppSettingsWindow() {
       {active === "usage" && (
         <SettingsGroup
           title="Usage"
-          description="What this API key has spent. One key pays for every project, so these are account-wide."
+          description="What this app has spent. One key pays for every project, so these cover all of them — but only the calls made from this app."
         >
           <UsageTab variant="settings" />
         </SettingsGroup>

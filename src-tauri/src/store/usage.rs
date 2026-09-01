@@ -186,17 +186,25 @@ pub fn local_today(conn: &Connection) -> Result<String, StoreError> {
 
 /// The Usage screen's top-level figures.
 ///
-/// Both are account-wide. The API key is configured once in App Settings and
+/// Both span every project. The API key is configured once in App Settings and
 /// every project bills the same account, so a per-project total answers a
-/// question nobody asked: it cannot be reconciled against the provider's own
-/// dashboard, and it under-reports what was actually spent. `project` is kept
-/// alongside so a project's share of the account is still visible.
+/// question nobody asked. `project` is kept alongside so a project's share is
+/// still visible.
+///
+/// What these figures are not: the account's spend. They are computed from the
+/// token counts this app's own calls returned, so the same key used on another
+/// machine or outside this app spends money no row here records — these totals
+/// are a floor, and the UI says so. Reading the true figure is not an option
+/// we are declining for convenience: neither OpenAI nor Anthropic exposes
+/// remaining credit programmatically at any privilege level, and their
+/// spend-to-date endpoints require an org-owner Admin key that can also
+/// create and delete API keys and manage members.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUsage {
     /// Today, local time, every project — what the daily budget guard checks.
     pub today: CostTotal,
-    /// All time, every project: what this API key has spent.
+    /// All time, every project: what this app has spent.
     pub account: CostTotal,
     /// All time, this project — its share of the account total.
     pub project: CostTotal,
@@ -219,7 +227,7 @@ pub fn project_usage(conn: &Connection, project_id: i64) -> Result<ProjectUsage,
     })
 }
 
-/// Everything this API key has spent, across every project.
+/// Everything this app has spent, across every project.
 pub fn cost_total_all_time(conn: &Connection) -> Result<CostTotal, StoreError> {
     cost_total(
         conn,

@@ -501,7 +501,11 @@ export interface UsageSummary {
 export interface ProjectUsage {
   /** Today, every project — the figure the daily budget guard checks. */
   today: CostTotal;
-  /** All time, every project: what this API key has spent. */
+  /**
+   * All time, every project — what this app has spent. Not the account
+   * balance: calls made with the same key elsewhere are not counted, and no
+   * provider exposes remaining credit to read instead.
+   */
   account: CostTotal;
   /** All time, this project — its share of the account total. */
   project: CostTotal;
