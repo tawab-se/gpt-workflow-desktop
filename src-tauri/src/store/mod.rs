@@ -77,6 +77,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
         21,
         include_str!("../../migrations/0021_restore_changeset_run_id.sql"),
     ),
+    (
+        22,
+        include_str!("../../migrations/0022_checkpoint_timeline.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -175,6 +179,91 @@ mod tests {
     /// 0020 rebuilt `changesets` from 0005's column list and dropped `run_id`,
     /// which 0008 had added. Every proposal then failed to insert. A rebuild
     /// must carry every column the table has grown, so this asserts the whole
+    /// 0022 rebuilt `changesets` a second time, so the same guard applies: a
+    /// rebuild that writes the column list from memory is how `run_id` was
+    /// lost, and the cost was every proposal failing.
+    #[test]
+    fn the_timeline_columns_exist_on_edits() {
+        let conn = migrated();
+        let found = columns(&conn, "edits");
+        for expected in ["pre_content", "resolved_content", "bodies_captured"] {
+            assert!(
+                found.iter().any(|name| name == expected),
+                "edits.{expected} is missing; found {found:?}",
+            );
+        }
+    }
+
+    /// Every status a changeset can hold must survive the rebuilt CHECK, or the
+    /// write that uses it fails at runtime rather than here.
+    #[test]
+    fn every_changeset_status_is_writable_after_the_rebuild() {
+        let conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, root_path, is_git) VALUES (1, 'p', '/tmp/p', 0);
+             INSERT INTO conversations (id, project_id, title) VALUES (1, 1, 'c');",
+        )
+        .unwrap();
+        for status in [
+            "proposed",
+            "applied",
+            "rejected",
+            "superseded",
+            "invalid",
+            "reverted",
+            "reapplied",
+        ] {
+            conn.execute(
+                "INSERT INTO changesets (conversation_id, project_id, status, summary, origin)
+                 VALUES (1, 1, ?1, 's', 'user_request')",
+                [status],
+            )
+            .unwrap_or_else(|error| panic!("status {status} must be writable: {error}"));
+        }
+    }
+
+    /// A project that already had applied changesets must open with a timeline,
+    /// numbered in the order things were applied, rather than a blank one.
+    #[test]
+    fn existing_applied_changesets_are_numbered_by_the_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Stop one migration short, seed history, then apply 0022 over it.
+        for (version, sql) in MIGRATIONS.iter().take_while(|(v, _)| *v < 22) {
+            conn.execute_batch(sql)
+                .unwrap_or_else(|e| panic!("migration {version}: {e}"));
+        }
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, root_path, is_git) VALUES (1, 'p', '/tmp/p', 0);
+             INSERT INTO conversations (id, project_id, title) VALUES (1, 1, 'c');
+             INSERT INTO changesets (id, conversation_id, project_id, status, summary, origin)
+               VALUES (1, 1, 1, 'applied', 'first', 'user_request'),
+                      (2, 1, 1, 'rejected', 'not this', 'user_request'),
+                      (3, 1, 1, 'applied', 'second', 'user_request'),
+                      (4, 1, 1, 'reverted', 'third', 'user_request');",
+        )
+        .unwrap();
+
+        let (_, sql) = MIGRATIONS.iter().find(|(v, _)| *v == 22).unwrap();
+        conn.execute_batch(sql).unwrap();
+
+        let seq = |id: i64| -> Option<i64> {
+            conn.query_row(
+                "SELECT timeline_seq FROM changesets WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(seq(1), Some(1), "first applied is position 1");
+        assert_eq!(seq(3), Some(2), "a rejected changeset takes no position");
+        assert_eq!(
+            seq(4),
+            Some(3),
+            "a reverted changeset keeps its position, or later rows renumber",
+        );
+        assert_eq!(seq(2), None, "never applied, so no position");
+    }
+
     /// shape rather than only the column that was lost.
     #[test]
     fn the_changesets_table_keeps_every_column_it_has_grown() {
@@ -191,6 +280,7 @@ mod tests {
             "created_at",
             "applied_at",
             "run_id",
+            "timeline_seq",
         ] {
             assert!(
                 found.iter().any(|name| name == expected),

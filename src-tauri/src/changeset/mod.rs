@@ -12,7 +12,7 @@ pub mod paths;
 pub mod schema;
 pub mod validate;
 
-use crate::store::changesets::{EditOp, EditRow, NewEdit};
+use crate::store::changesets::{EditOp, EditRow, NewEdit, ValidationStatus};
 
 pub use schema::{Changeset, Edit, PatchBlock};
 pub use validate::{EditOutcome, Validation};
@@ -100,12 +100,28 @@ pub fn to_new_edits(validation: &Validation) -> Vec<NewEdit> {
                 ),
                 Edit::Delete { .. } => (None, None),
             };
+            // The resolved bodies, which used to be computed and dropped.
+            // Only a valid outcome has a trustworthy `new_text`; for anything
+            // else the edit was never going to be written, so recording a body
+            // for it would describe a state the project never reached.
+            //
+            // `new_text` is `None` for a delete, and that is the correct
+            // resolved content: the file is absent afterwards. `bodies_captured`
+            // is what distinguishes that from "not recorded".
+            let captured = outcome.status == ValidationStatus::Valid;
             NewEdit {
                 path: outcome.relative.clone(),
                 op: outcome.edit.op(),
                 content,
                 blocks_json,
                 validation_status: outcome.status,
+                pre_content: captured.then(|| outcome.old_text.clone()),
+                resolved_content: if captured {
+                    outcome.new_text.clone()
+                } else {
+                    None
+                },
+                bodies_captured: captured,
             }
         })
         .collect()
