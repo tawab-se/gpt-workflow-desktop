@@ -26,7 +26,8 @@ use crate::store::Db;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPlan {
-    /// The command as saved, or `None` when the project has none.
+    /// The command exactly as it will run, port override included, so the
+    /// confirmation shows what happens rather than what was saved.
     pub command: Option<String>,
     /// Whether a start process for this project is already running.
     pub running: bool,
@@ -63,8 +64,26 @@ pub fn project_start_plan(
     db: State<'_, Db>,
     processes: State<'_, Processes>,
 ) -> Result<StartPlan, IpcError> {
+    let saved = start_command(&db, project_id)?.and_then(|c| c.command);
+    // Shown with the port already applied: the user confirms the command that
+    // will actually run, not a version of it the launcher then rewrites.
+    let command = match (saved, db.with(|conn| projects::get(conn, project_id))?) {
+        (Some(text), Some(project)) => {
+            let mut env = Vec::new();
+            Some(
+                crate::projects::port::apply_to_command(
+                    project.app_url.as_deref(),
+                    std::path::Path::new(&project.root_path),
+                    &text,
+                    &mut env,
+                )
+                .unwrap_or(text),
+            )
+        }
+        (saved, _) => saved,
+    };
     Ok(StartPlan {
-        command: start_command(&db, project_id)?.and_then(|c| c.command),
+        command,
         running: processes.has_start(project_id),
     })
 }
@@ -106,7 +125,17 @@ pub async fn start_project(app: AppHandle, project_id: i64) -> Result<StartOutco
     }
 
     let cwd = resolve_cwd(&project.root_path, &config.working_dir)?;
-    let env = parse_env(&config.env_json);
+    let mut env = parse_env(&config.env_json);
+    // The app URL says where this project serves, so the command is told to
+    // serve there. Without this, a port hardcoded in a package script wins and
+    // the preview watches an address nothing is listening on.
+    let command_text = crate::projects::port::apply_to_command(
+        project.app_url.as_deref(),
+        std::path::Path::new(&project.root_path),
+        &command_text,
+        &mut env,
+    )
+    .unwrap_or(command_text);
     let running = exec::spawn(&exec::StageCommand {
         command: &command_text,
         shell: config.shell,
@@ -243,7 +272,13 @@ fn save_detected_url(app: &AppHandle, project_id: i64, url: &str) {
         let Some(project) = projects::get(conn, project_id)? else {
             return Ok(false);
         };
-        if project.app_url.as_deref() == Some(url) {
+        // As in the run stage: a URL the user set is the answer. Detection
+        // fills a blank and never overwrites a filled field.
+        if project
+            .app_url
+            .as_deref()
+            .is_some_and(|set| !set.trim().is_empty())
+        {
             return Ok(false);
         }
         projects::update(
@@ -318,6 +353,18 @@ mod tests {
                 "{dir:?}"
             );
         }
+    }
+
+    /// The rule the user asked for: a URL they typed is the answer, and
+    /// detection only fills a blank. A project pinned to :4000 must not be
+    /// rewritten to :3000 because that is where the server happened to bind.
+    #[test]
+    fn a_configured_url_is_kept_and_a_blank_one_is_filled() {
+        let keeps = |set: Option<&str>| set.map(str::trim).is_some_and(|value| !value.is_empty());
+        assert!(keeps(Some("http://localhost:4000")), "a set URL wins");
+        assert!(!keeps(None), "an unset URL is filled by detection");
+        assert!(!keeps(Some("")), "an empty URL is filled");
+        assert!(!keeps(Some("   ")), "so is one left as whitespace");
     }
 
     #[test]

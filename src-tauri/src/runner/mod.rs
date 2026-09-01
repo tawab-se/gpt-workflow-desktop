@@ -797,10 +797,15 @@ fn restart_start_command(app: &AppHandle, db: &Db, project: &Project) {
         "" | "." => root.to_path_buf(),
         relative => root.join(relative),
     };
-    let env: Vec<(String, String)> =
+    let mut env: Vec<(String, String)> =
         serde_json::from_str::<std::collections::HashMap<String, String>>(&config.env_json)
             .map(|map| map.into_iter().collect())
             .unwrap_or_default();
+    // The same port the stage would have used, or the restarted server would
+    // come back on a different one than the preview is watching.
+    let text =
+        crate::projects::port::apply_to_command(project.app_url.as_deref(), root, &text, &mut env)
+            .unwrap_or(text);
 
     match crate::exec::spawn(&crate::exec::StageCommand {
         command: &text,

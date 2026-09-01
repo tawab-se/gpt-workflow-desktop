@@ -161,11 +161,28 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     if (!pending || get().importing) return null;
     set({ error: null, importing: true });
     try {
-      const project = await ipc.createProject({
+      const created = await ipc.createProject({
         rootPath: pending.rootPath,
         name: pending.name,
         initGit: false,
       });
+      // The stack's own address, so the field is right for the common case and
+      // the user only edits it to choose a different port. Failing to set it
+      // is not worth failing the import over: the field stays blank and the
+      // first run fills it from what the server reports.
+      let project = created;
+      if (pending.inspection.appUrl) {
+        const updated = await ipc
+          .updateProject({
+            id: created.id,
+            name: created.name,
+            appUrl: pending.inspection.appUrl,
+            instructions: created.instructions,
+            discoveryEnabled: created.discoveryEnabled,
+          })
+          .catch(() => null);
+        if (updated) project = updated;
+      }
       set((s) => ({
         projects: [project, ...s.projects],
         pendingImport: null,
@@ -294,7 +311,15 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
   // Fire-and-forget by design: switching projects must feel instant, and a
   // failed "which project was last open" write is not worth blocking on.
   setActiveProjectId: (id) => {
-    if (get().activeProjectId === id) return;
+    const leaving = get().activeProjectId;
+    if (leaving === id) return;
+    // A dev server belongs to the project that is open. Leaving one running
+    // holds its port, so the next project's server either moves or fails to
+    // bind — and nobody is watching a preview of a project they switched away
+    // from. Only a server this app started is stopped; one started in a
+    // terminal is not ours to kill, and `stop_project` reports that by
+    // stopping nothing.
+    if (leaving !== null) void ipc.stopProject(leaving).catch(() => {});
     set({ activeProjectId: id, commands: [], workspaceSwitching: id !== null, error: null });
     useChatStore.getState().resetForProject(id);
     useContextStore.getState().clear();
