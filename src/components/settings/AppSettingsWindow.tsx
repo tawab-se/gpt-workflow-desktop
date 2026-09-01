@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, Info, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { ChevronRight, Gauge, Info, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
 
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
+import { UsageTab } from "@/components/usage/UsageTab";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -38,6 +39,7 @@ import { useLayoutStore, type AppSettingsSection } from "@/store/useLayoutStore"
 const SECTIONS: ShellSection<AppSettingsSection>[] = [
   { key: "provider", label: "AI Provider", icon: KeyRound, hint: "Provider, key, and model" },
   { key: "limits", label: "Safety & budgets", icon: SlidersHorizontal, hint: "Spend and repair limits" },
+  { key: "usage", label: "Usage", icon: Gauge, hint: "What this API key has spent" },
   { key: "about", label: "About", icon: Info, hint: "Version and diagnostics" },
 ];
 
@@ -492,6 +494,15 @@ export function AppSettingsWindow() {
             />
           </SettingsGroup>
         </>
+      )}
+
+      {active === "usage" && (
+        <SettingsGroup
+          title="Usage"
+          description="What this API key has spent. One key pays for every project, so these are account-wide."
+        >
+          <UsageTab variant="settings" />
+        </SettingsGroup>
       )}
 
       {active === "about" && (

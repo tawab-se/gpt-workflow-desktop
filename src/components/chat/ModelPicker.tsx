@@ -89,7 +89,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
           <span className="truncate font-mono text-[11px]">{model || "Model"}</span>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" side="top" className="max-h-80 w-56 overflow-y-auto">
+      <DropdownMenuContent align="start" side="top" className="scrollbar-visible max-h-80 w-56 overflow-y-auto">
         <DropdownMenuLabel>Model</DropdownMenuLabel>
         {choices.map((name) => (
           <DropdownMenuItem key={name} onSelect={() => void choose(name)}>

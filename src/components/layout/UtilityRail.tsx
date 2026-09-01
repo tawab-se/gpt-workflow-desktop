@@ -22,8 +22,12 @@ const DEV_DESTINATIONS: typeof USER_DESTINATIONS = [
   { id: "logs", label: "Logs", icon: ScrollText, tab: "logs" },
 ];
 
+// Usage lives in the settings window, not the inspector: it reports what the
+// API key has spent across every project, and the key is configured there. It
+// still gets a rail button — spend is worth reaching in one click — but the
+// button opens settings on that section rather than a panel tab.
 const USAGE_DESTINATION: typeof USER_DESTINATIONS = [
-  { id: "usage", label: "Usage", icon: Gauge, tab: "usage" },
+  { id: "usage", label: "Usage", icon: Gauge },
 ];
 
 // Runs and Logs stay dev-only diagnostics; Usage is a real user-facing
@@ -71,7 +75,8 @@ export function UtilityRail() {
                   active === id && "bg-selected-surface text-foreground",
                 )}
                 onClick={() => {
-                  if (tab) openInspector(tab);
+                  if (id === "usage") openAppSettings("usage");
+                  else if (tab) openInspector(tab);
                   else closeInspector();
                 }}
               >

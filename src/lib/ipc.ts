@@ -297,6 +297,8 @@ export async function pickProjectFolder(): Promise<string | null> {
 export interface FolderInspection {
   isGit: boolean;
   commands: SuggestedCommand[];
+  /** The address this stack serves on by default; null when unrecognised. */
+  appUrl: string | null;
 }
 
 /**

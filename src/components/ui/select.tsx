@@ -51,7 +51,10 @@ function SelectContent({
         data-slot="select-content"
         position={position}
         className={cn(
-          "bg-popover text-popover-foreground border-border data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 relative z-50 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg",
+          // `overflow-hidden` here would clip the viewport's scrollbar along with
+          // the rounded corners, so the corners are clipped by the viewport's
+          // own radius instead and this stays visible.
+          "bg-popover text-popover-foreground border-border data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 relative z-50 min-w-[8rem] rounded-lg border shadow-lg",
           position === "popper" && "data-[side=bottom]:translate-y-1",
           className,
         )}
@@ -63,7 +66,7 @@ function SelectContent({
             app uses, and it takes a wheel, a drag, and a trackpad. */}
         <SelectPrimitive.Viewport
           className={cn(
-            "overflow-y-auto p-1",
+            "scrollbar-visible overflow-y-auto rounded-lg p-1",
             // A long options list (e.g. every model from a provider) must
             // scroll within the viewport's available screen space rather
             // than grow past it — the CSS var Radix exposes is the only way

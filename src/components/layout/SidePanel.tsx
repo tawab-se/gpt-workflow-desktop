@@ -4,7 +4,6 @@ import { ActivityPanel } from "@/components/chat/ActivityPanel";
 import { DiffPanel } from "@/components/diff/DiffPanel";
 import { LogsTab } from "@/components/logs/LogsTab";
 import { RunsTab } from "@/components/runs/RunsTab";
-import { UsageTab } from "@/components/usage/UsageTab";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -16,6 +15,8 @@ import {
 const TAB_META = {
   activity: { label: "Activity", icon: Activity },
   diff: { label: "Review diff", icon: FileCode2 },
+  // Kept because `PanelTab` still carries `usage` for a setting saved before
+  // it moved to the settings window. No tab renders it.
   usage: { label: "Usage", icon: Gauge },
   runs: { label: "Runs", icon: History },
   logs: { label: "Logs", icon: ScrollText },
@@ -81,9 +82,6 @@ export function SidePanel() {
       </TabsContent>
       <TabsContent value="diff">
         <DiffPanel />
-      </TabsContent>
-      <TabsContent value="usage">
-        <UsageTab />
       </TabsContent>
       {import.meta.env.DEV && (
         <TabsContent value="runs">

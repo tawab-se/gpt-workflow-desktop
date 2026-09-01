@@ -134,3 +134,38 @@
     @apply outline-2 outline-offset-2 outline-ring;
   }
 }
+
+/* An always-visible scrollbar for a scrollable region that is not a
+   ScrollArea — a Radix Select viewport, for one.
+   
+   WebKit hides an overlay scrollbar until something scrolls, so a list that
+   overflows looked like it ended at the last visible row: nothing said there
+   was more. Styling the scrollbar opts out of the overlay behaviour, and the
+   colours match `ScrollArea`'s own thumb so the two read as one control. */
+@layer components {
+  .scrollbar-visible {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  .scrollbar-visible::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scrollbar-visible::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-visible::-webkit-scrollbar-thumb {
+    background-color: var(--border);
+    border-radius: 9999px;
+    /* Inset the thumb so it does not touch the menu's rounded edge. */
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+
+  .scrollbar-visible::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
+  }
+}

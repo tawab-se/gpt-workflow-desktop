@@ -23,10 +23,18 @@ import { useAppStore } from "@/store/useAppStore";
 export const PANEL_TABS = ["activity", "diff", "usage", "runs", "logs"] as const;
 export type PanelTab = (typeof PANEL_TABS)[number];
 
-/** Destinations rendered by this build. Shipped builds keep the user surface focused. */
+/**
+ * Destinations rendered by this build. Shipped builds keep the user surface
+ * focused.
+ *
+ * `usage` is absent: it reports what the API key has spent across every
+ * project, and the key is configured in the settings window, so that is where
+ * it lives now. It stays in `PANEL_TABS` because a saved setting may still
+ * name it, and rejecting that would refuse the whole layout.
+ */
 export const AVAILABLE_PANEL_TABS: readonly PanelTab[] = import.meta.env.DEV
-  ? PANEL_TABS
-  : ["activity", "diff", "usage"];
+  ? ["activity", "diff", "runs", "logs"]
+  : ["activity", "diff"];
 
 export function isPanelTab(value: string): value is PanelTab {
   return (PANEL_TABS as readonly string[]).includes(value);
@@ -37,7 +45,7 @@ export function isAvailablePanelTab(value: string): value is PanelTab {
 }
 
 /** App Settings window sections (UX change U1). */
-export const APP_SETTINGS_SECTIONS = ["provider", "limits", "about"] as const;
+export const APP_SETTINGS_SECTIONS = ["provider", "limits", "usage", "about"] as const;
 export type AppSettingsSection = (typeof APP_SETTINGS_SECTIONS)[number];
 
 /** Project Settings window sections (UX change U1). */

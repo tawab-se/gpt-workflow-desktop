@@ -232,7 +232,10 @@ export function CanvasPanel() {
             size="icon"
             className="text-muted-foreground size-7"
             onClick={reload}
-            disabled={!showing}
+            // Enabled whenever there is an address to try. Disabling it while
+            // nothing answers removed the one control that re-checks, which is
+            // exactly what a user reaches for after starting the server.
+            disabled={!valid}
             aria-label="Reload preview"
             title="Reload preview"
           >
@@ -280,6 +283,7 @@ export function CanvasPanel() {
             action={
               <StartProjectButton
                 projectId={project.id}
+                configuredUrl={appUrl || undefined}
                 onStarted={() => {
                   setReloadKey((key) => key + 1);
                   void check();
@@ -308,6 +312,7 @@ export function CanvasPanel() {
               <div className="flex flex-col items-center gap-2">
                 <StartProjectButton
                   projectId={project.id}
+                  configuredUrl={appUrl || undefined}
                   onStarted={() => {
                     setReloadKey((key) => key + 1);
                     void check();

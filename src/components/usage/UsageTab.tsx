@@ -25,7 +25,7 @@ import { useActiveProject } from "@/store/useProjectStore";
  * silently (§17 G7) — `formatModelCost` below follows the same rule as
  * `formatCostTotal` in `lib/cost.ts`.
  */
-export function UsageTab() {
+export function UsageTab({ variant = "panel" }: { variant?: "panel" | "settings" } = {}) {
   const project = useActiveProject();
   const projectId = project?.id ?? null;
   const settings = useAppStore((s) => s.settings);
@@ -68,6 +68,42 @@ export function UsageTab() {
       void unlisten.then((off) => off());
     };
   }, [load]);
+
+  // In the settings window the shell already scrolls and titles the section,
+  // and no project is in view there, so the account figures are the whole
+  // story. The inspector keeps its own header and the project's share.
+  if (variant === "settings") {
+    return (
+      <div className="space-y-4">
+        <div className="flex items-center gap-2">
+          <p className="text-muted-foreground text-xs">
+            Every project on this key. The budget guards use these figures.
+          </p>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground ml-auto h-7"
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <RefreshCw className={cn("size-4", loading && "animate-spin")} strokeWidth={1.5} />
+            {loading ? "Refreshing…" : "Refresh"}
+          </Button>
+        </div>
+        {error ? (
+          <p role="alert" className="text-destructive text-xs">
+            {error}
+          </p>
+        ) : (
+          <>
+            <TodaySpend spent={usage?.today.usd ?? 0} budget={dailyBudgetUsd} />
+            <AccountAllTime total={usage?.account} />
+            <ModelBreakdown models={models} />
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col">

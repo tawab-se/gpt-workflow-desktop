@@ -17,9 +17,12 @@ import { useLayoutStore } from "@/store/useLayoutStore";
  */
 export function StartProjectButton({
   projectId,
+  configuredUrl,
   onStarted,
 }: {
   projectId: number;
+  /** The project's saved app URL, to compare against what the server reports. */
+  configuredUrl?: string;
   /** Called with the address the server reported, when it reported one. */
   onStarted?: (url: string | null) => void;
 }) {
@@ -55,6 +58,14 @@ export function StartProjectButton({
       if (outcome.url === null) {
         setError(
           "The command is running but did not report an address. Set the app URL in project settings if it serves on one.",
+        );
+      } else if (configuredUrl && outcome.url !== configuredUrl) {
+        // The address the server reported is not the one the preview is
+        // pointed at, so the pane will stay empty. Changing the app URL does
+        // not change where the command serves — that lives in the command
+        // itself — and this is the only moment both values are known.
+        setError(
+          `The app is serving on ${outcome.url}, but this project's app URL is ${configuredUrl}, so the preview looks at the wrong address. Either set the app URL to ${outcome.url}, or change the port in the start command.`,
         );
       }
     } catch (e) {
@@ -104,6 +115,11 @@ export function StartProjectButton({
           {busy ? "Stopping…" : "Stop the app"}
         </Button>
         <p className="text-muted-foreground font-mono text-xs">{plan.command}</p>
+        {error && (
+          <p role="alert" className="text-destructive max-w-sm text-center text-xs">
+            {error}
+          </p>
+        )}
       </div>
     );
   }
