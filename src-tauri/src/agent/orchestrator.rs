@@ -762,6 +762,7 @@ pub async fn run(
             tool_choice: json!("auto"),
             max_tool_calls: (req.agent_tools.web_search_enabled() && remaining_web > 0)
                 .then_some(remaining_web),
+            cache_key: Some(cache_key(&ctx)),
         };
         let response = tokio::select! {
             biased;
@@ -1177,6 +1178,9 @@ async fn finalize_responses(
         tools: Vec::new(),
         tool_choice: json!("none"),
         max_tool_calls: Some(0),
+        // The same conversation key: finalization shares the Core contract
+        // with the loop it follows, so it should share the routing too.
+        cache_key: Some(cache_key(ctx)),
     };
     let started = Instant::now();
     let response = tokio::select! {
@@ -1953,6 +1957,16 @@ fn response_function_from_value(tool: &Value) -> Value {
         "parameters":tool.get("input_schema"),
         "strict":tool.get("strict"),
     })
+}
+
+/// The routing key for this conversation's cached prefix.
+///
+/// Stable for the life of a conversation and distinct between conversations:
+/// every round of every turn in one chat asks to be routed to the backend
+/// holding its prefix, and two different chats never contend for one entry.
+/// The project is included because a conversation id is only unique within it.
+fn cache_key(ctx: &AgentRunContext<'_>) -> String {
+    format!("p{}-c{}", ctx.project_id, ctx.conversation_id)
 }
 
 fn initial_input(req: &ChatRequest) -> Result<Vec<Value>, ModelError> {

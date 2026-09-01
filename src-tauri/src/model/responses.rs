@@ -22,6 +22,14 @@ pub struct ResponsesRequest {
     pub tools: Vec<Value>,
     pub tool_choice: Value,
     pub max_tool_calls: Option<i64>,
+    /// A stable key for this conversation's cached prefix.
+    ///
+    /// Prefix caching is best-effort and routing-dependent: without a key the
+    /// rounds of one turn can land on different backends, and each one rewrites
+    /// a prefix the previous round had already paid to write. The key asks for
+    /// them to be routed together, which is the difference between reading a
+    /// cached prefix at a tenth of the price and writing it again.
+    pub cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +99,7 @@ impl ResponsesProvider {
             // calls, and only a forced terminal call must stand alone.
             parallel_tool_calls: req.tool_choice.as_str() == Some("auto"),
             max_tool_calls: req.max_tool_calls,
+            prompt_cache_key: req.cache_key.as_deref(),
         };
 
         for attempt in 1..=MAX_RETRIES {
@@ -141,6 +150,8 @@ struct WireRequest<'a> {
     parallel_tool_calls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tool_calls: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
 }
 
 async fn consume(
@@ -331,4 +342,59 @@ fn is_public_http_url(url: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Prefix caching is routing-dependent, so a request without a key can be
+    /// answered by a backend that holds no prefix — every round then rewrites
+    /// what the last one paid to write. The key must reach the wire.
+    #[test]
+    fn the_cache_key_is_serialised_when_present() {
+        let body = WireRequest {
+            model: "gpt-5.4",
+            instructions: "",
+            input: &[],
+            tools: &[],
+            tool_choice: &json!("auto"),
+            include: [
+                "web_search_call.action.sources",
+                "reasoning.encrypted_content",
+            ],
+            stream: true,
+            store: false,
+            parallel_tool_calls: true,
+            max_tool_calls: None,
+            prompt_cache_key: Some("p2-c14"),
+        };
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(wire.contains("\"prompt_cache_key\":\"p2-c14\""), "{wire}");
+    }
+
+    #[test]
+    fn no_key_sends_no_field() {
+        // An absent key must not become `null`: the field is omitted entirely
+        // so a provider that does not know it cannot reject the request.
+        let body = WireRequest {
+            model: "gpt-5.4",
+            instructions: "",
+            input: &[],
+            tools: &[],
+            tool_choice: &json!("auto"),
+            include: [
+                "web_search_call.action.sources",
+                "reasoning.encrypted_content",
+            ],
+            stream: true,
+            store: false,
+            parallel_tool_calls: true,
+            max_tool_calls: None,
+            prompt_cache_key: None,
+        };
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(!wire.contains("prompt_cache_key"), "{wire}");
+    }
 }

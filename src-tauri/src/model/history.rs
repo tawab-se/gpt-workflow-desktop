@@ -327,9 +327,13 @@ fn render_ledger(
                     .as_deref()
                     .map(|s| format!(", failed stage {s}"))
                     .unwrap_or_default();
+                // The run's cost is deliberately absent. It is a number the
+                // model cannot act on, and it changes on every call — so
+                // including it rewrote the head of the message list each turn
+                // and cost a full re-read of the history block to say nothing.
                 changeset_lines.push(format!(
-                    "  run #{} [{}] attempts {}/{}, cost ${:.4}{}",
-                    run.id, run.status, run.attempts_used, run.attempts_limit, run.cost_usd, stage
+                    "  run #{} [{}] attempts {}/{}{}",
+                    run.id, run.status, run.attempts_used, run.attempts_limit, stage
                 ));
             }
         }
@@ -383,4 +387,33 @@ fn render_ledger(
     ));
 
     (lines.join("\n"), represented)
+}
+
+#[cfg(test)]
+mod cache_stability_tests {
+    /// The ledger is `messages[0]`, so anything in it that changes between
+    /// turns invalidates the whole message prefix for the next turn. A run's
+    /// dollar cost changed on every call and told the model nothing it could
+    /// act on, so it is not rendered.
+    #[test]
+    fn the_ledger_does_not_render_a_run_cost() {
+        let source = include_str!("history.rs");
+        // The run line is the one naming attempts; the other push renders a
+        // changeset. Find it by its own format string.
+        let line = source
+            .split("\"  run #{} [{}] attempts")
+            .nth(1)
+            .expect("the run line")
+            .split("));")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            !line.contains("cost"),
+            "a per-call figure in the cached prefix rewrites it every turn: {line}"
+        );
+        assert!(
+            line.contains("attempts_used"),
+            "the actionable facts stay: {line}"
+        );
+    }
 }
