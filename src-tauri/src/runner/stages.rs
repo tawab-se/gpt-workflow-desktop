@@ -564,12 +564,45 @@ fn resolve_cwd(ctx: &RunContext, working_dir: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Whether output says a command's binary or modules were never installed.
+///
+/// Each runtime words it differently and none of them say "install": the
+/// shell reports the binary as not found, Node reports the module, and the
+/// package managers have their own phrasing.
+fn missing_dependencies(lower: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "not found",                        // sh: vite: not found
+        "command not found",                // bash
+        "is not recognized as an internal", // cmd.exe
+        "cannot find module",               // node
+        "err_module_not_found",
+        "module not found",
+        "no such file or directory",
+        "could not determine executable to run", // npx
+        "npm err! missing script",
+    ];
+    if !SIGNS.iter().any(|sign| lower.contains(sign)) {
+        return false;
+    }
+    // "not found" alone also covers a missing file the server was asked for,
+    // which is a different problem, so require something that points at the
+    // dependency tree.
+    lower.contains("node_modules")
+        || lower.contains("cannot find module")
+        || lower.contains("err_module_not_found")
+        || lower.contains("could not determine executable")
+        || lower.contains("missing script")
+        || lower.contains(": not found")
+        || lower.contains("command not found")
+        || lower.contains("is not recognized as an internal")
+}
+
 /// Why a START command that exited is a failure, in the user's terms.
 ///
 /// The exit code is nearly useless here: a dev server that cannot bind its
 /// port prints the reason and exits 0. The output says what actually happened,
 /// so the common causes are named from it and the code is the fallback.
-fn start_exit_reason(code: i32, excerpt: &str) -> String {
+pub(crate) fn start_exit_reason(code: i32, excerpt: &str) -> String {
     let lower = excerpt.to_lowercase();
     if lower.contains("eaddrinuse") || lower.contains("address already in use") {
         return "the port is already in use, so the server could not start — \
@@ -578,6 +611,16 @@ fn start_exit_reason(code: i32, excerpt: &str) -> String {
     }
     if lower.contains("eacces") || lower.contains("permission denied") {
         return "the server was not allowed to open its port".to_owned();
+    }
+    // A freshly scaffolded project has a package.json and no node_modules, so
+    // the very first start fails on the missing binary. That is a setup step,
+    // not a broken command, and saying so is the difference between a fix and
+    // a dead end.
+    if missing_dependencies(&lower) {
+        return "the command's dependencies are not installed — run the \
+                project's install step (npm install, pnpm install, or yarn) \
+                and start it again"
+            .to_owned();
     }
     if code == 0 {
         "the start command exited instead of serving".to_owned()
@@ -791,6 +834,56 @@ fn record_detected_url(output: &str, watch: &UrlWatch) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The failure a freshly scaffolded project hits on its very first start:
+    /// package.json exists, node_modules does not, so the binary is missing.
+    /// Reported as a setup step, because telling the user the command "did not
+    /// report an address" sends them looking in the wrong place entirely.
+    #[test]
+    fn a_project_with_no_dependencies_installed_is_told_to_install_them() {
+        for output in [
+            "sh: 1: vite: not found",
+            "bash: line 1: ng: command not found",
+            "'vite' is not recognized as an internal or external command",
+            "Error: Cannot find module 'vite'",
+            "node_modules/.bin/remix: No such file or directory",
+            "npm error could not determine executable to run",
+        ] {
+            let reason = start_exit_reason(127, output);
+            assert!(
+                reason.contains("dependencies are not installed"),
+                "{output:?} should read as a missing install, got {reason:?}",
+            );
+        }
+    }
+
+    /// A port clash is a different problem with a different fix, and it must
+    /// keep its own message rather than being swept into the install advice.
+    #[test]
+    fn a_port_clash_still_reports_the_port() {
+        let reason = start_exit_reason(
+            1,
+            "Error: listen EADDRINUSE: address already in use :::5173",
+        );
+        assert!(reason.contains("port is already in use"), "{reason}");
+    }
+
+    /// "not found" appears in plenty of unrelated errors, so the check needs
+    /// something that actually points at the dependency tree.
+    #[test]
+    fn an_unrelated_not_found_is_not_called_a_missing_install() {
+        let reason = start_exit_reason(1, "GET /favicon.ico 404 not found");
+        assert!(
+            !reason.contains("dependencies are not installed"),
+            "a 404 is not a missing install: {reason}",
+        );
+    }
+
+    #[test]
+    fn an_unexplained_exit_falls_back_to_the_code() {
+        let reason = start_exit_reason(3, "something went wrong");
+        assert!(reason.contains("code 3"), "{reason}");
+    }
     use super::*;
 
     /// The recorded failure this exists to prevent: Next.js could not bind

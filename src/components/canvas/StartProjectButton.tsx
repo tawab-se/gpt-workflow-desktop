@@ -31,6 +31,8 @@ export function StartProjectButton({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** A failed command's own output, shown under the reason. */
+  const [output, setOutput] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -45,17 +47,41 @@ export function StartProjectButton({
   useEffect(() => {
     setConfirming(false);
     setError(null);
+    setOutput(null);
     void load();
   }, [load]);
+
+  // The plan is read once on mount, so a project whose commands the backend
+  // only just detected — the agent having scaffolded it into an empty folder —
+  // would keep showing "no start command" until something else remounted
+  // this. Re-read when that detection lands.
+  useEffect(() => {
+    const unlisten = ipc.onProjectCommandsDetected(({ projectId: id }) => {
+      if (id === projectId) void load();
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [projectId, load]);
 
   async function start() {
     setBusy(true);
     setError(null);
+    setOutput(null);
     try {
       const outcome = await ipc.startProject(projectId);
       setConfirming(false);
       onStarted?.(outcome.url);
-      if (outcome.url === null) {
+      if (outcome.failure) {
+        // The command exited rather than serving, and the backend classified
+        // why. Saying "did not report an address" here would describe a
+        // server that is still coming up, which is the opposite of what
+        // happened.
+        setError(
+          `The app did not start: ${outcome.failure}.`,
+        );
+        setOutput(outcome.output);
+      } else if (outcome.url === null) {
         setError(
           "The command is running but did not report an address. Set the app URL in project settings if it serves on one.",
         );
@@ -86,6 +112,26 @@ export function StartProjectButton({
     }
   }
 
+  /**
+   * The error, with a failed command's own output under it.
+   *
+   * A classified reason covers the common causes; anything else is only
+   * knowable from what the command printed, so it is shown rather than
+   * left in a log file the user would have to go and find.
+   */
+  const problem = error && (
+    <div className="flex max-w-sm flex-col items-center gap-1.5">
+      <p role="alert" className="text-destructive text-center text-xs">
+        {error}
+      </p>
+      {output && (
+        <pre className="bg-muted text-muted-foreground scrollbar-visible max-h-32 w-full overflow-auto rounded px-2 py-1.5 text-left font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap">
+          {output}
+        </pre>
+      )}
+    </div>
+  );
+
   if (plan === null) return null;
 
   // Nothing is guessed for a project with no command: the honest answer names
@@ -115,11 +161,7 @@ export function StartProjectButton({
           {busy ? "Stopping…" : "Stop the app"}
         </Button>
         <p className="text-muted-foreground font-mono text-xs">{plan.command}</p>
-        {error && (
-          <p role="alert" className="text-destructive max-w-sm text-center text-xs">
-            {error}
-          </p>
-        )}
+        {problem}
       </div>
     );
   }
@@ -146,11 +188,7 @@ export function StartProjectButton({
             Cancel
           </Button>
         </div>
-        {error && (
-          <p role="alert" className="text-destructive max-w-xs text-center text-xs">
-            {error}
-          </p>
-        )}
+        {problem}
       </div>
     );
   }
@@ -161,11 +199,7 @@ export function StartProjectButton({
         <Play className="size-3.5" strokeWidth={1.5} />
         Start the app
       </Button>
-      {error && (
-        <p role="alert" className="text-destructive max-w-xs text-center text-xs">
-          {error}
-        </p>
-      )}
+      {problem}
     </div>
   );
 }

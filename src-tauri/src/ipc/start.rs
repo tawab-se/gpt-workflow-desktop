@@ -41,6 +41,16 @@ pub struct StartOutcome {
     pub url: Option<String>,
     /// The command that was run, for the message the user sees.
     pub command: String,
+    /// Why the command is not serving, when it exited instead of staying up.
+    ///
+    /// Without this the interface could only say the server had not reported
+    /// an address, which reads as "still starting" when in fact the command
+    /// had already failed — most often because a freshly scaffolded project
+    /// has no dependencies installed yet.
+    pub failure: Option<String>,
+    /// The tail of the command's output, when it failed. The reason above
+    /// names the common causes; this is what to read for anything else.
+    pub output: Option<String>,
 }
 
 /// The saved start row, if it has a command worth running.
@@ -161,10 +171,12 @@ pub async fn start_project(app: AppHandle, project_id: i64) -> Result<StartOutco
         ),
     );
 
-    let url = watch_for_url(&app, project_id, running, &command_text).await;
+    let watched = watch_for_url(&app, project_id, running, &command_text).await;
     Ok(StartOutcome {
-        url,
+        url: watched.url,
         command: command_text,
+        failure: watched.failure,
+        output: watched.output,
     })
 }
 
@@ -196,13 +208,27 @@ const URL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Drive the spawned process until it reports an address, then leave it
 /// running. The output is read either way: a server whose stdout is never
 /// consumed can block once the pipe buffer fills.
+/// What watching a starting server came to.
+#[derive(Debug, Default)]
+struct Watched {
+    url: Option<String>,
+    failure: Option<String>,
+    output: Option<String>,
+}
+
+/// How much of a failed command's output to hand back. Enough to hold the
+/// error a dev server prints, short enough to read in a panel.
+const FAILURE_OUTPUT_CHARS: usize = 1200;
+
 async fn watch_for_url(
     app: &AppHandle,
     project_id: i64,
     running: exec::Running,
     command_text: &str,
-) -> Option<String> {
-    let runs_dir = crate::platform::runs_dir(app).ok()?;
+) -> Watched {
+    let Ok(runs_dir) = crate::platform::runs_dir(app) else {
+        return Watched::default();
+    };
     let log_path = runs_dir.join("start").join(format!("{project_id}.log"));
 
     let found: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
@@ -238,7 +264,9 @@ async fn watch_for_url(
 
     // `drive` returns once the grace period passes and the process is still
     // alive, which is exactly when a dev server has printed its banner.
-    let outcome = driver.await.ok()?;
+    let Ok(outcome) = driver.await else {
+        return Watched::default();
+    };
     if let exec::Outcome::Exited(result) = &outcome {
         // A start command that exits immediately did not start a server.
         crate::logging::audit(
@@ -256,12 +284,46 @@ async fn watch_for_url(
             ),
         );
         app.state::<Processes>().kill_project_start(project_id);
-        return None;
+        // The classifier the run pipeline uses, so the Start button and a
+        // START stage explain the same failure the same way — and a scaffolded
+        // project is told its dependencies are missing rather than being left
+        // to guess from "no address reported".
+        // Saturating rather than unwrapping: an exit code that does not
+        // fit is not worth a panic on a path that is already reporting a
+        // failure.
+        let code = i32::try_from(result.exit.code().unwrap_or(-1)).unwrap_or(-1);
+        let reason = crate::runner::stages::start_exit_reason(code, &result.full_text);
+        return Watched {
+            url: None,
+            failure: Some(reason),
+            output: Some(tail(&result.full_text, FAILURE_OUTPUT_CHARS)),
+        };
     }
 
-    let url = found.lock().ok().and_then(|slot| slot.clone())?;
+    let Some(url) = found.lock().ok().and_then(|slot| slot.clone()) else {
+        return Watched::default();
+    };
     save_detected_url(app, project_id, &url);
-    Some(url)
+    Watched {
+        url: Some(url),
+        failure: None,
+        output: None,
+    }
+}
+
+/// The last `max` characters of output, on a line boundary where possible:
+/// a command's error is at the end, not the beginning.
+fn tail(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    let start = trimmed.char_indices().nth(trimmed.chars().count() - max);
+    let cut = start.map_or(trimmed, |(index, _)| &trimmed[index..]);
+    match cut.find('\n') {
+        Some(boundary) => cut[boundary + 1..].to_owned(),
+        None => cut.to_owned(),
+    }
 }
 
 /// Record the address so the preview follows it, exactly as a run's START
