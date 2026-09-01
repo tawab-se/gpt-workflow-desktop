@@ -4,6 +4,7 @@ import { EyeOff, FileCode2, RefreshCw, Search, Settings2, ShieldAlert, X } from 
 import { EmptyState } from "@/components/layout/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { IconButton } from "@/components/ui/icon-button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { MAX_CONTEXT_TOKENS } from "@/lib/constants";
 import * as ipc from "@/lib/ipc";
@@ -255,15 +256,12 @@ function DiscoveryStatus({
   onOpenContextSettings: () => void;
 }) {
   const settingsButton = (
-    <Button
-      size="sm"
-      variant="ghost"
-      className="text-muted-foreground hover:text-foreground h-6 shrink-0 px-1.5"
+    <IconButton
+      icon={Settings2}
+      label="Project settings → Files & privacy"
+      iconClassName="size-3.5"
       onClick={onOpenContextSettings}
-      title="Project settings → Files & privacy"
-    >
-      <Settings2 className="size-3.5" strokeWidth={1.5} />
-    </Button>
+    />
   );
   if (!enabled) {
     return (
@@ -336,28 +334,22 @@ function ResolvedRow({
         {row.tokenCount.toLocaleString()}
       </span>
       {selected ? (
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          aria-label={`Remove ${row.path} from context`}
-          title="Remove from this message's context"
+        <IconButton
+          icon={X}
+          label={`Remove ${row.path} from context`}
+          className="size-6"
+          iconClassName="size-3.5"
           onClick={onRemoveContext}
-        >
-          <X className="size-3.5" strokeWidth={1.5} />
-        </Button>
+        />
       ) : !isMap && row.source !== "pinned" ? (
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          aria-label={`Exclude ${row.path}`}
-          title="Exclude — never send this file"
+        <IconButton
+          icon={EyeOff}
+          label={`Exclude ${row.path} — never send this file`}
+          className="size-6"
+          iconClassName="size-3.5"
           onClick={onExclude}
           disabled={excludePending}
-        >
-          <EyeOff className="size-3.5" strokeWidth={1.5} />
-        </Button>
+        />
       ) : null}
     </li>
   );

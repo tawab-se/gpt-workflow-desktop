@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { AppWindow, ChevronDown, ChevronRight, ExternalLink, PanelLeft, PanelRight, Settings, Sparkles } from "lucide-react";
 
+import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useAppReachable } from "@/hooks/useAppReachable";
@@ -116,6 +117,8 @@ export function TopBar() {
           <ExternalLink className="size-3.5" strokeWidth={1.5} />
           Open in browser
         </Button>
+
+        <ThemeToggle />
 
         <IconButton
           icon={PanelRight}

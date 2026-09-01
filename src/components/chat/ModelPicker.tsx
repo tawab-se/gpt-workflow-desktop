@@ -83,7 +83,6 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
           disabled={disabled || saving}
           className="text-muted-foreground hover:text-foreground h-7 max-w-44 gap-1.5 px-2"
           aria-label={`Model: ${model || "not set"}`}
-          title={model || "Choose a model"}
         >
           <Sparkles className="size-3.5 shrink-0" strokeWidth={1.5} />
           <span className="truncate font-mono text-[11px]">{model || "Model"}</span>

@@ -5,7 +5,7 @@ import { DiffPanel } from "@/components/diff/DiffPanel";
 import { LogsTab } from "@/components/logs/LogsTab";
 import { RunsTab } from "@/components/runs/RunsTab";
 import { TimelinePanel } from "@/components/timeline/TimelinePanel";
-import { Button } from "@/components/ui/button";
+import { IconButton } from "@/components/ui/icon-button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   AVAILABLE_PANEL_TABS,
@@ -44,26 +44,18 @@ export function SidePanel() {
           <p className="text-muted-foreground text-xs">{TAB_META[panelTab].label}</p>
         </div>
         <div className="ml-auto flex items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7"
+          <IconButton
+            icon={expanded ? Minimize2 : Maximize2}
+            label={expanded ? "Restore inspector" : "Expand inspector"}
+            iconClassName="size-3.5"
             onClick={toggleExpanded}
-            aria-label={expanded ? "Restore inspector" : "Expand inspector"}
-            title={expanded ? "Restore inspector" : "Expand inspector"}
-          >
-            {expanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7"
+          />
+          <IconButton
+            icon={X}
+            label="Close inspector"
+            iconClassName="size-3.5"
             onClick={closeInspector}
-            aria-label="Close inspector"
-            title="Close inspector"
-          >
-            <X className="size-3.5" />
-          </Button>
+          />
         </div>
       </div>
 

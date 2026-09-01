@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -639,17 +640,14 @@ function NumericRow({
           className="h-8 w-32 font-mono text-[12px]"
         />
         <span className="text-muted-foreground w-10 text-xs">{field.unit ?? ""}</span>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-7"
-          title={`Reset to default (${formatDefault(defaultValue, field)})`}
-          aria-label={`Reset ${field.label} to default`}
+        <IconButton
+          icon={RotateCcw}
+          label={`Reset ${field.label} to default`}
+          hint={formatDefault(defaultValue, field)}
+          iconClassName="size-3.5"
           disabled={isDefault}
           onClick={() => onChange(defaultValue)}
-        >
-          <RotateCcw className="size-3.5" strokeWidth={1.5} />
-        </Button>
+        />
       </div>
     </div>
   );

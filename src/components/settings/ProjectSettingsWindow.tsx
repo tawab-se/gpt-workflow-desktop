@@ -5,6 +5,7 @@ import { CommandSection, EnvVarsEditor } from "@/components/settings/CommandsSec
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -306,16 +307,11 @@ export function ProjectSettingsWindow() {
               <Label>Folder</Label>
               <div className="flex items-center gap-2">
                 <span className="text-muted-foreground flex-1 truncate font-mono text-xs">{project.rootPath}</span>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-7 shrink-0"
-                  aria-label="Open folder"
-                  title="Reveal in the file manager"
+                <IconButton
+                  icon={FolderOpen}
+                  label="Open folder"
                   onClick={() => void ipc.openProjectFolder(project.id)}
-                >
-                  <FolderOpen className="size-4" strokeWidth={1.5} />
-                </Button>
+                />
               </div>
             </div>
             {/* Detected from the start command's output, because a dev server
