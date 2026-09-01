@@ -4,7 +4,6 @@ import {
   FileCode2,
   ImagePlus,
   Loader2,
-  Mic,
   Plus,
   Send,
   ShieldAlert,
@@ -23,7 +22,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ModelPicker } from "@/components/chat/ModelPicker";
 import { Textarea } from "@/components/ui/textarea";
-import { useSpeechRecognition } from "@/hooks/useSpeechRecognition";
 import { formatUsd } from "@/lib/cost";
 import * as ipc from "@/lib/ipc";
 import type { AttachmentInput } from "@/lib/ipc";
@@ -112,8 +110,8 @@ interface PendingImage {
   previewUrl: string;
 }
 
-/** Edit steps kept for undo. Enough for a long message, bounded so a
- *  dictation session cannot grow it without limit. */
+/** Edit steps kept for undo. Enough for a long message, bounded so a long
+ *  editing session cannot grow it without limit. */
 const UNDO_LIMIT = 100;
 
 export function Composer({
@@ -153,7 +151,6 @@ export function Composer({
 
   const disabled = disabledReason !== null;
   const canSend = !disabled && !isStreaming && !sending && value.trim().length > 0;
-  const speech = useSpeechRecognition();
 
   function handleChange(next: string) {
     remember(value);
@@ -193,7 +190,6 @@ export function Composer({
     redoStack.current.push(value);
     setValue(previous);
     setDraft(projectId, conversationId, previous);
-    speech.syncText(previous);
   }
 
   function redo() {
@@ -202,33 +198,15 @@ export function Composer({
     undoStack.current.push(value);
     setValue(next);
     setDraft(projectId, conversationId, next);
-    speech.syncText(next);
   }
 
-  /**
-   * The user editing the box by hand. While dictation is running this also
-   * resyncs the recogniser's committed transcript, so the next interim result
-   * appends to what they typed instead of overwriting it.
-   */
+  /** The user editing the box by hand. */
   function handleTyping(next: string) {
-    speech.syncText(next);
     handleChange(next);
-  }
-
-  /**
-   * A dictation update. The transcript arrives several times a second, so the
-   * textarea is updated immediately but the project-context preview — a
-   * project-wide scan — is left alone until dictation stops. Otherwise every
-   * interim result pushes the debounce out and the scan lands exactly when the
-   * user stops speaking.
-   */
-  function handleDictation(next: string) {
-    setValue(next);
   }
 
   async function handleSend() {
     if (!canSend) return;
-    if (speech.listening) speech.stop();
     const attachments: AttachmentInput[] = pendingImages.map((image) => ({
       mimeType: image.mimeType,
       dataBase64: image.dataBase64,
@@ -364,17 +342,6 @@ export function Composer({
     }
   }
 
-  function toggleDictation() {
-    if (speech.listening) {
-      speech.stop();
-      // Dictation deferred the context preview to keep the transcript
-      // responsive; commit the finished text once, here.
-      setDraft(projectId, conversationId, value);
-      return;
-    }
-    speech.start(value, handleDictation);
-  }
-
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     // Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS). Handled here because a controlled
     // textarea has no browser undo stack left to fall back on.
@@ -442,15 +409,6 @@ export function Composer({
           <div className="border-border bg-muted text-muted-foreground flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui">
             <span className="min-w-0 flex-1 break-words">{providerNotice}</span>
             <button type="button" onClick={dismissProviderNotice} aria-label="Dismiss provider notice" className="shrink-0"><X className="size-3.5" /></button>
-          </div>
-        )}
-
-        {speech.error && (
-          <div
-            role="alert"
-            className="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2 rounded-md border px-2 py-1.5 text-ui"
-          >
-            <span className="min-w-0 flex-1 break-words">{speech.error}</span>
           </div>
         )}
 
@@ -584,14 +542,6 @@ export function Composer({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          <ComposerIconButton
-            label={speech.listening ? "Stop voice input" : "Start voice input"}
-            icon={Mic}
-            disabled={disabled || !speech.supported}
-            active={speech.listening}
-            onClick={toggleDictation}
-          />
-
           <ModelPicker disabled={disabled} />
 
           {isStreaming ? (
@@ -631,38 +581,5 @@ export function Composer({
         onAdd={addContextFiles}
       />
     </div>
-  );
-}
-
-function ComposerIconButton({
-  label,
-  icon: Icon,
-  iconClassName,
-  disabled,
-  active = false,
-  onClick,
-}: {
-  label: string;
-  icon: typeof Mic;
-  iconClassName?: string;
-  disabled: boolean;
-  active?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Button
-      size="icon"
-      variant="ghost"
-      className={cn(
-        "text-muted-foreground hover:text-foreground size-7",
-        active && "text-destructive hover:text-destructive animate-pulse",
-      )}
-      disabled={disabled}
-      onClick={onClick}
-      aria-label={label}
-      title={label}
-    >
-      <Icon className={cn("size-4", iconClassName)} strokeWidth={1.5} />
-    </Button>
   );
 }
