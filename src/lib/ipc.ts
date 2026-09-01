@@ -1052,6 +1052,30 @@ export async function getChangesetDiff(id: number): Promise<ChangesetDiff> {
   return invoke<ChangesetDiff>("get_changeset_diff", { id });
 }
 
+/** A dependency a proposal adds that the npm registry does not have. */
+export interface MissingDependency {
+  /** The manifest the name was written into. */
+  path: string;
+  /** The name exactly as written, so a typo is visible. */
+  name: string;
+  /** A published name worth suggesting instead, when there is one. */
+  suggestion: string | null;
+}
+
+/**
+ * Dependencies in this proposal that npm cannot install.
+ *
+ * Reaches the network, so it is asked for after the proposal is on screen
+ * rather than as part of rendering it. An empty array means nothing to warn
+ * about — which also covers being offline, since a name that cannot be
+ * resolved is never reported as missing.
+ */
+export async function changesetMissingDependencies(
+  id: number,
+): Promise<MissingDependency[]> {
+  return invoke<MissingDependency[]>("changeset_missing_dependencies", { id });
+}
+
 export async function rejectChangeset(id: number): Promise<void> {
   await invoke("reject_changeset", { id });
 }
@@ -1198,6 +1222,14 @@ export interface StartOutcome {
   /** The address the server reported, when it announced one in time. */
   url: string | null;
   command: string;
+  /**
+   * Why the command is not serving, when it exited instead of staying up —
+   * most often a scaffolded project whose dependencies are not installed yet.
+   * Null when the command is still running.
+   */
+  failure: string | null;
+  /** The tail of a failed command's output, for causes the reason misses. */
+  output: string | null;
 }
 
 /**
@@ -1227,4 +1259,22 @@ export function onAppUrlDetected(
   handler: (event: AppUrlEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<AppUrlEvent>("project:app-url", (e) => handler(e.payload));
+}
+
+/**
+ * A project's stage commands were detected and saved by the backend.
+ *
+ * Emitted after an apply that revealed a stack the project did not have
+ * before — the agent scaffolding a project into an empty folder, typically.
+ * The payload carries only the id: the commands themselves are re-read, so
+ * there is one source of truth for what is stored.
+ */
+export interface ProjectCommandsEvent {
+  projectId: number;
+}
+
+export function onProjectCommandsDetected(
+  handler: (event: ProjectCommandsEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ProjectCommandsEvent>("project:commands", (e) => handler(e.payload));
 }
