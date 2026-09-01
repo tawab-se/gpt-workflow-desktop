@@ -46,7 +46,12 @@ pub fn resolve(root: &Path, raw: &str) -> Result<Resolved, PathEscape> {
         match component {
             Component::Normal(part) => {
                 let part = part.to_string_lossy();
-                if part == ".git" {
+                // Case-insensitively: NTFS and APFS resolve `.GIT` to the
+                // same directory as `.git`, so an exact comparison let a
+                // write reach `.GIT/hooks/post-commit` — a hook the app's own
+                // next checkpoint commit would then execute, and one a revert
+                // does not undo because it never touches `.git`.
+                if part.eq_ignore_ascii_case(".git") {
                     return Err(PathEscape::GitInternal(raw.to_owned()));
                 }
                 parts.push(part.into_owned());
@@ -103,4 +108,41 @@ pub fn resolve(root: &Path, raw: &str) -> Result<Resolved, PathEscape> {
 fn has_drive_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NTFS and APFS resolve these to the same directory as `.git`, so an
+    /// exact comparison let a write reach `.GIT/hooks/post-commit` — a hook
+    /// the next checkpoint commit would execute, and one revert never undoes.
+    #[test]
+    fn a_git_directory_is_refused_whatever_its_case() {
+        let root = std::env::temp_dir();
+        for raw in [
+            ".git/config",
+            ".GIT/config",
+            ".Git/hooks/post-commit",
+            ".giT/HEAD",
+            "src/.GIT/x",
+        ] {
+            assert!(
+                matches!(resolve(&root, raw), Err(PathEscape::GitInternal(_))),
+                "{raw} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_path_is_still_allowed() {
+        let root = std::env::temp_dir();
+        assert!(resolve(&root, "src/app/page.tsx").is_ok());
+        // A name that merely contains "git" is not the git directory.
+        assert!(resolve(&root, "src/gitignore-helper.ts").is_ok());
+        assert!(
+            resolve(&root, ".gitignore").is_ok(),
+            "a dotfile is not .git"
+        );
+    }
 }

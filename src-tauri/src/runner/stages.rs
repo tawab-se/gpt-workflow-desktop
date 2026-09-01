@@ -156,7 +156,20 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
             ));
         }
     };
-    let env = parse_env(&config.env_json);
+    let mut env = parse_env(&config.env_json);
+    // START only: the app URL says where this project serves, so the command
+    // is told to serve there rather than wherever its own default lands.
+    let command_text = if stage == Stage::Start {
+        crate::projects::port::apply_to_command(
+            ctx.project.app_url.as_deref(),
+            std::path::Path::new(&ctx.project.root_path),
+            &command_text,
+            &mut env,
+        )
+        .unwrap_or_else(|| command_text.clone())
+    } else {
+        command_text
+    };
 
     if stage == Stage::Start {
         if let Some(pid) = ctx.processes().kill_project_start(ctx.project.id) {
@@ -448,11 +461,16 @@ fn fail(
     reason: String,
     started: Instant,
 ) -> StageOutcome {
-    let stored = if excerpt.is_empty() {
+    // A build command runs with the project's own environment and prints
+    // whatever it prints. Redacted at the write, so the stored row, the repair
+    // prompt that ships this to the provider, and the copy emitted to the
+    // interface are all covered by one call — `read_run_log` already redacted
+    // the same column, and that asymmetry was the leak.
+    let stored = crate::secrets::redact(&if excerpt.is_empty() {
         reason.clone()
     } else {
         format!("{reason}\n\n{excerpt}")
-    };
+    });
     let _ = db.with(|conn| runs::set_step_exit(conn, step, exit_code));
     let _ = db.with(|conn| {
         runs::finish_step(
@@ -658,7 +676,17 @@ fn save_detected_url(app: &tauri::AppHandle, db: &Db, run_id: i64, project_id: i
         let Some(project) = crate::store::projects::get(conn, project_id)? else {
             return Ok(false);
         };
-        if project.app_url.as_deref() == Some(url) {
+        // An address the user typed is the answer, not a guess to correct.
+        // Detection exists to spare them setting one at all, so it fills a
+        // blank and never argues with a filled field: a project pinned to
+        // :4000 stays there even when the server reports something else,
+        // which is the case worth being told about rather than overwritten.
+        if project
+            .app_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|set| !set.is_empty())
+        {
             return Ok(false);
         }
         crate::store::projects::update(
@@ -671,6 +699,34 @@ fn save_detected_url(app: &tauri::AppHandle, db: &Db, run_id: i64, project_id: i
         )?;
         Ok(true)
     });
+
+    // Worth a line when the two disagree: the preview follows the configured
+    // address, so a wrong one shows an empty pane and this is the only record
+    // that the server was actually somewhere else.
+    if let Ok(false) = saved {
+        let configured = db
+            .with(|conn| crate::store::projects::get(conn, project_id))
+            .ok()
+            .flatten()
+            .and_then(|project| project.app_url);
+        if let Some(set) = configured.as_deref().map(str::trim).filter(|s| *s != url) {
+            logging::audit(
+                db,
+                Level::Info,
+                "exec",
+                "kept the configured app URL over the detected one",
+                Some(
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "projectId": project_id,
+                        "configured": set,
+                        "detected": url,
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+    }
 
     match saved {
         Ok(true) => {

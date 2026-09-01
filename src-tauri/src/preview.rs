@@ -19,7 +19,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Where a hand-written site keeps its entry point, in the order tried. The
 /// project root comes first, because that is where a bare HTML page lives.
-const SITE_DIRS: [&str; 5] = ["", "public", "src", "dist", "build"];
+/// Where a project's `index.html` is looked for, in order.
+///
+/// The project root is last, not first: a built or public directory holds only
+/// what the project means to publish, while the root holds everything it has.
+/// Preferring the narrower directory means the broad case is the fallback
+/// rather than the default.
+const SITE_DIRS: [&str; 5] = ["dist", "build", "public", "src", ""];
 
 /// A directory this project is being served from, and the means to stop it.
 struct Serving {
@@ -104,7 +110,13 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
     let port = listener.local_addr()?.port();
 
     let files = tower_http::services::ServeDir::new(root).append_index_html_on_directories(true);
-    let app = axum::Router::new().fallback_service(files);
+    let app = axum::Router::new()
+        .fallback_service(files)
+        // The document root can be the project root itself, so the same
+        // denylist that keeps `.env` and `.git` from the model keeps them off
+        // the wire. Without it, a page this server frames could fetch its own
+        // project's secrets, which is the read the denylist exists to prevent.
+        .layer(axum::middleware::from_fn(refuse_denylisted));
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -113,6 +125,53 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
     });
 
     Ok(port)
+}
+
+/// Refuse a request for a path the secret denylist covers.
+///
+/// Matched on the requested path rather than the resolved file, so a hit is
+/// refused before `ServeDir` opens anything. A leading `/` is stripped because
+/// the denylist speaks in project-relative paths, and a percent-encoded
+/// request is decoded first so `%2e%2egit` cannot slip past — `ServeDir` is
+/// what blocks traversal, this is only about which names may be served.
+async fn refuse_denylisted(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    let decoded = percent_decode(path);
+    let relative = decoded.trim_start_matches('/');
+    if crate::context::denylist::is_denylisted(relative)
+        || relative
+            .split('/')
+            .any(|part| part.starts_with('.') && part != "." && part != "..")
+    {
+        return axum::response::Response::builder()
+            .status(axum::http::StatusCode::NOT_FOUND)
+            .body(axum::body::Body::empty())
+            .unwrap_or_default();
+    }
+    next.run(request).await
+}
+
+/// Percent-decoding, enough for a path: only `%XX` hex escapes.
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The directory holding this project's `index.html`, or `None` when it has

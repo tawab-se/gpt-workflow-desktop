@@ -90,6 +90,18 @@ fn validate_one(
         Err(escape) => return rejected(edit, escape),
     };
 
+    // Section 15's secret denylist, on the write side.
+    //
+    // It was already enforced on every read, so the model cannot see `.env`
+    // or a private key — but nothing stopped it proposing to overwrite or
+    // delete one, and a reviewer who knows secrets are unreadable reasonably
+    // assumes they are unwritable. Enforced here rather than in the tools so
+    // every path that builds an edit inherits it, including a changeset
+    // restored from the database.
+    if crate::context::denylist::is_denylisted(&resolved.relative) {
+        return denylisted(edit, &resolved.relative);
+    }
+
     let current = current_text(&resolved.relative, &resolved.absolute, overlay, source);
     let exists = current.is_some();
     let old_text = current.clone().unwrap_or_default();
@@ -279,6 +291,25 @@ fn disk_text(_relative: &str, absolute: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A write refused because the path holds secrets.
+///
+/// `absolute: None` is the important part: `apply` takes the resolved absolute
+/// path and treats `None` as unapplicable, so a refused edit cannot be written
+/// even if a later caller ignored the status.
+fn denylisted(edit: &Edit, relative: &str) -> EditOutcome {
+    EditOutcome {
+        edit: edit.clone(),
+        relative: relative.to_owned(),
+        absolute: None,
+        status: ValidationStatus::PathEscape,
+        reason: Some(format!(
+            "{relative}: refused — this path is on the secret denylist and cannot be written"
+        )),
+        old_text: String::new(),
+        new_text: None,
+    }
+}
+
 fn rejected(edit: &Edit, escape: PathEscape) -> EditOutcome {
     EditOutcome {
         edit: edit.clone(),
@@ -365,5 +396,74 @@ export function WhoWeTreatSection() {
         let long = "x".repeat(400);
         assert!(excerpt_line(&long).chars().count() <= 121, "bounded");
         assert!(excerpt_line(&long).ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod denylist_write_tests {
+    use super::*;
+    use crate::changeset::schema::Edit;
+
+    fn root() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("devassist-denylist-write");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// No stored source: the denylist decides before content is consulted.
+    fn no_source(_relative: &str, _absolute: &std::path::Path) -> Option<String> {
+        None
+    }
+
+    /// The model could not read `.env`, but nothing stopped it proposing to
+    /// overwrite or delete one — and a reviewer who knows secrets are
+    /// unreadable reasonably assumes they are unwritable.
+    #[test]
+    fn a_secret_path_cannot_be_written() {
+        let root = root();
+        let mut overlay = Overlay::default();
+        for path in [".env", ".env.production", "id_rsa", "server.pem", ".npmrc"] {
+            let edit = Edit::Replace {
+                path: path.to_owned(),
+                content: "stolen".to_owned(),
+            };
+            let outcome = validate_one(&root, &edit, &mut overlay, &no_source);
+            assert_eq!(
+                outcome.status,
+                ValidationStatus::PathEscape,
+                "{path} must be refused"
+            );
+            assert!(
+                outcome.absolute.is_none(),
+                "{path}: a refused edit must carry no writable path"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_path_cannot_be_deleted_either() {
+        let root = root();
+        let mut overlay = Overlay::default();
+        let edit = Edit::Delete {
+            path: ".env".to_owned(),
+        };
+        let outcome = validate_one(&root, &edit, &mut overlay, &no_source);
+        assert_eq!(outcome.status, ValidationStatus::PathEscape);
+    }
+
+    #[test]
+    fn an_ordinary_source_file_is_unaffected() {
+        let root = root();
+        let mut overlay = Overlay::default();
+        let edit = Edit::Create {
+            path: "src/app/page.tsx".to_owned(),
+            content: "export default function Page() {}".to_owned(),
+        };
+        let outcome = validate_one(&root, &edit, &mut overlay, &no_source);
+        assert_ne!(
+            outcome.status,
+            ValidationStatus::PathEscape,
+            "ordinary edits must still work"
+        );
     }
 }
