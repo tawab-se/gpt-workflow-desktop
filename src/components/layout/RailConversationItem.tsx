@@ -188,22 +188,39 @@ export function RailConversationItem({
           <MoreHorizontal className="size-4" strokeWidth={1.5} />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
+          {/*
+            Renaming is safe mid-run: it touches the title, not the messages
+            the run is still writing. Archiving and deleting are not — they
+            take the conversation out from under a turn that is still
+            streaming or working through its tools, so they stay disabled
+            until it finishes, with the reason named rather than left to be
+            guessed from a greyed-out row.
+          */}
           <DropdownMenuItem onSelect={startRename}>
             <Pencil strokeWidth={1.5} />
             Rename
           </DropdownMenuItem>
-          <DropdownMenuItem disabled={archiving} onSelect={() => void handleArchive()}>
+          <DropdownMenuItem
+            disabled={archiving || streaming}
+            onSelect={() => void handleArchive()}
+          >
             <Archive strokeWidth={1.5} />
             Archive
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem
+            disabled={streaming}
             className="text-destructive focus:text-destructive"
             onSelect={() => setConfirmingDelete(true)}
           >
             <Trash2 strokeWidth={1.5} />
             Delete
           </DropdownMenuItem>
+          {streaming && (
+            <p className="text-muted-foreground px-2 py-1.5 text-[11px]">
+              This chat is working — stop it to archive or delete.
+            </p>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       )}

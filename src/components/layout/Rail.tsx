@@ -89,20 +89,32 @@ export function Rail() {
     });
   }
 
+  // A chat with a turn still running is left out of both bulk actions, for
+  // the same reason its own menu disables them: removing it out from under a
+  // run that is still streaming or working through its tools loses work in
+  // progress. Only the running ones are skipped — one busy chat should not
+  // block the other nine from being cleared — and any that were skipped stay
+  // selected, so what did not happen is still on screen.
+  const actionableIds = Array.from(selectedIds).filter((id) => !activeStreams[id]);
+  const actionableCount = actionableIds.length;
+  const runningSelectedCount = selectedIds.size - actionableCount;
+  const keepRunningSelected = () =>
+    new Set(Array.from(selectedIds).filter((id) => activeStreams[id]));
+
   async function deleteSelected() {
     setDeleting(true);
-    await deleteManyConversations(Array.from(selectedIds));
+    if (actionableIds.length > 0) await deleteManyConversations(actionableIds);
     setDeleting(false);
     setConfirmingDelete(false);
-    setSelectedIds(new Set());
+    setSelectedIds(keepRunningSelected());
     setSelectMode(false);
   }
 
   async function archiveSelected() {
     setArchiving(true);
-    await archiveManyConversations(Array.from(selectedIds));
+    if (actionableIds.length > 0) await archiveManyConversations(actionableIds);
     setArchiving(false);
-    setSelectedIds(new Set());
+    setSelectedIds(keepRunningSelected());
     setSelectMode(false);
   }
 
@@ -177,22 +189,35 @@ export function Rail() {
         )}
 
         {selectMode && selectedIds.size > 0 && (
-          <div className="mb-1 flex items-center gap-1">
-            <button
-              type="button"
-              disabled={archiving}
-              onClick={() => void archiveSelected()}
-              className="text-muted-foreground hover:text-foreground hover:bg-hover-surface flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Archive className="size-3.5" strokeWidth={1.5} /> Archive {selectedIds.size}
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmingDelete(true)}
-              className="text-destructive hover:bg-destructive/10 flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui"
-            >
-              <Trash2 className="size-3.5" strokeWidth={1.5} /> Delete {selectedIds.size}
-            </button>
+          <div className="mb-1 space-y-1">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={archiving || actionableCount === 0}
+                onClick={() => void archiveSelected()}
+                className="text-muted-foreground hover:text-foreground hover:bg-hover-surface flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Archive className="size-3.5" strokeWidth={1.5} /> Archive {actionableCount}
+              </button>
+              <button
+                type="button"
+                disabled={actionableCount === 0}
+                onClick={() => setConfirmingDelete(true)}
+                className="text-destructive hover:bg-destructive/10 flex h-8 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-ui disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Trash2 className="size-3.5" strokeWidth={1.5} /> Delete {actionableCount}
+              </button>
+            </div>
+            {/* The counts above exclude running chats, so say why they differ
+                from what is ticked rather than letting a selection silently
+                do less than it says. */}
+            {runningSelectedCount > 0 && (
+              <p className="text-muted-foreground px-2 text-[11px]">
+                {runningSelectedCount === 1
+                  ? "1 selected chat is still working and will be left alone."
+                  : `${runningSelectedCount} selected chats are still working and will be left alone.`}
+              </p>
+            )}
           </div>
         )}
 
@@ -288,7 +313,7 @@ export function Rail() {
 
         <ConfirmDeleteDialog
           open={confirmingDelete}
-          title={`Delete ${selectedIds.size} conversation${selectedIds.size === 1 ? "" : "s"}?`}
+          title={`Delete ${actionableCount} conversation${actionableCount === 1 ? "" : "s"}?`}
           description="This cannot be undone — every message in the selected chats is permanently deleted."
           busy={deleting}
           onCancel={() => setConfirmingDelete(false)}
