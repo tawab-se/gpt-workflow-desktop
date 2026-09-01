@@ -4,6 +4,7 @@ import { ExternalLink, Monitor, RotateCw, Square, X } from "lucide-react";
 import { EmptyState } from "@/components/layout/EmptyState";
 import { StartProjectButton } from "@/components/canvas/StartProjectButton";
 import { Button } from "@/components/ui/button";
+import { IconButton } from "@/components/ui/icon-button";
 import { PREVIEW_POLL_MS } from "@/lib/constants";
 import * as ipc from "@/lib/ipc";
 import { useActiveProject } from "@/store/useProjectStore";
@@ -67,9 +68,9 @@ export function CanvasPanel() {
   /** Bumped to remount the frame, which is the only way to force a reload of
    *  a cross-origin page. */
   const [reloadKey, setReloadKey] = useState(0);
-  /** Whether a dev server this app started is running for the project, so the
-   *  toolbar can offer to stop it without hunting for the process. */
-  const [serverRunning, setServerRunning] = useState(false);
+  /** Whether the address answers at all — a server the app cannot stop still
+   *  serves the preview, and saying "not running" would be wrong. */
+  const [serverServing, setServerServing] = useState(false);
   const [stopping, setStopping] = useState(false);
   /** The frame area, measured so a narrow pane can be scaled down to fit. */
   const frameArea = useRef<HTMLDivElement>(null);
@@ -153,13 +154,14 @@ export function CanvasPanel() {
   // terminal is not ours to kill, and its absence here says so.
   const refreshServerState = useCallback(async () => {
     if (projectId === null) {
-      setServerRunning(false);
+      setServerServing(false);
       return;
     }
     try {
-      setServerRunning((await ipc.projectStartPlan(projectId)).running);
+      const plan = await ipc.projectStartPlan(projectId);
+      setServerServing(plan.serving);
     } catch {
-      setServerRunning(false);
+      setServerServing(false);
     }
   }, [projectId]);
 
@@ -219,63 +221,59 @@ export function CanvasPanel() {
           </p>
         </div>
 
+        {/*
+          The app's own Tooltip, not the native `title` attribute. A native
+          tooltip is drawn by the platform and cannot be styled, so it stayed
+          dark on a light theme — `color-scheme` is set both ways and
+          WebKitGTK ignores it here. Anything the user sees has to come from a
+          surface this app paints.
+        */}
         <div className="ml-auto flex items-center gap-0.5">
-          {serverRunning && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="text-muted-foreground size-7"
-              onClick={() => void stopServer()}
+          {/*
+            Shown whenever the address is answering, not only when this run of
+            the app started the server. The app's process table is in memory and
+            is lost on restart, so a server it launched earlier became
+            unstoppable and the button disappeared — which read as the control
+            having been taken away. `stop_project` now finds the owner from the
+            port, so there is one state here rather than two.
+          */}
+          {serverServing && (
+            <IconButton
+              icon={Square}
+              iconClassName="size-3.5"
+              // Enabled whenever something is serving, whether this window
+              // started it or not: the owning process is found from the port,
+              // so a server left from before a restart is stoppable too.
+              label={stopping ? "Stopping…" : "Stop the app"}
               disabled={stopping}
-              aria-label="Stop the app"
-              title={stopping ? "Stopping…" : "Stop the app"}
-            >
-              <Square className="size-3.5" />
-            </Button>
+              onClick={() => void stopServer()}
+            />
           )}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7"
-            onClick={reload}
+          <IconButton
+            icon={RotateCw}
+            iconClassName="size-3.5"
+            label="Reload preview"
             // Enabled whenever there is an address to try. Disabling it while
             // nothing answers removed the one control that re-checks, which is
             // exactly what a user reaches for after starting the server.
             disabled={!valid}
-            aria-label="Reload preview"
-            title="Reload preview"
-          >
-            <RotateCw className="size-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7"
-            onClick={() => void ipc.openAppUrl(url)}
+            onClick={reload}
+          />
+          <IconButton
+            icon={ExternalLink}
             // Also gated on something answering, not just on the address being
             // a well-formed one. A valid URL with a stopped server sends the
             // browser to a connection-refused page, which reads as the app
             // being broken rather than as the server being off.
-            disabled={!valid || reachable !== true}
-            aria-label="Open in browser"
-            title={
+            label={
               reachable === true
                 ? "Open in browser"
                 : "Start the app to open it in a browser"
             }
-          >
-            <ExternalLink className="size-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7"
-            onClick={closeCanvas}
-            aria-label="Close preview"
-            title="Close preview"
-          >
-            <X className="size-3.5" />
-          </Button>
+            disabled={!valid || reachable !== true}
+            onClick={() => void ipc.openAppUrl(url)}
+          />
+          <IconButton icon={X} label="Close preview" onClick={closeCanvas} />
         </div>
       </div>
 
@@ -386,7 +384,7 @@ export function CanvasPanel() {
               />
             </div>
             {loading && (
-              <p className="text-muted-foreground bg-background/80 absolute top-2 left-1/2 -translate-x-1/2 rounded-md px-2 py-1 text-xs">
+              <p className="text-muted-foreground bg-card border-border border shadow-sm absolute top-2 left-1/2 -translate-x-1/2 rounded-md px-2 py-1 text-xs">
                 Loading preview…
               </p>
             )}

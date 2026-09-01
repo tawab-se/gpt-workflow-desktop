@@ -177,7 +177,8 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
     };
 
     if stage == Stage::Start {
-        if let Some(pid) = ctx.processes().kill_project_start(ctx.project.id) {
+        let killed = ctx.processes().kill_project_start(ctx.project.id);
+        if let Some(pid) = killed {
             logging::audit(
                 db,
                 Level::Info,
@@ -188,6 +189,33 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
                         .to_string(),
                 ),
             );
+        }
+
+        // A server this app did not start still holds the port.
+        //
+        // `kill_project_start` only knows about processes tracked by the
+        // current run of the app, so one left over from before a restart
+        // cannot be killed here — and spawning anyway put a second server
+        // behind the first, which then failed to bind or silently moved to
+        // another port while the preview watched the old one. Standing down is
+        // the honest outcome: the address is serving, which is what the stage
+        // exists to achieve.
+        if killed.is_none() && super::serving(ctx) {
+            let step = db
+                .with(|conn| runs::add_step(conn, ctx.run_id, attempt, stage, StepStatus::Skipped))
+                .map_err(|e| store_fail(stage, e))?;
+            db.with(|conn| {
+                runs::finish_step(
+                    conn,
+                    step,
+                    StepStatus::Skipped,
+                    0,
+                    Some("a server this app did not start is already serving this address"),
+                )
+            })
+            .map_err(|e| store_fail(stage, e))?;
+            emit_step(app, db, ctx.run_id, step);
+            return Ok(false);
         }
     }
 

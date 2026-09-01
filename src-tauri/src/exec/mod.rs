@@ -14,6 +14,7 @@ pub mod capture;
 pub mod detect_url;
 pub mod excerpt;
 pub mod kill;
+pub mod port_owner;
 pub mod spawn;
 
 use std::collections::HashMap;

@@ -31,6 +31,14 @@ pub struct StartPlan {
     pub command: Option<String>,
     /// Whether a start process for this project is already running.
     pub running: bool,
+    /// Whether the project's address is answering, whoever started it.
+    ///
+    /// Distinct from `running`, which is only true for a process this run of
+    /// the app launched. A server started before the app restarted, or from a
+    /// terminal, serves the preview perfectly well but cannot be stopped from
+    /// here — and reporting it as "not running" made the interface claim the
+    /// project was down while its page was on screen.
+    pub serving: bool,
 }
 
 /// What a start attempt came to.
@@ -92,9 +100,37 @@ pub fn project_start_plan(
         }
         (saved, _) => saved,
     };
+    let running = processes.has_start(project_id);
     Ok(StartPlan {
         command,
-        running: processes.has_start(project_id),
+        running,
+        // Skip the probe when the answer is already known: a tracked process is
+        // serving by definition, and this runs on every poll.
+        serving: running || address_answering(&db, project_id),
+    })
+}
+
+/// Whether the project's own address accepts a connection right now.
+///
+/// A TCP connect, bounded well under a second, and nothing is sent: the
+/// question is only whether something is listening. Used to tell "no server"
+/// apart from "a server this app cannot stop", which the process table alone
+/// cannot distinguish.
+fn address_answering(db: &Db, project_id: i64) -> bool {
+    let Ok(Some(project)) = db.with(|conn| projects::get(conn, project_id)) else {
+        return false;
+    };
+    let Some(url) = project.app_url.as_deref().map(str::trim) else {
+        return false;
+    };
+    let Some(address) = crate::ipc::open::listen_address(url) else {
+        return false;
+    };
+    let Ok(mut resolved) = std::net::ToSocketAddrs::to_socket_addrs(&address) else {
+        return false;
+    };
+    resolved.any(|socket| {
+        std::net::TcpStream::connect_timeout(&socket, std::time::Duration::from_millis(400)).is_ok()
     })
 }
 
@@ -183,24 +219,73 @@ pub async fn start_project(app: AppHandle, project_id: i64) -> Result<StartOutco
     })
 }
 
-/// Stop the project's running start process.
+/// Stop whatever is serving the project's address.
+///
+/// A tracked process is stopped directly. One this app did not start — left
+/// from before a restart, or launched in a terminal — is found from the port in
+/// the project's own app URL and stopped the same way.
+///
+/// That second case used to return `false`, which left the interface showing a
+/// disabled Stop button over a page that was plainly working. The owning
+/// process is discoverable, so refusing to look it up was not caution, just an
+/// unusable button.
+///
+/// The lookup is deliberately narrow: only a *listening* socket on the loopback
+/// port this project's URL names. That is the server rendering the preview, not
+/// an arbitrary process — and the port comes from the project's own settings
+/// rather than anything scanned or guessed.
 #[tauri::command]
 pub fn stop_project(
     project_id: i64,
     db: State<'_, Db>,
     processes: State<'_, Processes>,
 ) -> Result<bool, IpcError> {
-    let Some(pid) = processes.kill_project_start(project_id) else {
+    if let Some(pid) = processes.kill_project_start(project_id) {
+        crate::logging::audit(
+            &db,
+            crate::store::logs::Level::Info,
+            "exec",
+            "project stopped from the interface",
+            Some(&serde_json::json!({ "projectId": project_id, "pid": pid }).to_string()),
+        );
+        return Ok(true);
+    }
+
+    let Some(port) = project_port(&db, project_id) else {
         return Ok(false);
     };
+    let Some(pid) = crate::exec::port_owner::listening_on(port) else {
+        return Ok(false);
+    };
+    // Never the app itself: a project whose app URL happens to name this
+    // window's own dev-server port would otherwise shut the app down.
+    if pid == std::process::id() {
+        return Ok(false);
+    }
+    let stopped = crate::exec::kill::kill_tree(pid);
     crate::logging::audit(
         &db,
         crate::store::logs::Level::Info,
         "exec",
-        "project stopped from the interface",
-        Some(&serde_json::json!({ "projectId": project_id, "pid": pid }).to_string()),
+        "untracked server stopped from the interface",
+        Some(
+            &serde_json::json!({
+                "projectId": project_id,
+                "pid": pid,
+                "port": port,
+                "stopped": stopped,
+            })
+            .to_string(),
+        ),
     );
-    Ok(true)
+    Ok(stopped)
+}
+
+/// The loopback port the project's app URL names.
+fn project_port(db: &Db, project_id: i64) -> Option<u16> {
+    let project = db.with(|conn| projects::get(conn, project_id)).ok()??;
+    let url = project.app_url.as_deref().map(str::trim)?;
+    crate::projects::port::url_port(url)
 }
 
 /// How long to watch a starting server's output for the address it binds to.

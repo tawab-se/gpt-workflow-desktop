@@ -166,6 +166,22 @@ export function StartProjectButton({
     );
   }
 
+  // Serving already, so there is nothing to start — and stopping it is
+  // offered from the preview's own toolbar, which can reach a server this
+  // window did not start.
+  if (plan.serving) {
+    return (
+      <div className="flex flex-col items-center gap-1.5">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void stop()}>
+          <Square className="size-3.5" strokeWidth={1.5} />
+          {busy ? "Stopping…" : "Stop the app"}
+        </Button>
+        <p className="text-muted-foreground font-mono text-xs">{plan.command}</p>
+        {problem}
+      </div>
+    );
+  }
+
   if (confirming) {
     return (
       <div className="flex flex-col items-center gap-2">

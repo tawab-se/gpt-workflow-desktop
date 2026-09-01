@@ -501,7 +501,7 @@ const SERVING_PROBE: std::time::Duration = std::time::Duration::from_millis(400)
 /// forgotten, and the START stage would spawn a second one onto a port the
 /// first still holds. So a project that reports no tracked process is also
 /// asked over TCP, which is the fact that actually matters.
-fn serving(ctx: &RunContext) -> bool {
+pub(crate) fn serving(ctx: &RunContext) -> bool {
     if ctx.processes().has_start(ctx.project.id) {
         return true;
     }
