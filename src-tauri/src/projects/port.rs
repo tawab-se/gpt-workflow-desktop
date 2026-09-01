@@ -280,6 +280,27 @@ pub fn port_env_entries(
 ///
 /// One copy, shared by every path that launches a start command, so the
 /// preview's button and the run pipeline cannot disagree about the port.
+/// Keep a dev server from opening a browser of its own.
+///
+/// A project can ask its dev server to open a browser on startup — Vite's
+/// `server.open`, Create React App's default, `next dev --open`. That is right
+/// for someone running the command in a terminal and wrong here: this app has
+/// a preview pane, and the user pressed a button in it. Being thrown into a
+/// browser instead reads as the app doing something it was not asked to.
+///
+/// `BROWSER=none` is the convention every one of those tools honours, and it
+/// suppresses only the automatic open — the user's own "Open in browser"
+/// button goes through the OS opener and is unaffected.
+///
+/// A value already set in the project's own environment is left alone: someone
+/// who set `BROWSER` deliberately meant it.
+pub fn suppress_auto_open(env: &mut Vec<(String, String)>) {
+    if env.iter().any(|(key, _)| key == "BROWSER") {
+        return;
+    }
+    env.push(("BROWSER".to_owned(), "none".to_owned()));
+}
+
 pub fn apply_to_command(
     app_url: Option<&str>,
     root: &Path,
@@ -295,6 +316,24 @@ pub fn apply_to_command(
 
 #[cfg(test)]
 mod tests {
+
+    /// A dev server told to open a browser would throw the user out of the
+    /// preview they just pressed a button in. Verified against a real Vite
+    /// project: it honours `server.open` in config but respects this.
+    #[test]
+    fn a_dev_server_is_told_not_to_open_a_browser() {
+        let mut env = Vec::new();
+        suppress_auto_open(&mut env);
+        assert_eq!(env, vec![("BROWSER".to_owned(), "none".to_owned())]);
+    }
+
+    /// Someone who set `BROWSER` in the project's own environment meant it.
+    #[test]
+    fn a_browser_the_user_configured_is_left_alone() {
+        let mut env = vec![("BROWSER".to_owned(), "firefox".to_owned())];
+        suppress_auto_open(&mut env);
+        assert_eq!(env, vec![("BROWSER".to_owned(), "firefox".to_owned())]);
+    }
     use super::*;
 
     fn root() -> std::path::PathBuf {

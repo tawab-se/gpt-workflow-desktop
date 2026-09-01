@@ -136,6 +136,9 @@ pub async fn start_project(app: AppHandle, project_id: i64) -> Result<StartOutco
 
     let cwd = resolve_cwd(&project.root_path, &config.working_dir)?;
     let mut env = parse_env(&config.env_json);
+    // The preview is where this is going, so the dev server must not open a
+    // browser of its own.
+    crate::projects::port::suppress_auto_open(&mut env);
     // The app URL says where this project serves, so the command is told to
     // serve there. Without this, a port hardcoded in a package script wins and
     // the preview watches an address nothing is listening on.

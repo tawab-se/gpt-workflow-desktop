@@ -157,6 +157,11 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
         }
     };
     let mut env = parse_env(&config.env_json);
+    // START only, same as the port override: a run's server feeds the preview,
+    // so it must not open a browser of its own either.
+    if stage == Stage::Start {
+        crate::projects::port::suppress_auto_open(&mut env);
+    }
     // START only: the app URL says where this project serves, so the command
     // is told to serve there rather than wherever its own default lands.
     let command_text = if stage == Stage::Start {
