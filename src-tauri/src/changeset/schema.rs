@@ -63,9 +63,18 @@ impl WireEdit {
             content,
             blocks,
         } = self;
+        // Names the likely cause and the way out. `content` arrives null most
+        // often because a whole-file rewrite ran past what the model could
+        // write in one reply, and "requires content" alone reads as a schema
+        // complaint rather than the truncation it usually is.
         let missing = |field: &str, op: &str| {
+            let hint = if field == "content" {
+                " — if the file was too large to write in full, patch the                  sections that change instead"
+            } else {
+                ""
+            };
             ChangesetError::Parse(format!(
-                "edit for `{path}`: `{op}` requires `{field}`, which was null"
+                "edit for `{path}`: `{op}` requires `{field}`, which was null{hint}"
             ))
         };
         match op.as_str() {
@@ -247,6 +256,37 @@ pub fn json_schema() -> serde_json::Value {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    /// The recorded failure: a long redesign prompt on a smaller model. The
+    /// reply ran out of room mid-file, `content` arrived null, and the error
+    /// read as a schema complaint rather than the truncation it was.
+    #[test]
+    fn a_null_content_names_the_size_it_probably_was() {
+        let edit = WireEdit {
+            op: "replace".to_owned(),
+            path: "index.html".to_owned(),
+            content: None,
+            blocks: None,
+        };
+        let error = edit.into_edit().expect_err("must be refused");
+        let text = error.to_string();
+        assert!(text.contains("index.html"), "{text}");
+        assert!(text.contains("patch"), "names the way out: {text}");
+    }
+
+    #[test]
+    fn a_missing_patch_block_says_only_what_it_needs() {
+        // No size hint here: `blocks` being null is a shape mistake, not a
+        // truncation, and a wrong cause is worse than none.
+        let edit = WireEdit {
+            op: "patch".to_owned(),
+            path: "a.tsx".to_owned(),
+            content: None,
+            blocks: None,
+        };
+        let text = edit.into_edit().expect_err("refused").to_string();
+        assert!(!text.contains("patch the sections"), "{text}");
+    }
 
     /// The recorded failure: a smaller model emitted both `edits` and
     /// `draft_revision` on every attempt, because the schema requires all

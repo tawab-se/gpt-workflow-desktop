@@ -42,6 +42,15 @@ pub enum ModelError {
 
     #[error("the request base URL is invalid: {0}")]
     InvalidBaseUrl(String),
+
+    /// The provider stopped before finishing — usually the model's own output
+    /// ceiling, reached while writing a whole file. Named separately because
+    /// the remedy is the user's, not the model's: ask for the change in
+    /// smaller pieces, or use a model with more room.
+    #[error(
+        "the model ran out of room before it finished writing ({0}). Ask for the change in          smaller pieces — one section or one file at a time — or switch to a larger model."
+    )]
+    Truncated(String),
 }
 
 pub const MAX_PROVIDER_ERROR_CHARS: usize = 4_000;

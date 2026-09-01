@@ -1116,6 +1116,7 @@ pub fn model_error_parts(err: &ModelError) -> (String, String) {
         ModelError::MissingApiKey => ("missing_api_key".to_owned(), err.to_string()),
         ModelError::Provider(_) => ("provider_error".to_owned(), err.to_string()),
         ModelError::IncompleteStream => ("incomplete_stream".to_owned(), err.to_string()),
+        ModelError::Truncated(_) => ("output_truncated".to_owned(), err.to_string()),
         ModelError::Cancelled => ("cancelled".to_owned(), err.to_string()),
         ModelError::Budget { code, message } | ModelError::AgentLimit { code, message } => {
             (code.clone(), message.clone())

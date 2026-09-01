@@ -193,6 +193,19 @@ async fn consume(
                     completion.usage = parse_usage(resp.get("usage"));
                 }
             }
+            // The provider stopped the response before it finished — almost
+            // always because the output hit the model's own ceiling. Left
+            // unhandled it reads as a normal completion whose fields are
+            // simply absent, and a whole-file `replace` then arrives with a
+            // null `content`, which the changeset rejects with a message
+            // about a missing field rather than the truncation that caused it.
+            "response.incomplete" => {
+                let reason = value
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the response was cut short");
+                return Err(ModelError::Truncated(reason.to_owned()));
+            }
             "response.failed" | "error" => {
                 let message = value
                     .pointer("/response/error/message")
@@ -348,6 +361,21 @@ fn is_public_http_url(url: &str) -> bool {
 mod cache_key_tests {
     use super::*;
     use serde_json::json;
+
+    /// A cut-off reply used to arrive as a normal completion with its fields
+    /// simply absent, so a whole-file rewrite surfaced as "requires content"
+    /// rather than as the truncation that caused it.
+    #[test]
+    fn a_truncated_response_is_named_as_one() {
+        let error = ModelError::Truncated("max_output_tokens".to_owned());
+        let text = error.to_string();
+        assert!(text.contains("ran out of room"), "{text}");
+        assert!(text.contains("smaller pieces"), "names the way out: {text}");
+        assert!(
+            text.contains("larger model"),
+            "and the other way out: {text}"
+        );
+    }
 
     /// Prefix caching is routing-dependent, so a request without a key can be
     /// answered by a backend that holds no prefix — every round then rewrites

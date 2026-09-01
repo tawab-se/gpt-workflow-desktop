@@ -1406,7 +1406,9 @@ fn recovery_hint(code: &str) -> &'static str {
             "Confirm the project-relative path with list_project_files, then retry."
         }
         "run_not_found" => "Omit run_id to read the latest run, or check available runs.",
-        "invalid_arguments" => "Re-read the tool's parameter schema and send corrected arguments.",
+        "invalid_arguments" => {
+            "Re-read the tool's parameter schema and send corrected arguments. If a whole-file rewrite came back with no contents, it was too large to write in one reply — patch the sections that change instead."
+        }
         "range_required" => "The file is large; request a bounded inclusive line range.",
         "invalid_regex" => "Correct or simplify the regular expression, then retry once.",
         "stale_source" => "Re-read the affected path and rebuild the proposal from the latest revision.",
@@ -2393,6 +2395,7 @@ fn audit_round_failed(
         ModelError::Parse(_) => "parse_error",
         ModelError::InvalidBaseUrl(_) => "invalid_base_url",
         ModelError::IncompleteStream => "incomplete_stream",
+        ModelError::Truncated(_) => "output_truncated",
         ModelError::Cancelled => "cancelled",
         ModelError::Budget { code, .. } | ModelError::AgentLimit { code, .. } => code,
         ModelError::Persistence(_) => "persistence_error",
