@@ -35,6 +35,15 @@ interface ChangesetState {
   diff: ChangesetDiff | null;
   diffLoading: boolean;
   diffError: string | null;
+  /**
+   * Changesets whose Apply button this window pressed.
+   *
+   * A run can also finish for reasons the user did not just ask for — a repair
+   * applying on its own, or a pipeline resuming — and pulling the preview open
+   * then would move the interface out from under them. Only an apply they
+   * initiated earns the switch. Not persisted: it describes one interaction.
+   */
+  wasAppliedHere: Set<number>;
 
   load: (id: number) => Promise<void>;
   /** Loads the diff and shows the Diff tab. */
@@ -93,6 +102,21 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
     }));
     void get().load(changesetId);
     if (get().activeDiffId === changesetId) void loadDiff(changesetId);
+
+    // Applying a change is a request to see it, so the preview opens once the
+    // run finishes — the files are written by then, and a running dev server
+    // has had its chance to reload. Reviewing the diff was the step before;
+    // leaving it on screen afterwards shows the change the user just accepted
+    // rather than its result.
+    //
+    // Only on success: a failed run leaves the pipeline's own error on screen,
+    // which is what the user needs to read. And the preview is only opened,
+    // never started — a project whose server is down shows its Start button,
+    // because starting a process on the machine is the user's decision.
+    if (status === "succeeded" && get().wasAppliedHere.has(changesetId)) {
+      useLayoutStore.getState().openCanvas();
+    }
+    get().wasAppliedHere.delete(changesetId);
   });
 
   return {
@@ -106,6 +130,7 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
     diff: null,
     diffLoading: false,
     diffError: null,
+    wasAppliedHere: new Set<number>(),
 
     load: async (id) => {
       set((s) => ({ loading: { ...s.loading, [id]: true }, errors: without(s.errors, id) }));
@@ -154,10 +179,12 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
         pendingActions: { ...s.pendingActions, [id]: "apply" },
       }));
       try {
+        get().wasAppliedHere.add(id);
         await ipc.applyChangeset(id);
         set((s) => ({ pendingActions: without(s.pendingActions, id) }));
         return true;
       } catch (e) {
+        get().wasAppliedHere.delete(id);
         set((s) => ({
           errors: { ...s.errors, [id]: ipc.describeError(e) },
           pendingActions: without(s.pendingActions, id),
@@ -198,6 +225,7 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
         diff: null,
         diffLoading: false,
         diffError: null,
+        wasAppliedHere: new Set<number>(),
       }),
   };
 });

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Check, FileDiff, Loader2, Undo2, X } from "lucide-react";
+import { Check, FileDiff, Loader2, RotateCcw, Undo2, X } from "lucide-react";
 
-import { RevertDialog } from "@/components/runs/RevertDialog";
+import { ConfirmDeleteDialog } from "@/components/layout/ConfirmDeleteDialog";
 import { StageTracker } from "@/components/runs/StageTracker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,8 @@ import * as ipc from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChangesetStore } from "@/store/useChangesetStore";
 import { useActiveProject } from "@/store/useProjectStore";
-import { canRevert, checkpointLabel } from "@/store/useRunStore";
+import { checkpointLabel } from "@/store/useRunStore";
+import { useTimelineStore } from "@/store/useTimelineStore";
 
 /**
  * The proposed-changeset card inside the transcript (AGENTS.md section 20;
@@ -37,6 +38,7 @@ const STATUS_META: Record<
   superseded: { label: "Superseded", badge: "default" },
   invalid: { label: "Invalid", badge: "destructive" },
   reverted: { label: "Reverted", badge: "default" },
+  reapplied: { label: "Re-applied", badge: "success" },
 };
 
 /** Same letters and colours as the Diff tab's file list. */
@@ -83,8 +85,30 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
   const viewDiff = useChangesetStore((s) => s.viewDiff);
   const apply = useChangesetStore((s) => s.apply);
   const reject = useChangesetStore((s) => s.reject);
-  const [revertOpen, setRevertOpen] = useState(false);
   const [missingDeps, setMissingDeps] = useState<ipc.MissingDependency[]>([]);
+  const [undoOpen, setUndoOpen] = useState(false);
+
+  // This card's place on the project's timeline, and what may be done to it.
+  // Read from the timeline rather than the run, because a run knows only its
+  // own checkpoint while the timeline knows where the project actually sits.
+  const timelineEntry = useTimelineStore((s) =>
+    s.entries.find((entry) => entry.changesetId === changesetId),
+  );
+  const timelineBusy = useTimelineStore((s) => s.pending !== null);
+  const revertTo = useTimelineStore((s) => s.revertTo);
+  const reapply = useTimelineStore((s) => s.reapply);
+  const timelinePosition = timelineEntry?.position ?? null;
+  const canReapplyThis = timelineEntry?.canReapply ?? false;
+  const laterActive = useTimelineStore((s) =>
+    timelinePosition === null
+      ? 0
+      : s.entries.filter((entry) => entry.active && entry.position > timelinePosition).length,
+  );
+  const undoDescription =
+    laterActive === 0
+      ? "The files this change wrote go back to how they were. You can re-apply it afterwards."
+      : `This change and the ${laterActive} after it are undone, oldest kept intact. ` +
+        "They can be re-applied one at a time afterwards, in order.";
 
   useEffect(() => {
     if (!view && !loading) void load(changesetId);
@@ -307,15 +331,37 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
             >
               {outcomeLine(changeset.status, files.length, view.run, runOutcome?.message)}
             </p>
-            {view.run && canRevert(view.run, view.run.checkpointPassed) && (
+            {/*
+              Undoing goes through the timeline, not the run's own checkpoint.
+              The old path reset to the checkpoint of one run, which silently
+              discarded every later change when used on anything but the most
+              recent — the timeline walks each change back through its recorded
+              bodies instead, and what it undoes can be re-applied afterwards.
+
+              Reverting *this* change means returning to the position before
+              it, which is why the target is one less than its own.
+            */}
+            {timelineEntry?.canUndoThis && timelinePosition !== null && (
               <Button
                 size="sm"
                 variant="ghost"
                 className="text-destructive hover:text-destructive shrink-0"
-                onClick={() => setRevertOpen(true)}
+                onClick={() => setUndoOpen(true)}
               >
                 <Undo2 className="size-4" strokeWidth={1.5} />
-                Revert to checkpoint
+                Undo this change
+              </Button>
+            )}
+            {canReapplyThis && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0"
+                disabled={timelineBusy}
+                onClick={() => void reapply(changeset.id, timelinePosition ?? 0)}
+              >
+                <RotateCcw className="size-4" strokeWidth={1.5} />
+                {timelineBusy ? "Re-applying…" : "Re-apply"}
               </Button>
             )}
             {changeset.status !== "invalid" && (
@@ -332,7 +378,24 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
           </div>
         )}
 
-        <RevertDialog run={revertOpen ? (view.run ?? null) : null} onOpenChange={setRevertOpen} />
+        {/*
+          Undoing overwrites files, so it asks first. The count comes from the
+          timeline: undoing an older change necessarily undoes everything after
+          it, and saying how many is the difference between an informed
+          confirmation and a surprise.
+        */}
+        <ConfirmDeleteDialog
+          open={undoOpen}
+          title="Undo this change?"
+          description={undoDescription}
+          confirmLabel="Undo"
+          busy={timelineBusy}
+          onCancel={() => setUndoOpen(false)}
+          onConfirm={() => {
+            setUndoOpen(false);
+            if (timelinePosition !== null) void revertTo(timelinePosition - 1);
+          }}
+        />
 
         {error && <p className="text-destructive mt-2 text-ui">{error}</p>}
       </div>
