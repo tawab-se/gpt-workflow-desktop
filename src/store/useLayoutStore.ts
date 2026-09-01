@@ -45,7 +45,7 @@ export function isAvailablePanelTab(value: string): value is PanelTab {
 }
 
 /** App Settings window sections (UX change U1). */
-export const APP_SETTINGS_SECTIONS = ["provider", "limits", "usage", "about"] as const;
+export const APP_SETTINGS_SECTIONS = ["provider", "limits", "usage", "shortcuts", "about"] as const;
 export type AppSettingsSection = (typeof APP_SETTINGS_SECTIONS)[number];
 
 /** Project Settings window sections (UX change U1). */

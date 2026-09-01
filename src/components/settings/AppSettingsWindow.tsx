@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, Gauge, Info, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { ChevronRight, Gauge, Info, Keyboard, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
 
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
+import { ShortcutsTab } from "@/components/settings/ShortcutsTab";
 import { UsageTab } from "@/components/usage/UsageTab";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,6 +41,7 @@ const SECTIONS: ShellSection<AppSettingsSection>[] = [
   { key: "provider", label: "AI Provider", icon: KeyRound, hint: "Provider, key, and model" },
   { key: "limits", label: "Safety & budgets", icon: SlidersHorizontal, hint: "Spend and repair limits" },
   { key: "usage", label: "Usage", icon: Gauge, hint: "What this app has spent" },
+  { key: "shortcuts", label: "Shortcuts", icon: Keyboard, hint: "Every keyboard shortcut" },
   { key: "about", label: "About", icon: Info, hint: "Version and diagnostics" },
 ];
 
@@ -502,6 +504,15 @@ export function AppSettingsWindow() {
           description="What this app has spent. One key pays for every project, so these cover all of them — but only the calls made from this app."
         >
           <UsageTab variant="settings" />
+        </SettingsGroup>
+      )}
+
+      {active === "shortcuts" && (
+        <SettingsGroup
+          title="Keyboard shortcuts"
+          description="Read from the same table the app uses, so this list is always what the keys actually do."
+        >
+          <ShortcutsTab />
         </SettingsGroup>
       )}
 
