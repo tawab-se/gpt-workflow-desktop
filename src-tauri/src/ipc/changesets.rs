@@ -214,6 +214,40 @@ pub fn revert_run(app: AppHandle, id: i64) -> Result<Run, IpcError> {
     Ok(runner::revert_run(&app, id)?)
 }
 
+/// The project's timeline: every applied change, in order, with what the user
+/// may do to each.
+#[tauri::command]
+pub fn project_timeline(
+    db: State<'_, Db>,
+    project_id: i64,
+) -> Result<Vec<crate::runner::timeline::TimelineEntry>, IpcError> {
+    crate::runner::timeline::timeline(&db, project_id)
+        .map_err(|error| IpcError::InvalidInput(error.to_string()))
+}
+
+/// Undo every change after `position`. Reverting may jump to any position.
+#[tauri::command]
+pub fn revert_to_position(
+    app: AppHandle,
+    project_id: i64,
+    position: i64,
+) -> Result<Vec<crate::runner::timeline::TimelineEntry>, IpcError> {
+    Ok(runner::revert_to_position(&app, project_id, position)?)
+}
+
+/// Write back the next reverted change. Only the next one is accepted — the
+/// backend refuses a skip rather than trusting the interface to prevent it,
+/// because replaying a change onto a tree it never saw would write a state the
+/// project never had.
+#[tauri::command]
+pub fn reapply_changeset(
+    app: AppHandle,
+    project_id: i64,
+    changeset_id: i64,
+) -> Result<Vec<crate::runner::timeline::TimelineEntry>, IpcError> {
+    Ok(runner::reapply_changeset(&app, project_id, changeset_id)?)
+}
+
 /// The Runs tab's list (Phase 4 D7) — one command beyond section 19.
 #[tauri::command]
 pub fn list_runs(db: State<'_, Db>, project_id: i64) -> Result<Vec<RunListItem>, IpcError> {

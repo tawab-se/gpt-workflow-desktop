@@ -29,6 +29,7 @@ const STATUS_BADGE: Record<ChangesetStatus, "accent" | "success" | "default" | "
   superseded: "default",
   invalid: "destructive",
   reverted: "default",
+  reapplied: "success",
 };
 
 interface DirGroup {

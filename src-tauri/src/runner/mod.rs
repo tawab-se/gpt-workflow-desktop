@@ -12,6 +12,7 @@ pub mod guards;
 pub mod pipeline;
 pub mod repair;
 pub mod stages;
+pub mod timeline;
 pub mod turn;
 
 use std::collections::{HashMap, HashSet};
@@ -124,6 +125,11 @@ pub enum RunnerError {
     #[error("run {0} has already been reverted")]
     AlreadyReverted(i64),
 
+    /// A timeline move refused or failed. The message is the timeline's own,
+    /// which already says what the user has to do about it.
+    #[error("{0}")]
+    Timeline(String),
+
     #[error("run {0} is not paused on this proposal")]
     NotPaused(i64),
 
@@ -150,6 +156,7 @@ impl RunnerError {
             RunnerError::RunInProgress => "run_in_progress",
             RunnerError::Platform(_) => "platform_error",
             RunnerError::Revert(_) => "revert_failed",
+            RunnerError::Timeline(_) => "timeline_refused",
         }
     }
 }
@@ -680,6 +687,126 @@ pub fn revert_run(app: &AppHandle, run_id: i64) -> Result<Run, RunnerError> {
     emit_state(app, run_id, run.changeset_id, "reverted");
     db.with(|conn| runs::get(conn, run_id))?
         .ok_or(RunnerError::RunNotFound(run_id))
+}
+
+/// Move a project along its timeline, in either direction.
+///
+/// The counterpart to `revert_run` for the timeline: it owns the per-project
+/// claim, performs the move, and puts the dev server back the way the old
+/// revert does. The claim is held for the whole move rather than per changeset,
+/// because reverting twelve positions is one operation as far as the project is
+/// concerned — a run starting halfway through would apply to a tree that is
+/// still being walked.
+fn move_timeline<F>(
+    app: &AppHandle,
+    project_id: i64,
+    describe: &str,
+    move_files: F,
+) -> Result<Vec<timeline::TimelineEntry>, RunnerError>
+where
+    F: FnOnce(&Db, &Path) -> Result<Vec<String>, timeline::TimelineError>,
+{
+    let db = app.state::<Db>();
+    let project = db
+        .with(|conn| projects::get(conn, project_id))?
+        .ok_or(RunnerError::ProjectNotFound(project_id))?;
+
+    let active = app.state::<ActiveRuns>();
+    if !active.try_claim(project.id) {
+        return Err(RunnerError::RunInProgress);
+    }
+
+    let root = std::path::PathBuf::from(&project.root_path);
+
+    // A server that can hot-reload what changed is left running, exactly as on
+    // revert; one facing a config change is stopped and started again. Decided
+    // before the move, because afterwards the paths are already written.
+    let serving = app.state::<Processes>().has_start(project.id);
+
+    let outcome = move_files(&db, &root);
+
+    let (touched, error) = match outcome {
+        Ok(touched) => (touched, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+
+    let restart_needed = serving && touched.iter().any(|path| needs_restart(path));
+    if restart_needed {
+        app.state::<Processes>().kill_project_start(project.id);
+    }
+
+    active.release(project.id);
+
+    if let Some(error) = error {
+        logging::audit(
+            &db,
+            Level::Warn,
+            "runner",
+            "timeline move failed",
+            Some(
+                &serde_json::json!({
+                    "projectId": project.id,
+                    "operation": describe,
+                    "error": error.to_string(),
+                })
+                .to_string(),
+            ),
+        );
+        return Err(RunnerError::Timeline(error.to_string()));
+    }
+
+    logging::audit(
+        &db,
+        Level::Info,
+        "runner",
+        "timeline moved",
+        Some(
+            &serde_json::json!({
+                "projectId": project.id,
+                "operation": describe,
+                "files": touched.len(),
+                "restarted": restart_needed,
+            })
+            .to_string(),
+        ),
+    );
+
+    if restart_needed {
+        restart_start_command(app, &db, &project);
+    }
+
+    // The interface reads the whole timeline back rather than patching one
+    // entry: a move changes the state of every position after it, and which
+    // one is re-appliable next.
+    let entries = timeline::timeline(&db, project.id)
+        .map_err(|error| RunnerError::Timeline(error.to_string()))?;
+    let _ = app.emit(
+        "project:timeline",
+        &serde_json::json!({ "projectId": project.id }),
+    );
+    Ok(entries)
+}
+
+/// Undo every change after `position`.
+pub fn revert_to_position(
+    app: &AppHandle,
+    project_id: i64,
+    position: i64,
+) -> Result<Vec<timeline::TimelineEntry>, RunnerError> {
+    move_timeline(app, project_id, "revert_to", |db, root| {
+        timeline::revert_to(db, root, project_id, position)
+    })
+}
+
+/// Write back the next reverted change, and only that one.
+pub fn reapply_changeset(
+    app: &AppHandle,
+    project_id: i64,
+    changeset_id: i64,
+) -> Result<Vec<timeline::TimelineEntry>, RunnerError> {
+    move_timeline(app, project_id, "reapply", |db, root| {
+        timeline::reapply_next(db, root, project_id, changeset_id)
+    })
 }
 
 fn do_revert(app: &AppHandle, db: &Db, run: &Run, project: &Project) -> Result<(), RunnerError> {
@@ -1243,6 +1370,19 @@ fn apply_validated(
     }
     match changeset::apply::apply(&validation) {
         Ok(applied) => {
+            // The bodies this write actually produced, recorded against the
+            // tree it was written onto. A proposal's stored bodies described
+            // the tree when it was proposed; the timeline needs what happened.
+            for (row, outcome) in edits.iter().zip(validation.edits.iter()) {
+                db.with(|conn| {
+                    cs_store::set_edit_bodies(
+                        conn,
+                        row.id,
+                        Some(outcome.old_text.as_str()),
+                        outcome.new_text.as_deref(),
+                    )
+                })?;
+            }
             db.with(|conn| cs_store::mark_applied(conn, changeset.id))?;
             Ok(applied)
         }

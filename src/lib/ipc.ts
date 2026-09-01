@@ -929,6 +929,7 @@ export const CHANGESET_STATUSES = [
   "superseded",
   "invalid",
   "reverted",
+  "reapplied",
 ] as const;
 export type ChangesetStatus = (typeof CHANGESET_STATUSES)[number];
 
@@ -1074,6 +1075,63 @@ export async function changesetMissingDependencies(
   id: number,
 ): Promise<MissingDependency[]> {
   return invoke<MissingDependency[]>("changeset_missing_dependencies", { id });
+}
+
+/** Mirrors `runner/timeline.rs::TimelineEntry`. */
+export interface TimelineEntry {
+  changesetId: number;
+  /** Position on the project's timeline, counting applied changes from 1. */
+  position: number;
+  summary: string;
+  appliedAt: string | null;
+  /** Whether this change is part of the project's current state. */
+  active: boolean;
+  /** Whether this is the one change that may be re-applied next. */
+  canReapply: boolean;
+  /** Whether this change can be undone, returning to the position before it. */
+  canUndoThis: boolean;
+  /** Whether this change can be kept while everything after it is undone. */
+  canRevertTo: boolean;
+  /** Why re-apply is unavailable, when the reason is worth showing. */
+  blockedReason: string | null;
+}
+
+/** Every applied change for this project, oldest position first. */
+export async function projectTimeline(projectId: number): Promise<TimelineEntry[]> {
+  return invoke<TimelineEntry[]>("project_timeline", { projectId });
+}
+
+/**
+ * Undo every change after `position`. Reverting may jump to any position.
+ * Returns the timeline as it now stands.
+ */
+export async function revertToPosition(
+  projectId: number,
+  position: number,
+): Promise<TimelineEntry[]> {
+  return invoke<TimelineEntry[]>("revert_to_position", { projectId, position });
+}
+
+/**
+ * Write the next reverted change back. Only the next one is accepted; the
+ * backend refuses a skip rather than relying on the interface to prevent it.
+ */
+export async function reapplyChangeset(
+  projectId: number,
+  changesetId: number,
+): Promise<TimelineEntry[]> {
+  return invoke<TimelineEntry[]>("reapply_changeset", { projectId, changesetId });
+}
+
+/** The project's timeline moved, so anything showing it should re-read. */
+export interface TimelineEvent {
+  projectId: number;
+}
+
+export function onTimelineMoved(
+  handler: (event: TimelineEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TimelineEvent>("project:timeline", (e) => handler(e.payload));
 }
 
 export async function rejectChangeset(id: number): Promise<void> {

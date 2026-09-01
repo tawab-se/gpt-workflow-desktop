@@ -1,9 +1,10 @@
-import { Activity, FileCode2, Gauge, History, Maximize2, Minimize2, ScrollText, X } from "lucide-react";
+import { Activity, Clock, FileCode2, Gauge, History, Maximize2, Minimize2, ScrollText, X } from "lucide-react";
 
 import { ActivityPanel } from "@/components/chat/ActivityPanel";
 import { DiffPanel } from "@/components/diff/DiffPanel";
 import { LogsTab } from "@/components/logs/LogsTab";
 import { RunsTab } from "@/components/runs/RunsTab";
+import { TimelinePanel } from "@/components/timeline/TimelinePanel";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -15,6 +16,7 @@ import {
 const TAB_META = {
   activity: { label: "Activity", icon: Activity },
   diff: { label: "Review diff", icon: FileCode2 },
+  history: { label: "History", icon: Clock },
   // Kept because `PanelTab` still carries `usage` for a setting saved before
   // it moved to the settings window. No tab renders it.
   usage: { label: "Usage", icon: Gauge },
@@ -82,6 +84,9 @@ export function SidePanel() {
       </TabsContent>
       <TabsContent value="diff">
         <DiffPanel />
+      </TabsContent>
+      <TabsContent value="history">
+        <TimelinePanel />
       </TabsContent>
       {import.meta.env.DEV && (
         <TabsContent value="runs">

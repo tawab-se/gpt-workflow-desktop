@@ -83,6 +83,22 @@ pub fn run() {
                 }
             }
 
+            // The timeline keeps both file bodies per edit so a change can be
+            // walked either way. Once new work is applied over a reverted
+            // change it can never be re-applied, so those bodies are dead
+            // weight — cleared here rather than growing without bound.
+            if let Ok(cleared) = db.with(store::changesets::prune_unreachable_bodies) {
+                if cleared > 0 {
+                    logging::audit(
+                        &db,
+                        Level::Info,
+                        "app",
+                        "unreachable timeline bodies cleared",
+                        Some(&serde_json::json!({ "edits": cleared }).to_string()),
+                    );
+                }
+            }
+
             // Section 17: the price table, data not code.
             let prices = cost::PriceTable::load(&handle);
             logging::audit(
@@ -198,6 +214,9 @@ pub fn run() {
             ipc::changesets::apply_changeset,
             ipc::changesets::get_run,
             ipc::changesets::revert_run,
+            ipc::changesets::project_timeline,
+            ipc::changesets::revert_to_position,
+            ipc::changesets::reapply_changeset,
             ipc::changesets::list_runs,
             ipc::changesets::cancel_run,
             ipc::open::open_path,

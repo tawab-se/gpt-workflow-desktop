@@ -9,6 +9,7 @@ import { useChatStore } from "@/store/useChatStore";
 import { useContextStore } from "@/store/useContextStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { useRunStore } from "@/store/useRunStore";
+import { useTimelineStore } from "@/store/useTimelineStore";
 
 export type { Project };
 
@@ -112,6 +113,14 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         : [];
 
       useChatStore.getState().resetForProject(activeProjectId);
+      // On a cold start too, not only on a switch: a changeset card reads its
+      // timeline position from here, so without this the cards would show no
+      // undo control until the user changed project.
+      if (activeProjectId !== null) {
+        void useTimelineStore.getState().load(activeProjectId);
+      } else {
+        useTimelineStore.getState().clear();
+      }
       useContextStore.getState().clear();
       useChangesetStore.getState().clear();
       useRunStore.getState().clear();
@@ -322,6 +331,8 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     if (leaving !== null) void ipc.stopProject(leaving).catch(() => {});
     set({ activeProjectId: id, commands: [], workspaceSwitching: id !== null, error: null });
     useChatStore.getState().resetForProject(id);
+    if (id !== null) void useTimelineStore.getState().load(id);
+    else useTimelineStore.getState().clear();
     useContextStore.getState().clear();
     useChangesetStore.getState().clear();
     useRunStore.getState().clear();

@@ -137,7 +137,7 @@ export function RunsTab() {
         ) : (
           <ScrollArea className="h-full">
             <ul className="divide-border divide-y">
-              {runs.map(({ run, changesetSummary, checkpointPassed, steps }) => (
+              {runs.map(({ run, changesetSummary, checkpointPassed, steps }, runIndex) => (
                 <li key={run.id} className="space-y-1.5 px-3 py-2.5">
                   <button type="button" className="w-full space-y-1.5 text-left" aria-expanded={selectedRunId === run.id} onClick={() => selectRun(selectedRunId === run.id ? null : run.id)}>
                   <div className="flex items-center gap-2">
@@ -167,7 +167,7 @@ export function RunsTab() {
                     <span className="ml-auto">
                       {run.revertedAt ? (
                         <span>reverted {run.revertedAt}</span>
-                      ) : canRevert(run, checkpointPassed) ? (
+                      ) : canRevert(run, checkpointPassed, runIndex === 0) ? (
                         <Button
                           size="sm"
                           variant="ghost"

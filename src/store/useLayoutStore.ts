@@ -20,7 +20,7 @@ import { useAppStore } from "@/store/useAppStore";
  */
 
 /** Persistable inspector destinations, including development-only diagnostics. */
-export const PANEL_TABS = ["activity", "diff", "usage", "runs", "logs"] as const;
+export const PANEL_TABS = ["activity", "diff", "history", "usage", "runs", "logs"] as const;
 export type PanelTab = (typeof PANEL_TABS)[number];
 
 /**
@@ -33,8 +33,8 @@ export type PanelTab = (typeof PANEL_TABS)[number];
  * name it, and rejecting that would refuse the whole layout.
  */
 export const AVAILABLE_PANEL_TABS: readonly PanelTab[] = import.meta.env.DEV
-  ? ["activity", "diff", "runs", "logs"]
-  : ["activity", "diff"];
+  ? ["activity", "diff", "history", "runs", "logs"]
+  : ["activity", "diff", "history"];
 
 export function isPanelTab(value: string): value is PanelTab {
   return (PANEL_TABS as readonly string[]).includes(value);
@@ -90,6 +90,8 @@ interface LayoutState {
   /** Select a tool and guarantee that the inspector is visible. */
   openInspector: (tab: PanelTab) => void;
   setWidths: (railWidth: number, panelWidth: number) => void;
+  /** Show the preview, whatever state it is in. */
+  openCanvas: () => void;
   toggleCanvas: () => void;
   closeCanvas: () => void;
   setCanvasWidth: (width: number) => void;
@@ -207,26 +209,30 @@ export const useLayoutStore = create<LayoutState>()((set, get) => {
       update({ railWidth, panelWidth });
     },
 
-    toggleCanvas: () => {
-      const canvasOpen = !get().canvasOpen;
+    openCanvas: () => {
+      if (get().canvasOpen) return;
       // The window's 900 px minimum cannot hold the rail, chat, inspector and
       // canvas at once. Opening the canvas closes the inspector so the chat
-      // keeps its width; closing it leaves the inspector as the user left it.
+      // keeps its width, and collapses the rail for the same reason.
       //
-      // The rail goes the same way, and comes back: the preview needs the
+      // The rail comes back when the preview closes: the preview needs the
       // width more than the project list does while a page is being watched,
       // but a rail the preview collapsed is not a preference the user
-      // expressed, so closing the preview restores it. `railCollapsed` is
-      // persisted, hence the transient flag recording who collapsed it —
-      // without it, opening the preview once would quietly rewrite the
-      // user's saved layout.
-      if (canvasOpen) {
-        const collapsedByCanvas = !get().railCollapsed;
-        set({ inspectorExpanded: false, railCollapsedByCanvas: collapsedByCanvas });
-        update({ canvasOpen, panelOpen: false, railCollapsed: true });
+      // expressed. `railCollapsed` is persisted, hence the transient flag
+      // recording who collapsed it — without it, opening the preview once
+      // would quietly rewrite the user's saved layout.
+      const collapsedByCanvas = !get().railCollapsed;
+      set({ inspectorExpanded: false, railCollapsedByCanvas: collapsedByCanvas });
+      update({ canvasOpen: true, panelOpen: false, railCollapsed: true });
+    },
+
+    toggleCanvas: () => {
+      if (!get().canvasOpen) {
+        get().openCanvas();
         return;
       }
-      update({ canvasOpen, ...railAfterCanvas(get) });
+      // Closing leaves the inspector as the user left it.
+      update({ canvasOpen: false, ...railAfterCanvas(get) });
       set({ railCollapsedByCanvas: false });
     },
     closeCanvas: () => {

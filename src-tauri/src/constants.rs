@@ -79,7 +79,7 @@ pub const CANVAS_WIDTH_MAX: i64 = 1300;
 
 /// The side panel tabs of section 20, in order. Also the accepted values of
 /// the persisted `ui_panel_tab` setting.
-pub const PANEL_TABS: [&str; 5] = ["activity", "diff", "usage", "runs", "logs"];
+pub const PANEL_TABS: [&str; 6] = ["activity", "diff", "history", "usage", "runs", "logs"];
 
 /// Ceiling on how many activity-log rows one `get_logs` call may return.
 /// Section 13's spirit: never hand the UI an unbounded result set.

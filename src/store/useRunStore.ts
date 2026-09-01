@@ -22,9 +22,29 @@ export const OUTPUT_TAIL_LINES = 200;
  * Phase 4 D4: Revert is offered on a terminal run that made a checkpoint
  * and has not been reverted. A run that failed at checkpoint has nothing to
  * revert to; a `running` run must finish first.
+ *
+ * `isLatest` is the fourth condition, and its absence was a real fault. This
+ * path reverts by resetting to the run's own checkpoint, which for a Git
+ * project is `reset --hard`: doing that to an older run discards every later
+ * run's work with no warning, and for a snapshot project restores only the
+ * files that one run touched, leaving the rest at their newest state. Neither
+ * is what "revert this change" means to someone looking at an old entry.
+ *
+ * Reverting to an arbitrary earlier point is what the timeline is for — it
+ * walks each change back through its recorded bodies instead of resetting —
+ * so this guard keeps the old path to the one case it is correct for.
  */
-export function canRevert(run: Run, checkpointPassed: boolean): boolean {
-  return run.status !== "running" && run.revertedAt === null && checkpointPassed;
+export function canRevert(
+  run: Run,
+  checkpointPassed: boolean,
+  isLatest = true,
+): boolean {
+  return (
+    run.status !== "running" &&
+    run.revertedAt === null &&
+    checkpointPassed &&
+    isLatest
+  );
 }
 
 export function checkpointLabel(run: Run): string {
