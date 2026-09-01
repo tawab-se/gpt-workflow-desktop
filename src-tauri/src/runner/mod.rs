@@ -911,19 +911,48 @@ pub(crate) fn finish_run(ctx: &RunContext, status: RunStatus, message: String, c
             .to_string(),
         ),
     );
-    ctx.app
-        .emit(
-            "run:complete",
-            &serde_json::json!({
-                "runId": ctx.run_id,
-                "changesetId": changeset_id,
-                "status": status,
-                "message": message,
-            }),
-        )
-        .ok();
+    // Every changeset this run touched, not only the one it started from.
+    //
+    // A repair is its own changeset with its own id, and its card is the one
+    // showing the live stage — `repair_apply` emits `run:state` under the
+    // repair's id. Announcing completion under the original id alone left the
+    // repair card's spinner running forever: the run had finished and failed,
+    // while the interface still said "Applying…" with no way to tell the
+    // difference from work in progress.
+    let repairs = db
+        .with(|conn| cs_store::list_for_run(conn, ctx.run_id))
+        .map(|found| found.into_iter().map(|c| c.id).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for id in completed_changeset_ids(changeset_id, &repairs) {
+        ctx.app
+            .emit(
+                "run:complete",
+                &serde_json::json!({
+                    "runId": ctx.run_id,
+                    "changesetId": id,
+                    "status": status,
+                    "message": message,
+                }),
+            )
+            .ok();
+    }
 
     release(ctx);
+}
+
+/// Which changesets a finishing run must announce, the original first.
+///
+/// Separated from the emit so the rule can be tested: a repair carries its own
+/// changeset id and its own card, and missing one leaves that card spinning
+/// after the run has already stopped.
+fn completed_changeset_ids(original: i64, repairs: &[i64]) -> Vec<i64> {
+    let mut ids = vec![original];
+    for id in repairs {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    ids
 }
 
 /// Pause (E10): the task ends, the run stays `running`, the slot is freed.
@@ -1057,6 +1086,11 @@ pub(crate) fn initial_apply(
                 runs::finish_step(conn, step, StepStatus::Passed, elapsed(started), None)
             })?;
             log_edits(db, run_id, project.id, applied);
+            // The write may have introduced the manifest that reveals the
+            // stack — a project scaffolded into an empty folder has no
+            // package.json when its row is created, so import-time detection
+            // found nothing. Look again now that files exist.
+            detect_project_setup(app, db, project);
         }
         Err(err) => {
             let excerpt = err.to_string();
@@ -1073,6 +1107,74 @@ pub(crate) fn initial_apply(
     }
     emit_step(app, db, run_id, step);
     result
+}
+
+/// Fill in any commands or app URL the project is still missing.
+///
+/// Runs after a successful apply, because that is when a scaffolded project
+/// first has a manifest to read. Blank fields only: anything already set is
+/// left alone, so a command the user edited is never overwritten.
+///
+/// Failure is logged and swallowed. Detection is a convenience on top of a
+/// write that has already succeeded, and failing the apply over it would
+/// undo real work for the sake of a suggestion.
+fn detect_project_setup(app: &AppHandle, db: &Db, project: &Project) {
+    let detected = match crate::projects::setup::detect_missing(db, project) {
+        Ok(detected) => detected,
+        Err(error) => {
+            logging::audit(
+                db,
+                Level::Warn,
+                "runner",
+                "project setup detection failed",
+                Some(
+                    &serde_json::json!({
+                        "projectId": project.id,
+                        "error": error.to_string(),
+                    })
+                    .to_string(),
+                ),
+            );
+            return;
+        }
+    };
+    if detected.is_empty() {
+        return;
+    }
+
+    logging::audit(
+        db,
+        Level::Info,
+        "runner",
+        "project setup detected",
+        Some(
+            &serde_json::json!({
+                "projectId": project.id,
+                "stages": detected
+                    .stages
+                    .iter()
+                    .map(|stage| stage.as_str())
+                    .collect::<Vec<_>>(),
+                "appUrl": detected.app_url,
+            })
+            .to_string(),
+        ),
+    );
+
+    // The rail and the settings sheet read these from the backend, so they
+    // need telling that what they hold is now stale.
+    if !detected.stages.is_empty() {
+        let _ = app.emit(
+            "project:commands",
+            &serde_json::json!({ "projectId": project.id }),
+        );
+    }
+    if let Some(url) = detected.app_url.as_deref() {
+        let _ = app.emit(
+            "project:app-url",
+            &serde_json::json!({ "projectId": project.id, "appUrl": url }),
+        );
+    }
 }
 
 /// APPLY for a repair proposal (E8): no new checkpoint, same validation,
@@ -1103,6 +1205,9 @@ pub(crate) fn repair_apply(
                 runs::finish_step(conn, step, StepStatus::Passed, elapsed(started), None)
             })?;
             log_edits(db, run_id, project.id, applied);
+            // Same reason as the initial apply: a repair can be the write
+            // that finally creates the manifest.
+            detect_project_setup(app, db, project);
         }
         Err(err) => {
             let excerpt = err.to_string();
@@ -1174,7 +1279,27 @@ pub fn is_paused_repair(changeset: &Changeset) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{needs_restart, SERVING_PROBE};
+    use super::{completed_changeset_ids, needs_restart, SERVING_PROBE};
+    /// A run that repaired and then failed left the repair's card showing
+    /// "Applying…" indefinitely: `run:state` for a repair's apply carries the
+    /// repair's changeset id, but completion was announced only under the
+    /// original, so nothing ever cleared that card's stage.
+    #[test]
+    fn a_finishing_run_announces_its_repairs_as_well_as_its_original() {
+        assert_eq!(completed_changeset_ids(7, &[12, 19]), vec![7, 12, 19]);
+    }
+
+    /// `list_for_run` includes the original when it belongs to the run, and
+    /// announcing it twice would be a duplicate event for one card.
+    #[test]
+    fn the_original_is_announced_once_even_if_the_run_lists_it() {
+        assert_eq!(completed_changeset_ids(7, &[7, 12]), vec![7, 12]);
+    }
+
+    #[test]
+    fn a_run_without_repairs_announces_only_its_own_changeset() {
+        assert_eq!(completed_changeset_ids(7, &[]), vec![7]);
+    }
 
     #[test]
     fn ordinary_source_edits_are_left_to_hot_reload() {

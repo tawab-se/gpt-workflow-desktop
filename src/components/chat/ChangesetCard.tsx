@@ -12,6 +12,7 @@ import type {
   RunSummary,
   ValidationStatus,
 } from "@/lib/ipc";
+import * as ipc from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useChangesetStore } from "@/store/useChangesetStore";
 import { useActiveProject } from "@/store/useProjectStore";
@@ -83,12 +84,37 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
   const apply = useChangesetStore((s) => s.apply);
   const reject = useChangesetStore((s) => s.reject);
   const [revertOpen, setRevertOpen] = useState(false);
+  const [missingDeps, setMissingDeps] = useState<ipc.MissingDependency[]>([]);
 
   useEffect(() => {
     if (!view && !loading) void load(changesetId);
     // Load once per id; the store's listeners keep it fresh afterwards.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [changesetId]);
+
+  // A proposal that adds a package nobody publishes applies cleanly and then
+  // fails in the user's terminal on `npm install`, where one bad name blocks
+  // every real dependency beside it. Checking the registry needs the network,
+  // so it runs after the card is on screen and only for a proposal that
+  // actually writes a manifest — the warning arrives a moment later rather
+  // than delaying the diff.
+  const touchesManifest = view?.files.some((file) =>
+    file.path.endsWith("package.json"),
+  );
+  useEffect(() => {
+    if (!touchesManifest) {
+      setMissingDeps([]);
+      return;
+    }
+    let live = true;
+    void ipc
+      .changesetMissingDependencies(changesetId)
+      .then((found) => live && setMissingDeps(found))
+      .catch(() => live && setMissingDeps([]));
+    return () => {
+      live = false;
+    };
+  }, [changesetId, touchesManifest]);
 
   if (!view) {
     return (
@@ -102,7 +128,24 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
   const status = STATUS_META[changeset.status];
   // Running: the run row says so, or a `run:state` arrived before the view
   // reloaded with the row.
-  const running = view.run?.status === "running" || (runStage !== undefined && !view.run);
+  //
+  // A changeset that has reached a terminal status is never running, whatever
+  // the stage indicator still says. Without that guard a missed or
+  // misaddressed `run:complete` left this card spinning "Applying…" forever —
+  // indistinguishable from work in progress, and the one state the interface
+  // must never fake.
+  //
+  // `applied` is deliberately not here: it is set the moment the write lands,
+  // before BUILD and START run, so a card whose changeset is applied may still
+  // have real pipeline work to report.
+  const settled =
+    changeset.status === "rejected" ||
+    changeset.status === "superseded" ||
+    changeset.status === "reverted" ||
+    changeset.status === "invalid";
+  const running =
+    !settled &&
+    (view.run?.status === "running" || (runStage !== undefined && !view.run));
   const proposed = changeset.status === "proposed";
   const isRepair = changeset.origin === "repair" && changeset.runId !== null;
   const invalidFiles = files.filter((f) => f.validationStatus !== "valid");
@@ -169,6 +212,42 @@ export function ChangesetCard({ changesetId }: ChangesetCardProps) {
       {view.run && <StageTracker run={view.run} project={project} />}
 
       <div className="border-border border-t px-3.5 py-2.5">
+        {/*
+          Shown for any status, not only `proposed`: an applied changeset has
+          the same broken manifest sitting on disk, and that is exactly when
+          the user goes to run the install.
+        */}
+        {missingDeps.length > 0 && (
+          <div
+            role="alert"
+            className="border-warning/40 bg-warning/10 mb-2.5 rounded-md border px-3 py-2"
+          >
+            <p className="text-foreground text-xs font-medium">
+              {missingDeps.length === 1
+                ? "One dependency is not published under that name"
+                : `${missingDeps.length} dependencies are not published under those names`}
+            </p>
+            <ul className="mt-1 space-y-0.5">
+              {missingDeps.map((dep) => (
+                <li key={`${dep.path}:${dep.name}`} className="text-muted-foreground text-xs">
+                  <code className="text-foreground font-mono">{dep.name}</code>
+                  {dep.suggestion ? (
+                    <>
+                      {" — did you mean "}
+                      <code className="text-foreground font-mono">{dep.suggestion}</code>?
+                    </>
+                  ) : (
+                    " does not exist on the npm registry"
+                  )}
+                </li>
+              ))}
+            </ul>
+            <p className="text-muted-foreground mt-1.5 text-[11px]">
+              Installing will fail with a 404 until this is corrected, and one
+              wrong name stops every other dependency from installing too.
+            </p>
+          </div>
+        )}
         {proposed && !running && (
           <>
             <div className="flex items-center gap-2">

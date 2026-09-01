@@ -111,10 +111,26 @@ export const useChangesetStore = create<ChangesetState>()((set, get) => {
       set((s) => ({ loading: { ...s.loading, [id]: true }, errors: without(s.errors, id) }));
       try {
         const view = await ipc.getChangeset(id);
-        set((s) => ({
-          views: { ...s.views, [id]: view },
-          loading: without(s.loading, id),
-        }));
+        set((s) => {
+          // A stage indicator only means anything while a run could still be
+          // working. If the reloaded changeset has settled, or its own run row
+          // has stopped, the stage is stale and holding it would keep a
+          // spinner up over finished work — the interface claiming progress
+          // that is not happening. Reconciling here means a `run:complete`
+          // that never arrived cannot strand a card indefinitely.
+          const settled =
+            view.changeset.status === "rejected" ||
+            view.changeset.status === "superseded" ||
+            view.changeset.status === "reverted" ||
+            view.changeset.status === "invalid";
+          const runStopped = view.run !== null && view.run.status !== "running";
+          const stale = settled || runStopped;
+          return {
+            views: { ...s.views, [id]: view },
+            loading: without(s.loading, id),
+            runStage: stale ? without(s.runStage, id) : s.runStage,
+          };
+        });
       } catch (e) {
         set((s) => ({
           loading: without(s.loading, id),
