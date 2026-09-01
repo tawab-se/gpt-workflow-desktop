@@ -162,6 +162,8 @@ async fn run_chat_completions(
     let mut local_calls = 0i64;
     let mut tool_tokens = 0i64;
     let mut seen = HashSet::new();
+    // See the Responses site: which files this turn has actually read.
+    let mut files_read: HashSet<String> = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
     let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
     let plan = Mutex::new(tools::TurnPlan::default());
@@ -410,6 +412,8 @@ async fn run_chat_completions(
                             })
                             .ok();
                             app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":value.result_meta})).ok();
+                            files_read
+                                .extend(read_paths_from_arguments(&call.name, &call.arguments));
                             seen.insert(duplicate_key);
                             value.provider_output
                         }
@@ -428,7 +432,12 @@ async fn run_chat_completions(
                             })
                             .ok();
                             app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration})).ok();
-                            tool_failure_output(&error)
+                            // See the Responses site: `no_effect` is the one
+                            // failure an identical retry cannot fix.
+                            if tool_error_code(&error) == "no_effect" {
+                                seen.insert(duplicate_key.clone());
+                            }
+                            tool_failure_output_with_reads(&error, &files_read)
                         }
                     }
                 }
@@ -711,6 +720,10 @@ pub async fn run(
     let mut protocol_correction_used = false;
     let mut continuation_used = false;
     let mut seen_local_calls = HashSet::new();
+    // Which files this turn has actually read, so a patch that misses on a
+    // file never opened can be told so instead of being sent away with
+    // generic advice.
+    let mut files_read: HashSet<String> = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
     let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
     let plan = Mutex::new(tools::TurnPlan::default());
@@ -1071,6 +1084,7 @@ pub async fn run(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":out.result_meta})).ok();
+                    files_read.extend(read_paths_from_arguments(&call.name, &call.arguments));
                     seen_local_calls.insert(duplicate_key);
                     out.provider_output
                 }
@@ -1089,7 +1103,18 @@ pub async fn run(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    tool_failure_output(&error)
+                    // A failed call normally stays retryable, because most
+                    // failures are worth a corrected second attempt. `no_effect`
+                    // is the exception: the call was well formed and simply
+                    // changed nothing, so re-sending these exact arguments can
+                    // only fail the same way. Claim the key so the identical
+                    // retry is refused as a duplicate and the model has to
+                    // read the file or change its edit instead of burning
+                    // rounds on a no-op.
+                    if tool_error_code(&error) == "no_effect" {
+                        seen_local_calls.insert(duplicate_key.clone());
+                    }
+                    tool_failure_output_with_reads(&error, &files_read)
                 }
             };
             input.push(
@@ -1396,6 +1421,70 @@ fn tool_failure_output(error: &str) -> String {
     json!({"error":{"code":code,"message":error,"hint":recovery_hint(code)}}).to_string()
 }
 
+/// The same failure output, but able to say that the file was never read.
+///
+/// A `no_match` on a file the turn has not read is a different mistake from
+/// one on a file it has: the search text was invented rather than mistyped,
+/// and the generic "copy the search text exactly" advice cannot be followed
+/// because there is nothing to copy from. Naming that turns a wasted round —
+/// patch, fail, read, patch again — into a single corrected call.
+fn tool_failure_output_with_reads(error: &str, files_read: &HashSet<String>) -> String {
+    let code = tool_error_code(error);
+    if code != "no_match" {
+        return tool_failure_output(error);
+    }
+    let unread = patch_path_from_error(error).filter(|path| !files_read.contains(path));
+    let Some(path) = unread else {
+        return tool_failure_output(error);
+    };
+    let hint = format!(
+        "This turn has not read {path}. Call read_project_files on it first, \
+         then build the search text from the content that comes back — do not \
+         retry a search written from memory.",
+    );
+    json!({"error":{"code":code,"message":error,"hint":hint}}).to_string()
+}
+
+/// The paths a successful `read_project_files` call brought into the turn.
+///
+/// Read from the call's own arguments rather than its output, because the
+/// output is a rendered excerpt while the arguments carry the paths verbatim.
+/// Only this tool counts: a listing or a search returns names and snippets,
+/// not the file content a patch's search text has to be copied from.
+fn read_paths_from_arguments(name: &str, arguments: &str) -> Vec<String> {
+    if name != tools::READ_PROJECT_FILES {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+        return Vec::new();
+    };
+    value
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.get("path").and_then(Value::as_str))
+                .map(|path| path.replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The project-relative path a changeset validation error refers to.
+///
+/// Validation messages are built as `{relative}: {reason}`, so the path is
+/// everything before the first colon. Anything that does not look like one
+/// path is left alone rather than guessed at.
+fn patch_path_from_error(error: &str) -> Option<String> {
+    let body = error.strip_prefix("no_match:").unwrap_or(error).trim();
+    let candidate = body.split(':').next()?.trim();
+    if candidate.is_empty() || candidate.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
 /// A one-line recovery hint for a stable tool error code.
 fn recovery_hint(code: &str) -> &'static str {
     match code {
@@ -1414,7 +1503,10 @@ fn recovery_hint(code: &str) -> &'static str {
         "stale_source" => "Re-read the affected path and rebuild the proposal from the latest revision.",
         "draft_limit" => "Reduce the proposal to the smallest coherent set of files and edits.",
         "proposal_empty" => "Add validated draft edits before inspecting or submitting a draft revision.",
-        "no_effect" => "Do not repeat the same edit; inspect the draft or submit its current revision.",
+        // The message already names the files whose content matched the
+        // original and says what to do about it, so this adds the one step it
+        // cannot: go and look before trying again.
+        "no_effect" => "Read the affected file's current content before editing it again; do not re-send the same edit.",
         // The message now lists the lines the search matched, so the fix is to
         // extend the anchor. The generic hint used to send the model away to
         // read something instead, which is the opposite of what it needed.
@@ -1480,6 +1572,10 @@ async fn run_anthropic(
     let mut protocol_correction_used = false;
     let mut continuation_used = false;
     let mut seen_local_calls = HashSet::new();
+    // Which files this turn has actually read, so a patch that misses on a
+    // file never opened can be told so instead of being sent away with
+    // generic advice.
+    let mut files_read: HashSet<String> = HashSet::new();
     let seen_revisions = tools::seed_revisions(req);
     let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
     let plan = Mutex::new(tools::TurnPlan::default());
@@ -1828,6 +1924,7 @@ async fn run_anthropic(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":output.result_meta})).ok();
+                    files_read.extend(read_paths_from_arguments(&call.name, &call.arguments));
                     seen_local_calls.insert(duplicate_key);
                     output.provider_output
                 }
@@ -1846,7 +1943,12 @@ async fn run_anthropic(
                     })
                     .ok();
                     app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    tool_failure_output(&error)
+                    // See the Responses site: `no_effect` is the one failure
+                    // an identical retry cannot fix, so its key is claimed.
+                    if tool_error_code(&error) == "no_effect" {
+                        seen_local_calls.insert(duplicate_key.clone());
+                    }
+                    tool_failure_output_with_reads(&error, &files_read)
                 }
             };
             tool_results.push(json!({
@@ -2924,5 +3026,75 @@ mod continuation_tests {
     fn only_the_closing_line_counts() {
         let prose = "I will need to check the router first.\n\nThe route table lives in app/root.tsx and already registers every page.";
         assert!(!announces_unfinished_work(prose));
+    }
+}
+
+#[cfg(test)]
+mod unread_patch_hint_tests {
+    use super::*;
+
+    fn read_call(path: &str) -> String {
+        json!({"files":[{"path":path,"start_line":null,"end_line":null}]}).to_string()
+    }
+
+    #[test]
+    fn a_read_call_contributes_the_paths_it_asked_for() {
+        let paths = read_paths_from_arguments(tools::READ_PROJECT_FILES, &read_call("index.html"));
+        assert_eq!(paths, vec!["index.html".to_owned()]);
+    }
+
+    /// A listing or a search returns names and snippets, not the content a
+    /// search block has to be copied from, so they must not count as a read.
+    #[test]
+    fn only_reading_a_file_counts_as_having_read_it() {
+        assert!(
+            read_paths_from_arguments(tools::LIST_PROJECT_FILES, r#"{"path_prefix":"src"}"#)
+                .is_empty()
+        );
+        assert!(
+            read_paths_from_arguments(tools::SEARCH_PROJECT, r#"{"query":"contact"}"#).is_empty()
+        );
+    }
+
+    #[test]
+    fn the_failing_path_is_taken_from_the_validation_message() {
+        let error = "no_match: index.html: patch block 1 search text was not found in the file.";
+        assert_eq!(patch_path_from_error(error).as_deref(), Some("index.html"));
+    }
+
+    /// A message that is not `{path}: {reason}` must yield nothing rather than
+    /// a guess, or the hint would name a file the model never mentioned.
+    #[test]
+    fn a_message_without_a_leading_path_yields_none() {
+        assert_eq!(patch_path_from_error("no_match: patch has no blocks"), None);
+    }
+
+    #[test]
+    fn a_miss_on_an_unread_file_says_to_read_it_first() {
+        let error = "no_match: index.html: patch block 1 search text was not found in the file.";
+        let output = tool_failure_output_with_reads(error, &HashSet::new());
+        assert!(output.contains("has not read index.html"), "{output}");
+        assert!(output.contains("read_project_files"), "{output}");
+    }
+
+    /// Once the file has been read the generic advice is the right advice:
+    /// the search text was mistyped, not invented, and telling it to read
+    /// again would send it round the same loop.
+    #[test]
+    fn a_miss_on_a_file_already_read_keeps_the_ordinary_hint() {
+        let error = "no_match: index.html: patch block 1 search text was not found in the file.";
+        let mut read = HashSet::new();
+        read.insert("index.html".to_owned());
+        let output = tool_failure_output_with_reads(error, &read);
+        assert!(!output.contains("has not read"), "{output}");
+        assert!(output.contains("Copy the search text exactly"), "{output}");
+    }
+
+    #[test]
+    fn other_failures_are_untouched_by_the_read_check() {
+        let error = "no_effect: the new content for index.html is identical";
+        let output = tool_failure_output_with_reads(error, &HashSet::new());
+        assert!(output.contains("no_effect"), "{output}");
+        assert!(!output.contains("has not read"), "{output}");
     }
 }

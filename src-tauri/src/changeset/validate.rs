@@ -198,11 +198,16 @@ fn near_miss_hint(text: &str, search: &str) -> String {
     }
     for (index, line) in text.lines().enumerate() {
         if line.trim() == needle {
+            // Counting spaces inside a backticked example is exactly the step
+            // a weaker model gets wrong, so the indentation is also stated in
+            // words rather than left to be measured.
             return format!(
-                " Line {} reads `{}` — the text matches but the surrounding \
-                 whitespace does not, so copy the line exactly as it appears.",
+                " Line {} reads `{}` — the text matches but the leading \
+                 whitespace does not. That line begins with {}, so copy it \
+                 exactly as it appears, indentation included.",
                 index + 1,
-                excerpt_line(line)
+                excerpt_line(line),
+                describe_indent(line),
             );
         }
     }
@@ -210,10 +215,42 @@ fn near_miss_hint(text: &str, search: &str) -> String {
     " Read the file again and copy the search text from what it actually contains.".to_owned()
 }
 
-/// One line, trimmed and shortened, for an error the model has to read.
+/// The line's leading whitespace, in words.
+///
+/// Mixed tabs and spaces are reported as they occur rather than summarised,
+/// because "3 spaces" for a tab-indented line would send the model back with
+/// the wrong character.
+fn describe_indent(line: &str) -> String {
+    let indent: String = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    if indent.is_empty() {
+        return "no indentation".to_owned();
+    }
+    let spaces = indent.chars().filter(|c| *c == ' ').count();
+    let tabs = indent.chars().filter(|c| *c == '\t').count();
+    match (spaces, tabs) {
+        (n, 0) => format!("{n} space{}", if n == 1 { "" } else { "s" }),
+        (0, n) => format!("{n} tab{}", if n == 1 { "" } else { "s" }),
+        (s, t) => format!(
+            "{s} space{} and {t} tab{}",
+            if s == 1 { "" } else { "s" },
+            if t == 1 { "" } else { "s" },
+        ),
+    }
+}
+
+/// One line, shortened, for an error the model has to read.
+///
+/// Only the trailing end is trimmed. The near-miss hint tells the model its
+/// whitespace is wrong and then shows it the line to copy, so stripping the
+/// leading indentation here made the example reproduce the very failure it
+/// was meant to fix: the model copied a de-indented line and missed again.
+/// The indentation is the payload, not noise around it.
 fn excerpt_line(line: &str) -> String {
     const MAX: usize = 120;
-    let trimmed = line.trim();
+    let trimmed = line.trim_end();
     if trimmed.chars().count() <= MAX {
         return trimmed.to_owned();
     }
@@ -383,6 +420,33 @@ export function WhoWeTreatSection() {
         let hint = near_miss_hint(FILE, "Who Auto Accident Help Center Treats  ");
         assert!(hint.contains("Line 10"), "the indented heading: {hint}");
         assert!(hint.contains("whitespace"), "{hint}");
+    }
+
+    /// The hint told the model its whitespace was wrong and then showed the
+    /// line with the indentation stripped, so copying the example reproduced
+    /// the same miss. The example has to carry what it asks for.
+    #[test]
+    fn a_whitespace_miss_shows_the_indentation_it_says_to_copy() {
+        let hint = near_miss_hint(FILE, "Who Auto Accident Help Center Treats  ");
+        assert!(
+            hint.contains("`          Who Auto Accident Help Center Treats`"),
+            "the quoted line keeps its leading spaces: {hint}",
+        );
+        assert!(
+            hint.contains("10 spaces"),
+            "and the indentation is stated, not left to be counted: {hint}",
+        );
+    }
+
+    #[test]
+    fn indentation_is_described_by_what_it_actually_contains() {
+        assert_eq!(describe_indent("no indent"), "no indentation");
+        assert_eq!(describe_indent("  two"), "2 spaces");
+        assert_eq!(describe_indent(" one"), "1 space");
+        assert_eq!(describe_indent("\ttab"), "1 tab");
+        // A tab reported as spaces would send the model back with the wrong
+        // character, so mixed indentation is spelled out.
+        assert_eq!(describe_indent("\t  mixed"), "2 spaces and 1 tab");
     }
 
     #[test]

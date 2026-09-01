@@ -136,7 +136,13 @@ impl ProposalWorkspace {
                 .as_ref()
                 .is_some_and(|previous| previous.edits == normalized.edits)
         {
-            return Err("no_effect: draft call produced no effective change".into());
+            // "produced no effective change" told the model that something was
+            // wrong but not what, so a weaker model would re-send the identical
+            // call and fail the same way. Name the files whose replacement text
+            // matched what was already there, which is the difference between
+            // "my anchor missed" and "I rewrote the file with a copy of
+            // itself" — the two mistakes need opposite corrections.
+            return Err(no_effect_message(&candidate_sources, &effective));
         }
 
         let revision = proposal_revision(&normalized)?;
@@ -329,6 +335,47 @@ fn normalized_changeset(
     })
 }
 
+/// Why a draft call changed nothing, in terms the model can act on.
+///
+/// `normalized_changeset` drops any file whose new content equals its source,
+/// so those files are precisely the mistake: the edit resolved to a copy of
+/// what was already on disk. Naming them separates the two failures that look
+/// identical from the outside — an anchor that matched nothing and left the
+/// text alone, versus a replacement written out with the original content —
+/// because a model told only "no effective change" re-sends the same call.
+///
+/// The `no_effect:` prefix is load-bearing: `orchestrator::tool_error_code`
+/// matches on it to classify the failure as recoverable.
+fn no_effect_message(
+    sources: &BTreeMap<String, SourceSnapshot>,
+    effective: &BTreeMap<String, Option<String>>,
+) -> String {
+    let unchanged = effective
+        .iter()
+        .filter(|(path, final_content)| {
+            sources
+                .get(*path)
+                .is_some_and(|source| source.content.as_ref() == final_content.as_ref())
+        })
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>();
+
+    if unchanged.is_empty() {
+        return "no_effect: this call produced the same draft as the previous one. \
+                Do not re-send it. Inspect the draft to see what is already staged, \
+                then either edit something still outstanding or submit the current revision."
+            .into();
+    }
+
+    format!(
+        "no_effect: the new content for {} is identical to what is already there, \
+         so nothing would change. Do not re-send the same edit. Read the file to see \
+         its current text, then either anchor the patch on text that is actually \
+         present, or write replacement content that differs from the original.",
+        unchanged.join(", "),
+    )
+}
+
 fn proposal_revision(changeset: &Changeset) -> Result<String, String> {
     let encoded = serde_json::to_string(changeset)
         .map_err(|error| format!("proposal_unavailable: {error}"))?;
@@ -398,5 +445,77 @@ pub fn validation_code(status: ValidationStatus) -> &'static str {
         ValidationStatus::PathEscape => "path_escape",
         ValidationStatus::FileMissing => "file_missing",
         ValidationStatus::FileExists => "file_exists",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("proposal_no_effect_{tag}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    /// Rewriting a file with the text it already holds is the mistake a weak
+    /// model actually makes, and the message has to name the file so it can
+    /// tell that from an anchor that missed.
+    #[test]
+    fn no_effect_names_the_file_whose_content_was_unchanged() {
+        let root = temp_root("names_file");
+        std::fs::write(root.join("index.html"), "<h1>Hello</h1>\n").unwrap();
+
+        let mut workspace = ProposalWorkspace::default();
+        let error = workspace
+            .apply(
+                &root,
+                "no-op".into(),
+                vec![Edit::Replace {
+                    path: "index.html".into(),
+                    content: "<h1>Hello</h1>\n".into(),
+                }],
+            )
+            .expect_err("rewriting a file with its own content changes nothing");
+
+        assert!(
+            error.starts_with("no_effect:"),
+            "prefix drives classification: {error}"
+        );
+        assert!(
+            error.contains("index.html"),
+            "the file must be named: {error}"
+        );
+        assert!(
+            error.contains("identical"),
+            "the reason must be stated, not just the outcome: {error}",
+        );
+    }
+
+    /// The guard must not stand between a user and the fiftieth revision of
+    /// the same file: each turn gets a fresh workspace that re-reads from
+    /// disk, so genuinely different content always applies.
+    #[test]
+    fn repeated_real_edits_to_one_file_keep_applying() {
+        let root = temp_root("iterate");
+        std::fs::write(root.join("page.html"), "<h1>v0</h1>\n").unwrap();
+
+        for revision in 1..=50 {
+            let mut workspace = ProposalWorkspace::default();
+            workspace
+                .apply(
+                    &root,
+                    format!("revision {revision}"),
+                    vec![Edit::Replace {
+                        path: "page.html".into(),
+                        content: format!("<h1>v{revision}</h1>\n"),
+                    }],
+                )
+                .unwrap_or_else(|error| panic!("revision {revision} must apply: {error}"));
+            // The turn-local draft is not a write path, so stage the content
+            // the way an applied changeset would before the next iteration.
+            std::fs::write(root.join("page.html"), format!("<h1>v{revision}</h1>\n")).unwrap();
+        }
     }
 }
