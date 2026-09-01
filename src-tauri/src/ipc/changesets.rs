@@ -106,6 +106,30 @@ pub fn get_changeset(
     })
 }
 
+/// Dependencies this changeset adds that the npm registry does not have.
+///
+/// Separate from `get_changeset` and asynchronous on purpose: this reaches the
+/// network, and a proposal must render immediately rather than waiting on a
+/// registry lookup. The card asks for it once the proposal is on screen, so
+/// the warning arrives a moment later instead of delaying everything.
+///
+/// An empty result means "nothing to warn about", which also covers being
+/// offline — a name that cannot be resolved is never reported as missing.
+#[tauri::command]
+pub async fn changeset_missing_dependencies(
+    db: State<'_, Db>,
+    id: i64,
+) -> Result<Vec<crate::changeset::dependencies::MissingDependency>, IpcError> {
+    let loaded = load(&db, id)?;
+    let parsed = match crate::changeset::from_rows(&loaded.changeset.summary, &loaded.edits) {
+        Ok(parsed) => parsed,
+        // An unparseable changeset has its own error already; there is no
+        // manifest to read here.
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(crate::changeset::dependencies::missing(&parsed).await)
+}
+
 #[tauri::command]
 pub fn get_changeset_diff(
     app: AppHandle,

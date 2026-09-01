@@ -193,6 +193,7 @@ pub fn run() {
             ipc::chat::get_agent_tool_calls,
             ipc::changesets::get_changeset,
             ipc::changesets::get_changeset_diff,
+            ipc::changesets::changeset_missing_dependencies,
             ipc::changesets::reject_changeset,
             ipc::changesets::apply_changeset,
             ipc::changesets::get_run,

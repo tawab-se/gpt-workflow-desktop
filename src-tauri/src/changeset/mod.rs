@@ -6,6 +6,7 @@
 //! the Runner calls `apply`, and only after a checkpoint exists.
 
 pub mod apply;
+pub mod dependencies;
 pub mod diff;
 pub mod paths;
 pub mod schema;
