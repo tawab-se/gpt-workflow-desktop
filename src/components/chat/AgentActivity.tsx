@@ -64,6 +64,7 @@ export function AgentActivity({ messageId }: { messageId: number }) {
   const calls = useAgentActivityStore((s) => s.callsByMessage[messageId] ?? EMPTY_CALLS);
   const plan = useAgentActivityStore((s) => s.plansByMessage[messageId]);
   const thinking = useAgentActivityStore((s) => s.thinkingByMessage[messageId]);
+  const status = useAgentActivityStore((s) => s.statusByMessage[messageId]);
   const round = useAgentActivityStore((s) => s.roundByMessage[messageId]);
   const ensureLoaded = useAgentActivityStore((s) => s.ensureLoaded);
   const narrationRef = useRef<HTMLParagraphElement>(null);
@@ -86,6 +87,10 @@ export function AgentActivity({ messageId }: { messageId: number }) {
   const failed = calls.filter((call) => call.status === "failed" || call.status === "blocked").length;
   const summary = useMemo(() => {
     if (running) {
+      // A retry takes precedence over every other label: it is the one state
+      // where "Thinking…" would be actively wrong, and the user needs to know
+      // the turn is waiting on the network rather than on the model.
+      if (status) return status;
       const active = [...calls].reverse().find((call) => call.status === "running" || call.status === "requested");
       const doing = active ? (ACTIVE_LABEL[active.toolName] ?? "Using agent tool…") : "Thinking…";
       // No round number. `round N of 16` reads as a quota with N left, but 16
@@ -97,9 +102,9 @@ export function AgentActivity({ messageId }: { messageId: number }) {
     if (failed > 0) return `Activity needs attention · ${failed} failed`;
     if (calls.length === 0 && plan) return `Working plan · ${plan.steps.length} steps`;
     return `Explored context · ${calls.length} action${calls.length === 1 ? "" : "s"}`;
-  }, [calls, running, failed, plan]);
+  }, [calls, running, failed, plan, status]);
 
-  if (calls.length === 0 && !plan && !thinking && !round) return null;
+  if (calls.length === 0 && !plan && !thinking && !round && !status) return null;
 
   return (
     <div className="border-border bg-tool-surface relative overflow-hidden rounded-lg border">
@@ -117,6 +122,19 @@ export function AgentActivity({ messageId }: { messageId: number }) {
         )}
         <span>{summary}</span>
       </button>
+
+      {/* Waiting on the network. Given its own line and the warning colour
+          rather than being folded into the narration, because it is the one
+          state where the turn is not progressing and the user may want to act
+          — check the Wi-Fi, or stop and try later. */}
+      {running && status && (
+        <p
+          role="status"
+          className="border-warning/40 bg-warning/10 text-warning mx-3 mb-2 rounded-md border px-2 py-1.5 text-[11px] leading-relaxed"
+        >
+          {status}
+        </p>
+      )}
 
       {/* Live narration, shown while the turn runs and dropped when the durable
           answer arrives. It is never persisted, so it is deliberately quieter

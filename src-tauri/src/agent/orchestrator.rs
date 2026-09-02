@@ -510,6 +510,26 @@ impl Sink for RoundSink<'_> {
             )
             .ok();
     }
+
+    fn on_status(&mut self, status: &str) {
+        // A separate event from `agent:thinking`, which appends: the retry
+        // message is a state, not a stream, and twenty-four appended copies
+        // would be a wall of near-identical text. This one replaces.
+        //
+        // Not added to `round_text` either — it is not model output and must
+        // not end up in the saved message.
+        self.app
+            .emit(
+                "agent:status",
+                json!({
+                    "conversationId": self.conversation_id,
+                    "messageId": self.message_id,
+                    "round": self.round,
+                    "text": status,
+                }),
+            )
+            .ok();
+    }
 }
 
 /// Sent once when a turn tries to end on a promise. It states a fact about the

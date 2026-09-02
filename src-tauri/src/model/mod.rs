@@ -8,6 +8,7 @@ pub mod history;
 pub mod openai;
 pub mod prompt;
 pub mod responses;
+pub mod retry;
 
 use crate::store::messages::Role;
 
@@ -199,6 +200,18 @@ pub struct Usage {
 /// the only place that constructs a `Sink` that emits them.
 pub trait Sink: Send {
     fn on_delta(&mut self, text: &str);
+
+    /// Something worth saying that is not model output.
+    ///
+    /// A provider waiting out a network outage can retry for minutes, and
+    /// with only `on_delta` to speak through it had no way to say so — the
+    /// interface showed "Thinking…" throughout, which is the one thing that
+    /// was definitely not happening. This carries that state to wherever the
+    /// turn's progress is displayed.
+    ///
+    /// Default empty so a sink that only collects text — the reformat and
+    /// utility paths — is unaffected.
+    fn on_status(&mut self, _status: &str) {}
 }
 
 /// One HTTP call, no retry logic inside the trait — `openai.rs` retries

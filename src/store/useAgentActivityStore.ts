@@ -11,6 +11,13 @@ interface AgentActivityState {
   /** Live narration for the turn in flight, keyed by message. Never persisted:
    *  it is cleared the moment the durable message completes. */
   thinkingByMessage: Record<number, string>;
+  /**
+   * What the turn is doing when it is not the model's own output — waiting out
+   * a network outage, for one. Replaced rather than appended, and cleared as
+   * soon as the turn produces anything, so a stale retry notice never sits
+   * over a working stream.
+   */
+  statusByMessage: Record<number, string>;
   roundByMessage: Record<number, { round: number; maxRounds: number }>;
   pendingInput: AgentInputRequestEvent | null;
   ensureLoaded: (messageId: number) => Promise<void>;
@@ -44,6 +51,19 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
       [messageId]: (state.thinkingByMessage[messageId] ?? "") + text,
     },
   })));
+
+  void ipc.onAgentThinking(({ messageId }) => set((state) => {
+    // Output arriving means the request got through, so whatever a retry was
+    // reporting is over.
+    if (state.statusByMessage[messageId] === undefined) return {};
+    const status = { ...state.statusByMessage };
+    delete status[messageId];
+    return { statusByMessage: status };
+  }));
+
+  void ipc.onAgentStatus(({ messageId, text }) => set((state) => ({
+    statusByMessage: { ...state.statusByMessage, [messageId]: text },
+  })));
   void ipc.onAgentRoundStarted(({ messageId, round, maxRounds }) => set((state) => ({
     roundByMessage: { ...state.roundByMessage, [messageId]: { round, maxRounds } },
     // Each round narrates afresh; keeping the previous round's text would read
@@ -54,9 +74,15 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
   void ipc.onMessageComplete(({ messageId }) => set((state) => {
     const thinking = { ...state.thinkingByMessage };
     const rounds = { ...state.roundByMessage };
+    const status = { ...state.statusByMessage };
     delete thinking[messageId];
     delete rounds[messageId];
-    return { thinkingByMessage: thinking, roundByMessage: rounds };
+    delete status[messageId];
+    return {
+      thinkingByMessage: thinking,
+      roundByMessage: rounds,
+      statusByMessage: status,
+    };
   }));
   void ipc.onAgentPlanUpdated((plan) => set((state) => ({
     plansByMessage: { ...state.plansByMessage, [plan.messageId]: plan },
@@ -72,6 +98,7 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
     errors: {},
     plansByMessage: {},
     thinkingByMessage: {},
+    statusByMessage: {},
     roundByMessage: {},
     pendingInput: null,
     ensureLoaded: async (messageId) => {
@@ -88,6 +115,7 @@ export const useAgentActivityStore = create<AgentActivityState>()((set, get) => 
         errors: {},
         plansByMessage: {},
         thinkingByMessage: {},
+        statusByMessage: {},
         roundByMessage: {},
         pendingInput: null,
       });

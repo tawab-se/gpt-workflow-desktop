@@ -781,6 +781,24 @@ export interface AgentThinkingEvent {
 export function onAgentThinking(handler: (event: AgentThinkingEvent) => void): Promise<UnlistenFn> {
   return listen<AgentThinkingEvent>("agent:thinking", (e) => handler(e.payload));
 }
+
+/**
+ * Something the turn is doing that is not model output — waiting out a network
+ * outage, for one.
+ *
+ * Distinct from `agent:thinking`, which streams and appends. This replaces:
+ * it is a state, and twenty-four appended retry notices would be a wall of
+ * near-identical text.
+ */
+export interface AgentStatusEvent {
+  conversationId: number;
+  messageId: number;
+  round: number;
+  text: string;
+}
+export function onAgentStatus(handler: (event: AgentStatusEvent) => void): Promise<UnlistenFn> {
+  return listen<AgentStatusEvent>("agent:status", (e) => handler(e.payload));
+}
 export interface AgentRoundEvent {
   conversationId: number;
   messageId: number;
