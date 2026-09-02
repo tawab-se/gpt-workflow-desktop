@@ -49,6 +49,19 @@ pub enum Shell {
 }
 
 impl Shell {
+    /// The shell a new project should use on this platform.
+    ///
+    /// `Cmd` on Windows because it starts in milliseconds where PowerShell
+    /// takes hundreds, and a stage command is a single line that needs
+    /// nothing PowerShell offers. `Sh` elsewhere.
+    pub fn default_for_platform() -> Self {
+        if cfg!(windows) {
+            Shell::Cmd
+        } else {
+            Shell::Sh
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Shell::Powershell => "powershell",
@@ -355,4 +368,24 @@ fn map_command(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectCommand> {
         env_json: row.get(8)?,
         enabled: row.get::<_, i64>(9)? != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stage command runs in front of every start, so the shell's own
+    /// startup cost is on the critical path. `Powershell` was used on every
+    /// platform, which added hundreds of milliseconds on Windows and named a
+    /// shell that is often absent on Linux.
+    #[test]
+    fn a_new_project_gets_the_platform_quick_shell() {
+        let shell = Shell::default_for_platform();
+        if cfg!(windows) {
+            assert_eq!(shell, Shell::Cmd);
+        } else {
+            assert_eq!(shell, Shell::Sh);
+        }
+        assert_ne!(shell, Shell::Powershell, "never the slow one by default");
+    }
 }

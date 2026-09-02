@@ -136,8 +136,17 @@ pub fn create_project(
         is_git,
     };
 
-    let project =
-        db.with_mut(|conn| projects::insert(conn, &new, default_timeout, Shell::Powershell))?;
+    // The platform's own quick shell, rather than PowerShell everywhere.
+    //
+    // Every project was created with `Powershell` regardless of platform,
+    // which on Windows put a `powershell.exe` launch — several hundred
+    // milliseconds, before `npm` even starts — in front of every stage, and on
+    // Linux named a shell that is usually not installed. `cmd.exe` starts far
+    // faster and runs a dev-server command perfectly well; a project needing
+    // PowerShell can still be switched to it in settings.
+    let project = db.with_mut(|conn| {
+        projects::insert(conn, &new, default_timeout, Shell::default_for_platform())
+    })?;
 
     let details = serde_json::json!({
         "id": project.id,
