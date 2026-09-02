@@ -321,6 +321,10 @@ async fn watch_for_url(
 
     let found: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let seen = Arc::clone(&found);
+    // Told the moment an address appears, so readiness depends on the server
+    // rather than on a fixed grace period expiring first.
+    let announced = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&announced);
     let emitter: exec::Emitter = Arc::new(move |lines: &[exec::OutputLine]| {
         let Ok(mut slot) = seen.lock() else { return };
         if slot.is_some() {
@@ -333,6 +337,10 @@ async fn watch_for_url(
             .join("\n");
         if let Some(detected) = exec::detect_url::detect(&text) {
             *slot = Some(detected.url);
+            // `notify_waiters` rather than `notify_one`: there is at most one
+            // waiter and it has already subscribed, and this must not leave a
+            // stored permit that a later wait would consume immediately.
+            signal.notify_waiters();
         }
     });
 
@@ -344,6 +352,7 @@ async fn watch_for_url(
             url: None,
             bound: URL_WAIT,
             grace: std::time::Duration::from_millis(1500),
+            announced: Some(Arc::clone(&announced)),
         },
         URL_WAIT,
         cancel.clone(),

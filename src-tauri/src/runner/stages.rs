@@ -262,6 +262,9 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
     );
 
     let timeout = Duration::from_secs(stage_timeout(ctx, config, stage));
+    // Told when the server announces its address, so a slow start is not
+    // mistaken for a server that never reported one. See `StopWhen::Ready`.
+    let announced = Arc::new(tokio::sync::Notify::new());
     let stop = if stage == Stage::Start {
         let readiness_timeout = config
             .readiness_timeout_seconds
@@ -277,6 +280,7 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
                 .map(str::to_owned),
             bound: timeout.min(Duration::from_secs(readiness_timeout)),
             grace: START_GRACE,
+            announced: Some(Arc::clone(&announced)),
         }
     } else {
         StopWhen::Exit
@@ -298,6 +302,7 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
         let app = app.clone();
         let run_id = ctx.run_id;
         let watch = url_watch.clone();
+        let announce = Arc::clone(&announced);
         Arc::new(move |lines: &[exec::OutputLine]| {
             app.emit(
                 "run:output",
@@ -310,7 +315,9 @@ async fn run_one(ctx: &RunContext, stage: Stage, attempt: i64) -> Result<bool, S
             )
             .ok();
             if let Some(watch) = &watch {
-                watch.read(lines);
+                if watch.read(lines) {
+                    announce.notify_waiters();
+                }
             }
         })
     };
@@ -722,16 +729,19 @@ impl UrlWatch {
     /// The early return is what makes this affordable: the watch stays wired
     /// for the life of the server and sees every request it logs, and after an
     /// announcement each of those lines costs one atomic read.
-    fn read(&self, lines: &[exec::OutputLine]) {
+    /// Returns whether this batch carried the announcement, so the caller can
+    /// end a readiness wait rather than letting it expire.
+    fn read(&self, lines: &[exec::OutputLine]) -> bool {
         if self.announced() {
-            return;
+            return false;
         }
         for line in lines {
             if let Some(found) = exec::detect_url::announcement(&line.text) {
                 self.claim(ANNOUNCED, &found.url);
-                return;
+                return true;
             }
         }
+        false
     }
 }
 

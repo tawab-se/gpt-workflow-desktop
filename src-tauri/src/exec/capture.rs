@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::kill::kill_tree;
@@ -56,6 +56,17 @@ pub enum StopWhen {
         url: Option<String>,
         bound: Duration,
         grace: Duration,
+        /// Set by the caller's emitter the moment the server announces its
+        /// address, ending the wait early.
+        ///
+        /// Without this, readiness is a fixed sleep, and the caller then reports
+        /// whatever it happened to have seen by the time it expired. On a
+        /// machine where `npm run dev` takes longer than the grace period to
+        /// print its banner — Windows, routinely — that produced a visible
+        /// "did not report an address" error a moment before the address
+        /// arrived. Waiting for the announcement instead makes the outcome
+        /// depend on the server rather than on how fast the machine is.
+        announced: Option<Arc<Notify>>,
     },
 }
 
@@ -95,9 +106,14 @@ pub async fn drive(
     let mut flush = tokio::time::interval(Duration::from_millis(50));
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let (bound, readiness_url, grace) = match &stop {
-        StopWhen::Exit => (timeout, None, None),
-        StopWhen::Ready { url, bound, grace } => (*bound, url.clone(), Some(*grace)),
+    let (bound, readiness_url, grace, announced) = match &stop {
+        StopWhen::Exit => (timeout, None, None, None),
+        StopWhen::Ready {
+            url,
+            bound,
+            grace,
+            announced,
+        } => (*bound, url.clone(), Some(*grace), announced.clone()),
     };
     let deadline = tokio::time::sleep(bound);
     tokio::pin!(deadline);
@@ -121,7 +137,24 @@ pub async fn drive(
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
-            (None, Some(grace)) => tokio::time::sleep(grace).await,
+            // The grace period is a floor, not the answer: it exists to catch
+            // a command that dies immediately. An address announced after it
+            // still ends the wait, so a slow start is not reported as a
+            // missing address.
+            (None, Some(grace)) => match announced {
+                Some(signal) => {
+                    // Subscribe *before* sleeping, so an address announced
+                    // during the grace period is still caught: `notified()`
+                    // only observes notifications after the future exists, and
+                    // waiting on it afterwards would miss one already sent and
+                    // then hang for a second that never comes.
+                    let waiting = signal.notified();
+                    tokio::pin!(waiting);
+                    tokio::time::sleep(grace).await;
+                    waiting.await;
+                }
+                None => tokio::time::sleep(grace).await,
+            },
             (None, None) => std::future::pending::<()>().await,
         }
     };
@@ -309,6 +342,9 @@ mod tests {
                 url: None,
                 bound: Duration::from_secs(10),
                 grace: Duration::from_millis(100),
+                // No signal: this test asserts the grace period alone still
+                // calls a surviving process ready.
+                announced: None,
             },
             Duration::from_secs(10),
             CancellationToken::new(),
@@ -336,6 +372,66 @@ mod tests {
             "the late banner never reached the emitter: {seen:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bug this fixes, on Windows: `npm run dev` for Next.js takes longer
+    /// than the grace period to print its banner, so readiness expired first
+    /// and the caller reported "did not report an address" a moment before the
+    /// address arrived. Readiness now waits for the announcement.
+    #[tokio::test]
+    async fn readiness_waits_for_an_address_announced_after_the_grace_period() {
+        let dir = std::env::temp_dir().join(format!("devloop-announced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("start.log");
+
+        // Silent for longer than the grace period, then announces.
+        let running = super::super::spawn::spawn(&StageCommand {
+            command: "sleep 0.4; echo 'Local:   http://localhost:3000'; sleep 5",
+            shell: Shell::Sh,
+            cwd: &dir,
+            env: &[],
+        })
+        .expect("spawn");
+
+        let announced = Arc::new(Notify::new());
+        let signal = Arc::clone(&announced);
+        let emitter: Emitter = Arc::new(move |lines: &[OutputLine]| {
+            if lines
+                .iter()
+                .any(|l| l.text.contains("http://localhost:3000"))
+            {
+                signal.notify_waiters();
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = drive(
+            running,
+            &log,
+            StopWhen::Ready {
+                url: None,
+                bound: Duration::from_secs(10),
+                // Well under the 400ms the command stays silent, so the old
+                // behaviour would have returned before the address appeared.
+                grace: Duration::from_millis(100),
+                announced: Some(Arc::clone(&announced)),
+            },
+            Duration::from_secs(10),
+            CancellationToken::new(),
+            emitter,
+        )
+        .await
+        .expect("drive");
+
+        assert!(
+            matches!(outcome, Outcome::Ready { .. }),
+            "a surviving server is ready",
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "readiness must wait for the announcement, not just the grace period",
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
