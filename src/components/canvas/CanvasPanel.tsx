@@ -81,6 +81,17 @@ export function CanvasPanel() {
   const url = appUrl || served?.url || "";
   const valid = url.length > 0 && isHttpUrl(url);
 
+  /**
+   * Bumped to ask the static server again.
+   *
+   * Whether a project has a page to serve is a fact about its files, and that
+   * changes: applying a change is what creates `index.html` for a project that
+   * had nothing. Asking once on mount answered "there is no index.html" and
+   * cached it, so a hand-written HTML project stayed on the empty state
+   * showing a start command it does not need.
+   */
+  const [serveAttempt, setServeAttempt] = useState(0);
+
   // A project that announces its own address is left to do so. One that does
   // not is served here, and stops being served when this pane goes away.
   useEffect(() => {
@@ -97,7 +108,18 @@ export function CanvasPanel() {
       live = false;
       void ipc.stopPreviewServer(projectId);
     };
-  }, [projectId, appUrl]);
+  }, [projectId, appUrl, serveAttempt]);
+
+  // A run that finished may have written the very file that makes this project
+  // servable, so the question is asked again rather than kept from mount.
+  useEffect(() => {
+    const unlisten = ipc.onRunComplete(({ status }) => {
+      if (status === "succeeded") setServeAttempt((n) => n + 1);
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, []);
 
   const check = useCallback(async () => {
     if (!valid) return;
@@ -296,6 +318,11 @@ export function CanvasPanel() {
               <StartProjectButton
                 projectId={project.id}
                 configuredUrl={appUrl || undefined}
+                // A project served as static files needs no start command, so
+                // the button must not ask for one. Retrying is what the user
+                // reaches for after adding a page by hand, and costs a
+                // directory read.
+                onRecheck={() => setServeAttempt((n) => n + 1)}
                 onStarted={() => {
                   setReloadKey((key) => key + 1);
                   void check();

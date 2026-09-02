@@ -19,12 +19,22 @@ export function StartProjectButton({
   projectId,
   configuredUrl,
   onStarted,
+  onRecheck,
 }: {
   projectId: number;
   /** The project's saved app URL, to compare against what the server reports. */
   configuredUrl?: string;
   /** Called with the address the server reported, when it reported one. */
   onStarted?: (url: string | null) => void;
+  /**
+   * Ask again whether the project can be served as static files.
+   *
+   * A project with no start command is not necessarily unrunnable: a
+   * hand-written HTML project is served directly, and whether it *can* be
+   * depends on a file existing. Offering to re-check is more useful than
+   * sending the user to set a command they do not need.
+   */
+  onRecheck?: () => void;
 }) {
   const openProjectSettings = useLayoutStore((s) => s.openProjectSettings);
   const [plan, setPlan] = useState<ipc.StartPlan | null>(null);
@@ -138,17 +148,24 @@ export function StartProjectButton({
   // where to set one.
   if (plan.command === null) {
     return (
-      <div className="flex flex-col items-center gap-1.5">
+      <div className="flex flex-col items-center gap-2">
+        {onRecheck && (
+          <Button size="sm" variant="outline" onClick={onRecheck}>
+            Look again
+          </Button>
+        )}
+        <p className="text-muted-foreground max-w-xs text-center text-xs">
+          A project with a page of its own is served here directly. One that
+          runs its own server needs a start command.
+        </p>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
+          className="text-muted-foreground hover:text-foreground"
           onClick={() => openProjectSettings(projectId, "commands")}
         >
           Set a start command
         </Button>
-        <p className="text-muted-foreground max-w-xs text-center text-xs">
-          This project has no start command saved, so there is nothing to run yet.
-        </p>
       </div>
     );
   }

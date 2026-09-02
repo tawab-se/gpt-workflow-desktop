@@ -191,6 +191,35 @@ pub fn site_root(project_root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The case a hand-written project starts from: an empty folder, then one
+    /// `index.html` written into its root. Nothing about it needs a build step
+    /// or a start command, and the preview has to find it.
+    #[test]
+    fn an_index_written_into_an_empty_root_is_servable() {
+        let root = scratch("bare-index");
+        std::fs::create_dir_all(&root).unwrap();
+        // Before the page exists there is nothing to serve, which is why the
+        // answer has to be asked again after a change is applied.
+        assert_eq!(site_root(&root), None);
+
+        std::fs::write(root.join("index.html"), "<h1>hospital</h1>").unwrap();
+        assert_eq!(site_root(&root).as_deref(), Some(root.as_path()));
+    }
+
+    /// A built output takes precedence over the source that produced it, so a
+    /// project with both serves the built page.
+    #[test]
+    fn a_built_directory_wins_over_the_project_root() {
+        let root = scratch("dist-wins");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("index.html"), "source").unwrap();
+        std::fs::write(root.join("dist/index.html"), "built").unwrap();
+        assert_eq!(
+            site_root(&root).as_deref(),
+            Some(root.join("dist").as_path())
+        );
+    }
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
