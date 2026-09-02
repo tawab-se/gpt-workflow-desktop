@@ -1,17 +1,14 @@
 //! OpenAI Responses API transport. It is intentionally only transport:
 //! filesystem tools and the multi-round loop live in `agent/`.
 
-use std::time::Duration;
-
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::retry;
 use super::{ModelError, Sink, Usage};
 use crate::secrets;
-
-const MAX_RETRIES: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct ResponsesRequest {
@@ -65,7 +62,7 @@ pub struct ResponsesProvider {
 impl ResponsesProvider {
     pub fn new(account: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: retry::client(),
             account: account.into(),
         }
     }
@@ -102,21 +99,59 @@ impl ResponsesProvider {
             prompt_cache_key: req.cache_key.as_deref(),
         };
 
-        for attempt in 1..=MAX_RETRIES {
-            let response = self
+        // Two counters, because the two failures are paced differently: a
+        // provider saying "not now" gets a few quick attempts, a network that
+        // is simply absent gets five minutes. See `model::retry`.
+        let mut status_attempt = 0u32;
+        let mut network_attempt = 0u32;
+        let waiting_since = std::time::Instant::now();
+
+        loop {
+            let sent = self
                 .client
                 .post(&url)
                 .bearer_auth(&key)
                 .json(&body)
                 .send()
-                .await?;
+                .await;
+
+            let response = match sent {
+                Ok(response) => response,
+                Err(error) => {
+                    // The request never reached the provider, so nothing was
+                    // charged and nothing was acted on — waiting for the
+                    // network to come back is safe and usually works. The
+                    // orchestrator's cancellation select wraps this whole
+                    // call, so Stop interrupts the wait.
+                    if !retry::is_network_failure(&error)
+                        || !retry::within_budget(waiting_since.elapsed())
+                    {
+                        return Err(error.into());
+                    }
+                    network_attempt += 1;
+                    // Say why, and that it is still trying: "Thinking…" for
+                    // five minutes describes the one thing that is not
+                    // happening.
+                    sink.on_status(&retry::network_status(
+                        &error,
+                        network_attempt,
+                        waiting_since.elapsed(),
+                    ));
+                    tokio::time::sleep(retry::backoff(network_attempt)).await;
+                    continue;
+                }
+            };
+
             let status = response.status();
             if status.is_success() {
                 return consume(response, sink).await;
             }
             let text = response.text().await.unwrap_or_default();
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_RETRIES {
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt - 1))).await;
+            status_attempt += 1;
+            if (status.as_u16() == 429 || status.is_server_error())
+                && status_attempt < retry::MAX_STATUS_RETRIES
+            {
+                tokio::time::sleep(retry::backoff(status_attempt)).await;
                 continue;
             }
             let message = serde_json::from_str::<Value>(&text)
@@ -131,9 +166,6 @@ impl ResponsesProvider {
                 });
             return Err(ModelError::Provider(super::bounded_error(message)));
         }
-        Err(ModelError::Provider(
-            "Responses request exhausted retries".into(),
-        ))
     }
 }
 

@@ -1,19 +1,18 @@
 //! Native Anthropic Messages API transport.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use base64::Engine;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use super::retry;
 use super::{ChatRequest, Completion, ModelError, Provider, Sink, ToolCall, ToolChoice, Usage};
 use crate::secrets;
 use crate::store::messages::Role;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const MAX_RETRIES: u32 = 3;
 const DEFAULT_MAX_TOKENS: i64 = 16_384;
 
 pub struct AnthropicProvider {
@@ -24,7 +23,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(account: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: retry::client(),
             account: account.into(),
         }
     }
@@ -56,29 +55,55 @@ impl AnthropicProvider {
             "stream": true,
         });
 
-        for attempt in 1..=MAX_RETRIES {
-            let response = self
+        // See `model::retry`: a provider declining gets a few quick attempts,
+        // a network that is absent gets five minutes.
+        let mut status_attempt = 0u32;
+        let mut network_attempt = 0u32;
+        let waiting_since = std::time::Instant::now();
+        loop {
+            let sent = self
                 .client
                 .post(&url)
                 .header("x-api-key", &key)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .json(&body)
                 .send()
-                .await?;
+                .await;
+            let response = match sent {
+                Ok(response) => response,
+                Err(error) => {
+                    if !retry::is_network_failure(&error)
+                        || !retry::within_budget(waiting_since.elapsed())
+                    {
+                        return Err(error.into());
+                    }
+                    network_attempt += 1;
+                    // Say why, and that it is still trying: "Thinking…" for
+                    // five minutes describes the one thing that is not
+                    // happening.
+                    sink.on_status(&retry::network_status(
+                        &error,
+                        network_attempt,
+                        waiting_since.elapsed(),
+                    ));
+                    tokio::time::sleep(retry::backoff(network_attempt)).await;
+                    continue;
+                }
+            };
             let status = response.status();
             if status.is_success() {
                 return consume_stream(response, sink).await;
             }
             let text = response.text().await.unwrap_or_default();
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_RETRIES {
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt - 1))).await;
+            status_attempt += 1;
+            if (status.as_u16() == 429 || status.is_server_error())
+                && status_attempt < retry::MAX_STATUS_RETRIES
+            {
+                tokio::time::sleep(retry::backoff(status_attempt)).await;
                 continue;
             }
             return Err(provider_error(status, &text));
         }
-        Err(ModelError::Provider(
-            "Anthropic request exhausted retries".into(),
-        ))
     }
 }
 
