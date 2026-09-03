@@ -517,6 +517,11 @@ mod tests {
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, body).unwrap();
         }
+        /// Gated like its callers: every test that reads a file back is
+        /// `#[cfg(unix)]`, because the export path being checked relies on
+        /// symlinks. Without the same gate this is dead code on Windows,
+        /// which CI treats as an error.
+        #[cfg(unix)]
         fn read(&self, relative: &str) -> Option<String> {
             std::fs::read_to_string(self.0.join(relative)).ok()
         }

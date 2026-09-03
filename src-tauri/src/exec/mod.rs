@@ -179,6 +179,10 @@ impl Processes {
 mod tests {
     use super::*;
 
+    /// Gated like its only caller, which is `#[cfg(unix)]` — the process
+    /// tracking it exercises uses signals. Ungated it is dead code on
+    /// Windows, and CI builds with `-D warnings`.
+    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "devloop-processes-{name}-{}-{:?}",
