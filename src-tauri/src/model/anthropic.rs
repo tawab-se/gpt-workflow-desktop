@@ -564,6 +564,9 @@ fn provider_error(status: reqwest::StatusCode, body: &str) -> ModelError {
                 body.to_owned()
             }
         });
+    if super::is_context_overflow(status, body, &message) {
+        return ModelError::ContextOverflow(super::bounded_error(message));
+    }
     ModelError::Provider(super::bounded_error(message))
 }
 

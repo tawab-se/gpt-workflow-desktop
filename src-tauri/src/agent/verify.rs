@@ -1,13 +1,23 @@
 //! Runs a project's own build or test command against the turn-local proposal
 //! draft, without writing a byte into the registered project.
 //!
-//! The draft is rehearsed in a throwaway export of `HEAD`: `checkout_tree` with
-//! a `target_dir` writes the tracked tree somewhere else and leaves the
-//! repository's index, refs, and working tree alone — unlike a worktree, which
-//! would need a branch and an entry in the repository's worktree registry.
+//! The draft is rehearsed in a throwaway copy of the project as it is right
+//! now: every file Git does not ignore, including the ones the user has edited
+//! and not committed. Nothing is written into the registered project — the copy
+//! is a directory this verification owns and deletes.
 //!
-//! Dependency caches are the one thing the export cannot supply, because they
-//! are ignored and therefore not in the tree. A short allowlist of them is
+//! It used to export `HEAD` instead, which measured a tree that in general does
+//! not exist. Anyone mid-work has uncommitted changes, so a verification could
+//! pass while the real apply broke, or fail on a problem the user had already
+//! fixed. Rehearsing a change is only worth the build if it rehearses against
+//! the tree the change will actually land on.
+//!
+//! Git is still required, for the ignore rules: they are what keeps
+//! `node_modules` and `target` out of the copy, and `.gitignore` semantics come
+//! from the repository. A repository with no commits works fine.
+//!
+//! Dependency caches are the one thing the copy cannot supply, because they
+//! are ignored and therefore skipped. A short allowlist of them is
 //! symlinked in from the real project so the build can resolve. That link is
 //! writable, which is why only BUILD and TEST are reachable here (section 12
 //! still holds: the model names a stage, never a command) and why a command
@@ -18,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use git2::build::CheckoutBuilder;
 use git2::Repository;
+use ignore::WalkBuilder;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::{self, Exit, Outcome, StopWhen};
@@ -46,10 +56,8 @@ const LINKED_DEPENDENCY_DIRS: &[&str] = &[
 /// on, not an error: none of them means the draft is bad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Not a Git project — there is no tree to export.
+    /// Not a Git project, so there are no ignore rules to copy the project by.
     NotGit,
-    /// The repository has no commits yet, so there is nothing to export.
-    UnbornHead,
     /// No command is configured for the stage, or it is disabled.
     NotConfigured,
 }
@@ -58,7 +66,6 @@ impl Unavailable {
     pub fn code(self) -> &'static str {
         match self {
             Unavailable::NotGit => "not_git",
-            Unavailable::UnbornHead => "unborn_head",
             Unavailable::NotConfigured => "not_configured",
         }
     }
@@ -67,9 +74,6 @@ impl Unavailable {
         match self {
             Unavailable::NotGit => {
                 "this project is not a Git repository, so the draft cannot be rehearsed in isolation"
-            }
-            Unavailable::UnbornHead => {
-                "this repository has no commits yet, so there is no tree to rehearse against"
             }
             Unavailable::NotConfigured => {
                 "no command is configured for this stage; propose without verifying, or ask the user to configure one"
@@ -109,8 +113,69 @@ pub struct VerifyRequest<'a> {
     pub cancel: CancellationToken,
 }
 
-/// Exports `HEAD`, lays the draft over it, links dependency caches, and runs
-/// the stage command there. The workspace is removed before returning, whatever
+/// Rehearse a draft against the project's own command for `stage`.
+///
+/// The command lookup, the workspace path, and the git check are the same
+/// whether the model asked for this or the harness did, so they live here
+/// rather than in either caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn rehearse<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &crate::store::Db,
+    root: &Path,
+    project_id: i64,
+    message_id: i64,
+    stage: Stage,
+    draft: &[(String, Option<String>)],
+    timeout: Duration,
+    max_excerpt_chars: usize,
+    cancel: &CancellationToken,
+) -> Result<Verified, String> {
+    let command = db
+        .with(|connection| crate::store::projects::commands_for(connection, project_id))
+        .map_err(|error| format!("verify_unavailable: {error}"))?
+        .into_iter()
+        .find(|candidate| candidate.stage == stage);
+    let runs_dir =
+        crate::platform::runs_dir(app).map_err(|error| format!("verify_unavailable: {error}"))?;
+    let workspace = workspace_dir(&runs_dir, message_id);
+    verify(VerifyRequest {
+        root,
+        // Re-checked rather than trusted, so a repository that went away
+        // mid-turn is a clean `not_git` result and not an error.
+        is_git: git2::Repository::open(root).is_ok(),
+        stage,
+        command: command.as_ref(),
+        draft,
+        workspace: &workspace,
+        timeout,
+        max_excerpt_chars,
+        cancel: cancel.clone(),
+    })
+    .await
+}
+
+/// Which verifiable stage this project can actually rehearse with, preferring
+/// the build: it is the cheaper of the two, and the failure it catches — a
+/// change that does not compile — is the one that matters most.
+pub fn stage_to_rehearse(db: &crate::store::Db, project_id: i64) -> Option<Stage> {
+    let commands = db
+        .with(|connection| crate::store::projects::commands_for(connection, project_id))
+        .ok()?;
+    [Stage::Build, Stage::Test].into_iter().find(|stage| {
+        commands.iter().any(|command| {
+            command.stage == *stage
+                && command.enabled
+                && command
+                    .command
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    })
+}
+
+/// Copies the project as it stands, lays the draft over it, links dependency
+/// caches, and runs the stage command there. The workspace is removed before returning, whatever
 /// the outcome.
 pub async fn verify(req: VerifyRequest<'_>) -> Result<Verified, String> {
     if !req.is_git {
@@ -149,10 +214,14 @@ async fn run_in_export(
     command_text: &str,
 ) -> Result<Verified, String> {
     let tree_dir = req.workspace.join("tree");
-    let linked = match export_head(req.root, &tree_dir) {
+    let linked = match export_working_tree(req.root, &tree_dir) {
         Ok(()) => link_dependencies(req.root, &tree_dir),
-        Err(ExportError::UnbornHead) => return Ok(Verified::Unavailable(Unavailable::UnbornHead)),
-        Err(ExportError::Git(error)) => return Err(format!("git: {error}")),
+        Err(ExportError::TooLarge(limit)) => {
+            return Err(format!(
+                "this project has more than {limit} files to copy, which is too large to rehearse a draft in; propose without verifying"
+            ))
+        }
+        Err(ExportError::Io(error)) => return Err(format!("could not copy the project: {error}")),
     };
     lay_draft_over(&tree_dir, req.draft)?;
 
@@ -211,34 +280,80 @@ async fn run_in_export(
     }))
 }
 
+/// The most files a rehearsal will copy.
+///
+/// A project whose unignored file count runs into six figures is a monorepo or
+/// a mistake, and either way copying it is not the way to rehearse one edit.
+/// Refusing is better than filling the user's disk: the model is told the
+/// project is too large to rehearse and proposes without it.
+const MAX_EXPORT_FILES: usize = 20_000;
+
 enum ExportError {
-    UnbornHead,
-    Git(git2::Error),
+    TooLarge(usize),
+    Io(std::io::Error),
 }
 
-/// Writes the tree at `HEAD` into `target`, leaving the repository untouched:
-/// no index update, no ref moved, no worktree registered.
-fn export_head(root: &Path, target: &Path) -> Result<(), ExportError> {
-    let repo = Repository::open(root).map_err(ExportError::Git)?;
-    let head = repo
-        .head()
-        .ok()
-        .and_then(|reference| reference.target())
-        .ok_or(ExportError::UnbornHead)?;
-    let commit = repo.find_commit(head).map_err(ExportError::Git)?;
-    let object = commit.as_object().clone();
-
-    std::fs::create_dir_all(target)
-        .map_err(|error| ExportError::Git(git2::Error::from_str(&error.to_string())))?;
-
-    let mut checkout = CheckoutBuilder::new();
-    checkout
-        .target_dir(target)
-        .update_index(false)
-        .recreate_missing(true)
-        .force();
-    repo.checkout_tree(&object, Some(&mut checkout))
-        .map_err(ExportError::Git)
+/// Copies the project as it stands into `target`, skipping whatever Git
+/// ignores, and leaving the real project untouched.
+///
+/// `WalkBuilder` is the same walker the retrieval tools use, so "what counts as
+/// part of the project" is one answer in one place: tracked files, the user's
+/// uncommitted edits, untracked files that are not ignored — and none of the
+/// ignored caches, which are symlinked in afterwards instead.
+fn export_working_tree(root: &Path, target: &Path) -> Result<(), ExportError> {
+    std::fs::create_dir_all(target).map_err(ExportError::Io)?;
+    let mut copied = 0usize;
+    // `git_ignore` and friends are on by default; `hidden(false)` keeps
+    // dotfiles, which are configuration a build usually needs.
+    let walk = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .follow_links(false)
+        .build();
+    for entry in walk {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        // The repository itself is never part of a rehearsal: it is large, and
+        // a build that reads it would be reading history the draft has not
+        // changed.
+        if relative.components().any(|part| part.as_os_str() == ".git") {
+            continue;
+        }
+        let destination = target.join(relative);
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if is_dir {
+            // Created even when empty: a build can expect a directory to be
+            // there without anything in it.
+            std::fs::create_dir_all(&destination).map_err(ExportError::Io)?;
+            continue;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            // A symlink or a socket. Not copied: following it could leave the
+            // project, and a rehearsal has no need of either.
+            continue;
+        }
+        copied += 1;
+        if copied > MAX_EXPORT_FILES {
+            return Err(ExportError::TooLarge(MAX_EXPORT_FILES));
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(ExportError::Io)?;
+        }
+        // `copy` carries the permission bits, so an executable script stays
+        // executable in the rehearsal.
+        std::fs::copy(entry.path(), &destination).map_err(ExportError::Io)?;
+    }
+    Ok(())
 }
 
 /// Symlinks the dependency caches Git ignores. Returns those actually linked.
@@ -324,7 +439,27 @@ fn parse_env(raw: &str) -> Vec<(String, String)> {
 /// spending the turn in the project's build system.
 #[derive(Debug, Default)]
 pub struct VerifyBudget {
+    /// The last rehearsal this turn ran, whoever asked for it. Two questions
+    /// are answered from it: whether the current draft has already been
+    /// rehearsed (so the build is not repeated), and whether it is known not
+    /// to build (so it is not proposed).
+    pub last: Option<Rehearsed>,
     used: i64,
+}
+
+/// One rehearsal's verdict, against the draft it ran on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehearsed {
+    pub revision: Option<String>,
+    pub passed: bool,
+}
+
+impl VerifyBudget {
+    /// What is known about `revision`: `None` when it has not been rehearsed.
+    pub fn verdict_for(&self, revision: Option<&str>) -> Option<bool> {
+        let last = self.last.as_ref()?;
+        (last.revision.as_deref() == revision).then_some(last.passed)
+    }
 }
 
 impl VerifyBudget {
@@ -448,6 +583,8 @@ mod tests {
 
     /// The property the whole design exists for: the draft must never reach the
     /// registered project, whatever the command does.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_real_tree_is_never_written_to() {
         let scratch = Scratch::new("isolation");
@@ -478,6 +615,8 @@ mod tests {
 
     /// A failing build is a normal result, reported with its exit code and
     /// output — that is the entire point of the tool.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_command_reports_its_output() {
         let scratch = Scratch::new("failing");
@@ -499,6 +638,8 @@ mod tests {
 
     /// A draft delete has to be visible as an absence, or the model cannot
     /// rehearse a removal.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_drafted_delete_removes_the_file_from_the_export() {
         let scratch = Scratch::new("delete");
@@ -518,6 +659,8 @@ mod tests {
     }
 
     /// A create is the operation the whole delete-only investigation was about.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_drafted_create_appears_in_the_export() {
         let scratch = Scratch::new("create");
@@ -545,6 +688,8 @@ mod tests {
 
     /// Ignored dependency caches are linked so a build can resolve; tracked
     /// directories are not, because the export already has them.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn ignored_dependency_caches_are_linked() {
         let scratch = Scratch::new("deps");
@@ -570,6 +715,8 @@ mod tests {
 
     /// The workspace is a rehearsal space, not a run artifact; nothing of it
     /// should survive the call.
+    // Runs the fixture's command through `sh`; Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_workspace_is_removed_afterwards() {
         let scratch = Scratch::new("cleanup");
@@ -608,23 +755,87 @@ mod tests {
         ));
     }
 
+    /// A brand-new project with nothing committed is exactly when a scaffold
+    /// most wants rehearsing. Copying the working tree needs no commit, so
+    /// this used to be refused and no longer is.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn an_unborn_head_is_a_result_not_an_error() {
+    async fn a_repository_with_no_commits_can_still_be_verified() {
         let scratch = Scratch::new("unborn");
         let repo = Repository::init(scratch.path()).unwrap();
         let mut config = repo.config().unwrap();
         config.set_str("user.name", "Test").unwrap();
         config.set_str("user.email", "test@local").unwrap();
+        scratch.write("index.html", "<h1>fresh</h1>");
         let workspace = std::env::temp_dir().join(format!("devloop-ws-unb-{}", std::process::id()));
 
-        let cmd = command(Some("true"));
+        let cmd = command(Some("test -f index.html"));
         let result = verify(request(&scratch, &workspace, &cmd, &[]))
             .await
             .unwrap();
-        assert!(matches!(
-            result,
-            Verified::Unavailable(Unavailable::UnbornHead)
+        match result {
+            Verified::Ran(ran) => assert!(ran.passed, "{}", ran.excerpt),
+            other => panic!("expected the command to run, got {other:?}"),
+        }
+    }
+
+    /// The reason this export changed.
+    ///
+    /// `HEAD` is not what the change will land on: anyone mid-work has
+    /// uncommitted edits, and rehearsing against the last commit could pass a
+    /// draft that breaks the real tree, or fail one the user had already
+    /// fixed. `HEAD` here says `original` and the working tree says
+    /// `modified`, so the command passes only if the rehearsal read the
+    /// working tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uncommitted_work_is_part_of_what_is_verified() {
+        let scratch = Scratch::new("uncommitted");
+        // `project` commits `src/a.txt` as "original".
+        project(&scratch);
+        // Two things `HEAD` cannot see: an edit to a committed file, and a
+        // file that was never added.
+        scratch.write("src/a.txt", "modified\n");
+        scratch.write("untracked.txt", "new file\n");
+        let workspace = std::env::temp_dir().join(format!("devloop-ws-unc-{}", std::process::id()));
+
+        let cmd = command(Some("grep -q modified src/a.txt && test -f untracked.txt"));
+        let result = verify(request(&scratch, &workspace, &cmd, &[]))
+            .await
+            .unwrap();
+        match result {
+            Verified::Ran(ran) => assert!(
+                ran.passed,
+                "the rehearsal read the committed file, not the working tree: {}",
+                ran.excerpt
+            ),
+            other => panic!("expected the command to run, got {other:?}"),
+        }
+    }
+
+    /// What Git ignores is not part of the project, so it is not copied — the
+    /// caches that matter are symlinked in instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignored_files_are_left_out_of_the_copy() {
+        let scratch = Scratch::new("ignored");
+        project(&scratch);
+        scratch.write(".gitignore", "secrets.env\nbuild/\n");
+        scratch.write("secrets.env", "TOKEN=shh");
+        scratch.write("build/stale.js", "old output");
+        scratch.write("src/app.ts", "export const a = 1;");
+        let workspace = std::env::temp_dir().join(format!("devloop-ws-ign-{}", std::process::id()));
+
+        let cmd = command(Some(
+            "test ! -e secrets.env && test ! -d build && test -f src/app.ts",
         ));
+        let result = verify(request(&scratch, &workspace, &cmd, &[]))
+            .await
+            .unwrap();
+        match result {
+            Verified::Ran(ran) => assert!(ran.passed, "{}", ran.excerpt),
+            other => panic!("expected the command to run, got {other:?}"),
+        }
     }
 
     #[tokio::test]

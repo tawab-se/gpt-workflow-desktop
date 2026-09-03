@@ -14,29 +14,73 @@ pub mod capture;
 pub mod detect_url;
 pub mod excerpt;
 pub mod kill;
+pub mod orphans;
 pub mod port_owner;
 pub mod spawn;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub use capture::{drive, CaptureResult, Emitter, Exit, Outcome, StopWhen};
 pub use spawn::{spawn, OutputLine, Running, Source, StageCommand};
 
-/// Every child DevLoop has started and not yet seen exit. Held in Tauri
+/// Every child DevAssist has started and not yet seen exit. Held in Tauri
 /// managed state. Section 12: the START process is tracked per project; a
 /// new run kills the previous one first; closing the app kills everything.
 #[derive(Default)]
 pub struct Processes {
     start_by_project: Mutex<HashMap<i64, u32>>,
     current_by_run: Mutex<HashMap<i64, u32>>,
+    /// Where the tracked dev servers are written down, so a launch that never
+    /// gets to shut down cleanly can be cleaned up by the next one. `None`
+    /// until the data directory is known, and in tests.
+    record: Mutex<Option<PathBuf>>,
 }
 
 impl Processes {
+    /// Start writing the tracked dev servers to `path` (see `exec::orphans`).
+    pub fn record_at(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.record.lock() {
+            *slot = Some(path);
+        }
+        self.persist();
+    }
+
+    /// Write down what is running now.
+    ///
+    /// Called after every change to the START map, because the file's only job
+    /// is to be right at the moment the process dies — and a crash gives no
+    /// warning. Each entry records when the operating system says the process
+    /// started, which is what makes a pid safe to act on later.
+    fn persist(&self) {
+        let Ok(slot) = self.record.lock() else {
+            return;
+        };
+        let Some(path) = slot.as_ref() else {
+            return;
+        };
+        let Ok(map) = self.start_by_project.lock() else {
+            return;
+        };
+        let tracked = map
+            .iter()
+            .filter_map(|(project_id, pid)| {
+                Some(orphans::Tracked {
+                    pid: *pid,
+                    started_at: orphans::started_at(*pid)?,
+                    project_id: *project_id,
+                })
+            })
+            .collect::<Vec<_>>();
+        orphans::write(path, &tracked);
+    }
+
     pub fn track_start(&self, project_id: i64, pid: u32) {
         if let Ok(mut map) = self.start_by_project.lock() {
             map.insert(project_id, pid);
         }
+        self.persist();
     }
 
     /// Whether a START process for this project is still tracked. Read-only,
@@ -55,6 +99,7 @@ impl Processes {
             .ok()
             .and_then(|mut map| map.remove(&project_id))?;
         kill::kill_tree(pid);
+        self.persist();
         Some(pid)
     }
 
@@ -124,6 +169,77 @@ impl Processes {
                 killed.push(pid);
             }
         }
+        // A clean exit leaves nothing for the next launch to sweep.
+        self.persist();
         killed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "devloop-processes-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir.join(crate::constants::RUNNING_SERVERS_FILE)
+    }
+
+    /// The tracking file is only useful if it is written at the moment a
+    /// server starts — a crash gives no warning, so there is no later moment.
+    ///
+    /// This is the wiring the sweep depends on: `orphans` was written, tested,
+    /// and never called by anything, so nothing was ever recorded and nothing
+    /// was ever swept.
+    ///
+    /// Unix only: it needs a real child process to stand in for a dev server,
+    /// and it kills it at the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_server_is_written_down_and_forgotten_again() {
+        let path = scratch("tracked");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("a stand-in dev server");
+        let pid = child.id();
+
+        let processes = Processes::default();
+        processes.record_at(path.clone());
+        processes.track_start(1, pid);
+
+        let written = orphans::read(&path);
+        assert_eq!(written.len(), 1, "the running server should be recorded");
+        assert_eq!(written[0].pid, pid);
+        assert_eq!(written[0].project_id, 1);
+        assert!(
+            orphans::is_still_the_same_process(&written[0]),
+            "the recorded start time must identify the process it was written for"
+        );
+
+        // A clean shutdown leaves the next launch nothing to sweep.
+        processes.kill_all();
+        assert!(
+            orphans::read(&path).is_empty(),
+            "a clean exit should leave no orphans behind"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Until the data directory is known there is nowhere to write, and that
+    /// must not be a panic or a stray file in the working directory.
+    #[test]
+    fn tracking_without_a_record_path_is_harmless() {
+        let processes = Processes::default();
+        // Never killed by this test: only the map is touched.
+        processes.track_start(1, std::process::id());
+        assert!(processes.has_start(1));
     }
 }

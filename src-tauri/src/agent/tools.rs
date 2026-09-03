@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -62,6 +63,11 @@ pub const DECLARED_TOOLS: [&str; 7] = [
     REPLACE_FILE,
     DELETE_FILE,
 ];
+
+/// The most of a fetched page that is ever held in memory. Enforced against
+/// the stated length and again as the bytes arrive, so a server that lies
+/// about `Content-Length` cannot get past it.
+const MAX_FETCH_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_LIST_RESULTS: i64 = 200;
 const MAX_EXTENSIONS: usize = 20;
@@ -375,18 +381,51 @@ pub fn availability(db: &Db, root: &Path, project_id: i64) -> Availability {
     }
 }
 
+/// Whether a tool can run alongside its neighbours in the same round.
+///
+/// Only the ones that read: reading files, searching, inspecting symbols or
+/// paths, git context, run diagnostics, the project overview, a URL fetch.
+/// They touch nothing the round shares, so four reads in one round can be four
+/// reads at once instead of four round trips of one.
+///
+/// Everything else runs alone and in order. Draft edits must apply in the
+/// order the model wrote them, verification runs a command, and a question to
+/// the user blocks the turn — none of those are safe to interleave, and none
+/// of them is what a round spends its time on anyway.
+pub fn is_parallel_safe(name: &str) -> bool {
+    TOOL_CATALOG
+        .iter()
+        .find(|definition| definition.name == name)
+        .is_some_and(|definition| {
+            matches!(
+                definition.authority,
+                ToolAuthority::ReadProject | ToolAuthority::ReadExternal
+            )
+        })
+}
+
+/// Whether this harness is the one that runs the tool.
+///
+/// Two tools in the catalog are not ours to run: `web_search` is executed by
+/// the provider, and `propose_changeset` ends the turn rather than producing a
+/// result. Everything else — `fetch_url` included — is dispatched by
+/// `ToolExecution::execute`.
+///
+/// This used to exclude the whole `ReadExternal` authority, which swept up
+/// `fetch_url` along with `web_search`. The tool was still offered to the
+/// model whenever external access was on, so calling it came back
+/// `unsupported_tool`, and calling it twice ended the turn — a tool that was
+/// advertised, implemented, and impossible to use.
 pub fn is_local(name: &str) -> bool {
     TOOL_CATALOG.iter().any(|definition| {
         definition.name == name
-            && !matches!(
-                definition.authority,
-                ToolAuthority::ReadExternal | ToolAuthority::FinalizeProposal
-            )
+            && name != "web_search"
+            && definition.authority != ToolAuthority::FinalizeProposal
     })
 }
 
 pub fn supported_names() -> &'static str {
-    "Only tools selected by the active DevLoop capability registry are supported"
+    "Only tools selected by the active DevAssist capability registry are supported"
 }
 
 pub fn specs(
@@ -752,8 +791,8 @@ struct UserInputArgs {
     options: Vec<super::user_input::UserInputOption>,
 }
 
-pub struct ToolExecution<'a> {
-    pub app: &'a tauri::AppHandle,
+pub struct ToolExecution<'a, R: tauri::Runtime> {
+    pub app: &'a tauri::AppHandle<R>,
     pub call_id: &'a str,
     pub cancellation: &'a tokio_util::sync::CancellationToken,
     pub db: &'a Db,
@@ -821,7 +860,7 @@ pub fn seed_revisions(req: &crate::model::ChatRequest) -> Mutex<HashSet<String>>
     Mutex::new(set)
 }
 
-impl ToolExecution<'_> {
+impl<R: tauri::Runtime> ToolExecution<'_, R> {
     pub async fn execute(&self, name: &str, arguments: &str) -> Result<ToolOutput, String> {
         match name {
             LIST_PROJECT_FILES => self.list(arguments),
@@ -1934,6 +1973,28 @@ impl ToolExecution<'_> {
             ));
         }
 
+        // A name check is not an address check: `intranet.example.com` is a
+        // perfectly public-looking name that can resolve to 10.0.0.5, and the
+        // page that suggested this URL to the model is not necessarily
+        // trustworthy. Resolve first and judge what it actually points at.
+        let port = url.port_or_known_default().unwrap_or(443);
+        let resolved = {
+            let lookup = format!("{host}:{port}");
+            tokio::net::lookup_host(lookup)
+                .await
+                .map_err(|error| format!("fetch_failed: {host} could not be resolved: {error}"))?
+                .map(|address| address.ip())
+                .collect::<Vec<_>>()
+        };
+        if resolved.is_empty() {
+            return Err(format!("fetch_failed: {host} resolved to no addresses"));
+        }
+        if let Some(private) = resolved.iter().find(|ip| is_private_address(ip)) {
+            return Err(format!(
+                "blocked_host: `{host}` resolves to {private}, a private, loopback, or link-local address"
+            ));
+        }
+
         let response = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(
                 self.timeout_seconds.clamp(1, 60) as u64,
@@ -1967,13 +2028,25 @@ impl ToolExecution<'_> {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("fetch_failed: {error}"))?;
-        if body.len() > 8 * 1024 * 1024 {
+        // Stated size first, then the real thing as it arrives. Reading the
+        // whole body and *then* measuring it meant the ceiling could only
+        // report a page that had already been downloaded into memory.
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_FETCH_BYTES as u64)
+        {
             return Err("too_large: the page exceeds 8 MB".into());
         }
+        let mut collected: Vec<u8> = Vec::new();
+        let mut stream = std::pin::pin!(response.bytes_stream());
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| format!("fetch_failed: {error}"))?;
+            if collected.len() + chunk.len() > MAX_FETCH_BYTES {
+                return Err("too_large: the page exceeds 8 MB".into());
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&collected).into_owned();
         let text = strip_markup(&body);
         let truncated = text.chars().count() > max_chars;
         let text: String = text.chars().take(max_chars).collect();
@@ -2079,54 +2152,44 @@ impl ToolExecution<'_> {
             }
         }
 
-        let command = self
-            .db
-            .with(|connection| crate::store::projects::commands_for(connection, self.project_id))
-            .map_err(|error| format!("verify_unavailable: {error}"))?
-            .into_iter()
-            .find(|candidate| candidate.stage == stage);
-
         // The draft is resolved here, while the lock is held, and the guard is
         // dropped before the build starts.
-        let draft: Vec<(String, Option<String>)> = {
-            let proposal = self
-                .proposal
-                .lock()
-                .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
-            proposal
-                .paths()
-                .into_iter()
-                .filter_map(|path| {
-                    proposal
-                        .effective_content(&path)
-                        .map(|content| (path, content.map(str::to_owned)))
-                })
-                .collect()
-        };
+        let draft = draft_snapshot(self.proposal)?;
         if draft.is_empty() {
             return Err("proposal_empty: there is no draft to verify".into());
         }
+        let revision = self
+            .proposal
+            .lock()
+            .ok()
+            .and_then(|proposal| proposal.revision().map(str::to_owned));
 
-        let runs_dir = crate::platform::runs_dir(self.app)
-            .map_err(|error| format!("verify_unavailable: {error}"))?;
-        let workspace = super::verify::workspace_dir(&runs_dir, self.message_id);
-
-        let verified = super::verify::verify(super::verify::VerifyRequest {
-            root: self.root,
-            // The registry only offers this tool when Git is available; this
-            // re-checks rather than trusting that, so a repository that went
-            // away mid-turn is a clean `not_git` result and not an error.
-            is_git: git2::Repository::open(self.root).is_ok(),
+        let verified = super::verify::rehearse(
+            self.app,
+            self.db,
+            self.root,
+            self.project_id,
+            self.message_id,
             stage,
-            command: command.as_ref(),
-            draft: &draft,
-            workspace: &workspace,
-            timeout: std::time::Duration::from_secs(self.verify_timeout_seconds.max(1) as u64),
-            max_excerpt_chars: self.max_excerpt_chars.max(0) as usize,
-            cancel: self.cancellation.clone(),
-        })
+            &draft,
+            std::time::Duration::from_secs(self.verify_timeout_seconds.max(1) as u64),
+            self.max_excerpt_chars.max(0) as usize,
+            self.cancellation,
+        )
         .await
         .map_err(|error| format!("verify_failed: {error}"))?;
+
+        // Remember what this answered, and for which draft: the harness reads
+        // it at the seal, both to avoid repeating the build and to refuse a
+        // draft already known not to build.
+        if let super::verify::Verified::Ran(ran) = &verified {
+            if let Ok(mut budget) = self.verify_budget.lock() {
+                budget.last = Some(super::verify::Rehearsed {
+                    revision,
+                    passed: ran.passed,
+                });
+            }
+        }
 
         match verified {
             super::verify::Verified::Unavailable(reason) => output(
@@ -2272,6 +2335,25 @@ impl ToolExecution<'_> {
     }
 }
 
+/// The draft as `(path, content)` pairs, with `None` for a delete — the shape
+/// a rehearsal lays over the copied project.
+pub fn draft_snapshot(
+    proposal: &Mutex<ProposalWorkspace>,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let proposal = proposal
+        .lock()
+        .map_err(|_| "proposal_unavailable: proposal state is unavailable".to_owned())?;
+    Ok(proposal
+        .paths()
+        .into_iter()
+        .filter_map(|path| {
+            proposal
+                .effective_content(&path)
+                .map(|content| (path, content.map(str::to_owned)))
+        })
+        .collect())
+}
+
 fn parse_args<T: for<'de> Deserialize<'de>>(arguments: &str) -> Result<T, String> {
     serde_json::from_str(arguments).map_err(|e| format!("invalid arguments: {e}"))
 }
@@ -2357,33 +2439,44 @@ fn operation_compatibility(
 /// arbitrary address from inside the user's machine is an SSRF primitive unless
 /// this holds, so it fails closed: anything that does not parse as a public IP
 /// and is not a plain public hostname is refused.
+/// Whether an address is one the agent must never reach: the machine itself,
+/// the local network, or a cloud metadata endpoint.
+fn is_private_address(address: &std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                // 100.64.0.0/10, carrier-grade NAT.
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+                // 169.254/16 is link-local, which covers cloud metadata.
+                || v4.octets()[..2] == [169, 254]
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // Unique-local and link-local.
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_loopback() || v4.is_link_local())
+        }
+    }
+}
+
+/// The same judgement made on a host string, before anything is resolved.
+///
+/// This is the cheap half: it catches a literal address and the names that are
+/// local by definition. `fetch_url` also checks what the name actually
+/// resolves to, because a public-looking name can point anywhere.
 fn is_private_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(address) = bare.parse::<std::net::IpAddr>() {
-        return match address {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                    || v4.is_unspecified()
-                    // 100.64.0.0/10, carrier-grade NAT.
-                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
-                    // 169.254/16 is link-local, which covers cloud metadata.
-                    || v4.octets()[..2] == [169, 254]
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    // Unique-local and link-local.
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
-                    })
-            }
-        };
+        return is_private_address(&address);
     }
     let lower = host.to_ascii_lowercase();
     lower == "localhost"
@@ -2672,6 +2765,38 @@ mod roster_tests {
     }
 
     #[test]
+    fn a_tool_the_model_is_offered_is_a_tool_the_harness_will_run() {
+        let registry = ToolRegistry::from_parts(
+            Availability {
+                probe: false,
+                git: false,
+                diagnostics: false,
+            },
+            true,
+            // External access on: this is the configuration that offers
+            // `fetch_url`.
+            true,
+            true,
+            true,
+        );
+        for name in registry.available_names() {
+            // Two are advertised without being dispatched here: `web_search`
+            // is the provider's own, and `propose_changeset` ends the turn
+            // instead of returning a result.
+            if name == "web_search" || name == crate::changeset::schema::TOOL_NAME {
+                continue;
+            }
+            assert!(
+                is_local(&name),
+                "`{name}` is offered to the model but the loop would refuse it"
+            );
+        }
+        assert!(is_local(FETCH_URL));
+        assert!(!is_local("web_search"));
+        assert!(!is_local(crate::changeset::schema::TOOL_NAME));
+    }
+
+    #[test]
     fn roster_is_empty_without_tools() {
         assert!(roster(&[]).is_empty());
         assert!(roster(&["not_a_tool".to_owned()]).is_empty());
@@ -2718,12 +2843,30 @@ mod roster_tests {
 
 #[cfg(test)]
 mod fetch_guard_tests {
-    use super::{is_private_host, strip_markup};
+    use super::{is_private_address, is_private_host, strip_markup};
 
     /// `fetch_url` takes an address the model chose and requests it from inside
     /// the user's machine. Without this guard that is a server-side request
     /// forgery primitive aimed at whatever the machine can reach — a cloud
     /// metadata endpoint, a router admin page, a service bound to localhost.
+    #[test]
+    fn a_name_that_resolves_into_the_private_range_is_judged_by_its_address() {
+        // The name half cannot see this; the address half is what catches it.
+        assert!(!is_private_host("intranet.example.com"));
+        for address in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "::1", "fd00::1"] {
+            assert!(
+                is_private_address(&address.parse().unwrap()),
+                "{address} should be refused"
+            );
+        }
+        for address in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            assert!(
+                !is_private_address(&address.parse().unwrap()),
+                "{address} is public"
+            );
+        }
+    }
+
     #[test]
     fn private_and_local_addresses_are_refused() {
         for host in [

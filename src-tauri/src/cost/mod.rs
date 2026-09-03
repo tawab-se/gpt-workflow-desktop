@@ -28,6 +28,11 @@ pub struct Price {
     #[serde(default)]
     pub cached_input_per_token: Option<f64>,
     pub output_per_token: f64,
+    /// The model's context window, when upstream states one. `None` means
+    /// unknown, and an unknown window is never guessed at — the agent loop
+    /// prunes reactively against the provider's own refusal instead.
+    #[serde(default)]
+    pub max_input_tokens: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +127,25 @@ impl PriceTable {
     }
 }
 
+impl PriceTable {
+    /// A table with exactly these models. Used by tests that need a known
+    /// context window rather than whatever the bundled file happens to say.
+    #[cfg(test)]
+    pub fn with_models(models: HashMap<String, Price>) -> Self {
+        Self {
+            models,
+            source: "test".to_owned(),
+        }
+    }
+
+    /// The model's context window in tokens, resolved by the same name rules
+    /// as `price_for`. `None` when the table does not know the model, or knows
+    /// it without a window.
+    pub fn context_window(&self, model: &str) -> Option<i64> {
+        self.price_for(model)?.max_input_tokens.filter(|w| *w > 0)
+    }
+}
+
 /// `gpt-4o-2024-08-06` → `gpt-4o`.
 fn strip_date_suffix(model: &str) -> Option<&str> {
     let bytes = model.as_bytes();
@@ -209,6 +233,7 @@ mod tests {
         input_per_token: 2e-6,
         cached_input_per_token: Some(2e-7),
         output_per_token: 1e-5,
+        max_input_tokens: Some(200_000),
     };
 
     fn usage(prompt: i64, cached: i64, written: i64, completion: i64) -> Usage {

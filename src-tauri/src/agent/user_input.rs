@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -38,9 +38,9 @@ pub struct UserInputRequests {
 
 impl UserInputRequests {
     #[allow(clippy::too_many_arguments)]
-    pub async fn request(
+    pub async fn request<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         conversation_id: i64,
         message_id: i64,
         call_id: &str,
@@ -154,8 +154,8 @@ impl UserInputRequests {
     }
 }
 
-pub async fn request(
-    app: &AppHandle,
+pub async fn request<R: Runtime>(
+    app: &AppHandle<R>,
     conversation_id: i64,
     message_id: i64,
     call_id: &str,

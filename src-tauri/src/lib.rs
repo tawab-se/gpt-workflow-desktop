@@ -1,4 +1,4 @@
-//! DevLoop — Tauri entry point and wiring.
+//! DevAssist — Tauri entry point and wiring.
 //!
 //! Layer boundaries are AGENTS.md section 4. Modules arrive with the phase that
 //! needs them; `ARCHITECTURE.md` records which is which.
@@ -19,6 +19,8 @@ pub mod projects;
 pub mod runner;
 pub mod secrets;
 pub mod store;
+#[cfg(test)]
+pub mod test_support;
 
 use tauri::Manager;
 
@@ -31,6 +33,18 @@ use store::Db;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First, before anything opens the database. Two copies of the app
+        // share one SQLite file, one keyring entry, and one set of tracked dev
+        // servers — the second launch would fight the first for all three.
+        // Instead it hands its argument list to the running instance and
+        // exits, and the running window comes to the front.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -46,6 +60,15 @@ pub fn run() {
             let guard = logging::init(&logs_dir);
             app.manage(guard);
 
+            // Before anything else starts a process: a previous launch that
+            // crashed, or was killed, never ran its shutdown hook, and its dev
+            // server is still holding a port and memory. Each entry is checked
+            // against the start time recorded with it, so a pid the operating
+            // system has since handed to something else is skipped rather than
+            // killed.
+            let servers = data_dir.join(constants::RUNNING_SERVERS_FILE);
+            let swept = exec::orphans::sweep(&servers);
+
             let db = Db::open(&data_dir.join(constants::DB_FILE_NAME))?;
 
             // Counted once, here. Doing this in a React effect made it fire
@@ -57,12 +80,22 @@ pub fn run() {
                 "dataDir": data_dir.display().to_string(),
             })
             .to_string();
-            logging::audit(&db, Level::Info, "app", "DevLoop started", Some(&details));
+            logging::audit(&db, Level::Info, "app", "DevAssist started", Some(&details));
 
             // Phase 5 E10: a `running` run from a previous session is either
             // paused on a repair proposal (left alone) or was interrupted
             // (marked failed, so it holds nothing).
             runner::recover_interrupted(&db);
+
+            if !swept.is_empty() {
+                logging::audit(
+                    &db,
+                    Level::Warn,
+                    "exec",
+                    "dev servers left running by a previous launch were stopped",
+                    Some(&serde_json::json!({ "pids": swept }).to_string()),
+                );
+            }
 
             // Section 18: retention, pruned at startup and logged.
             if let Ok(settings) = db.with(store::settings::get) {
@@ -126,7 +159,12 @@ pub fn run() {
             app.manage(agent::user_input::UserInputRequests::default());
             app.manage(ActiveRuns::default());
             app.manage(RunControl::default());
-            app.manage(Processes::default());
+            let processes = Processes::default();
+            // From here on, every dev server this launch starts or stops is
+            // written down, so the next launch can finish the job if this one
+            // does not get the chance.
+            processes.record_at(servers);
+            app.manage(processes);
             app.manage(preview::PreviewServers::default());
             Ok(())
         })
@@ -148,7 +186,7 @@ pub fn run() {
                     }
                 }
                 if let Some(db) = window.try_state::<Db>() {
-                    logging::audit(&db, Level::Info, "app", "DevLoop shutting down", None);
+                    logging::audit(&db, Level::Info, "app", "DevAssist shutting down", None);
                 }
             }
         })

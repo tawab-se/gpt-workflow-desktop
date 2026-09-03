@@ -161,9 +161,12 @@ impl ResponsesProvider {
                     if text.trim().is_empty() {
                         status.to_string()
                     } else {
-                        text
+                        text.clone()
                     }
                 });
+            if super::is_context_overflow(status, &text, &message) {
+                return Err(ModelError::ContextOverflow(super::bounded_error(message)));
+            }
             return Err(ModelError::Provider(super::bounded_error(message)));
         }
     }
