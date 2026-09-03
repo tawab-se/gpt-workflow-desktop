@@ -189,7 +189,10 @@ export function CanvasPanel() {
     void check();
     const timer = setInterval(() => void check(), PREVIEW_POLL_MS);
     return () => clearInterval(timer);
-  }, [check, valid, url]);
+    // `projectId` too: two static projects share one address, so `url` alone
+    // does not change on a switch and the previous project's answer would
+    // stand unre-probed.
+  }, [check, valid, url, projectId]);
 
   // A start command that has just come up is the one moment the answer changes
   // faster than the poll would notice.
@@ -203,8 +206,14 @@ export function CanvasPanel() {
     };
   }, [check, valid]);
 
-  // Whose headers were read is part of the answer, so a new address discards it.
-  useEffect(() => setFraming(null), [url]);
+  // Reset on the project as well as the address. Whose headers were read is
+  // part of the answer, and two static projects share one address — so keying
+  // on `url` alone carried the previous project's verdict across the switch.
+  useEffect(() => setFraming(null), [url, projectId]);
+
+  // The frame remounts when the project changes, so the loading hint belongs
+  // back on screen until the new page reports it has painted.
+  useEffect(() => setLoading(true), [projectId]);
 
   useEffect(() => {
     if (!valid || reachable !== true || framing !== null) return;
@@ -446,7 +455,17 @@ export function CanvasPanel() {
               }}
             >
               <iframe
-                key={reloadKey}
+                // Keyed by project as well as by the reload counter.
+                //
+                // Two static projects are served from the same address, so
+                // switching between them leaves `src` byte-identical and React
+                // keeps the existing frame — which goes on showing the
+                // previous project's page until the user presses Reload. The
+                // project id is part of what the frame is showing, so it
+                // belongs in the frame's identity. A framework project never
+                // showed this because its own port differs, which changes
+                // `src` and remounts the frame anyway.
+                key={`${projectId ?? "none"}:${reloadKey}`}
                 src={url}
                 title="Project preview"
                 // No `allow-top-navigation`: a framed page must not be able to

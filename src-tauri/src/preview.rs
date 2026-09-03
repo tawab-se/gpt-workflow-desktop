@@ -653,6 +653,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Switching project must serve the new project's page, not the old one.
+    ///
+    /// Both static projects are served from the same port, so the address the
+    /// pane is given does not change on a switch. That is fine here — the
+    /// server rebinds onto the new root — but it is why the pane has to key
+    /// its frame on the project as well as the address: with an unchanged
+    /// `src` the webview kept showing the previous project until Reload.
+    #[tokio::test]
+    async fn switching_project_serves_the_new_root() {
+        let first = scratch("switch-a");
+        std::fs::write(first.join("index.html"), "<h1>laptops</h1>").expect("write");
+        let second = scratch("switch-b");
+        std::fs::write(second.join("index.html"), "<h1>earbuds</h1>").expect("write");
+
+        let servers = PreviewServers::default();
+        let body = |url: String| async move {
+            reqwest::get(&url)
+                .await
+                .expect("get")
+                .text()
+                .await
+                .expect("body")
+        };
+
+        let a = servers.serve(31, &first).await.expect("serve first");
+        assert!(body(a).await.contains("laptops"));
+
+        // A different project: the old server is stopped and the new root is
+        // served, whatever address that lands on.
+        servers.stop(31);
+        let b = servers.serve(32, &second).await.expect("serve second");
+        let page = body(b).await;
+        assert!(
+            page.contains("earbuds") && !page.contains("laptops"),
+            "the switch still served the previous project: {page:?}"
+        );
+
+        servers.stop(32);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
     /// A taken port must not break the preview. The port sits in the range
     /// Windows also draws on for outbound connections, so an unrelated program
     /// holding it is ordinary — the server falls back to a free one instead of
