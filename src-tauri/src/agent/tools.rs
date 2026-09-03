@@ -1067,6 +1067,14 @@ impl ToolExecution<'_> {
         let mut allowed = Vec::new();
         for raw in args.files {
             let resolved = paths::resolve(self.root, &raw).map_err(|e| e.to_string())?;
+            // Same rule as `read`: outlining a dependency's source costs
+            // tokens for code the project does not own and cannot change.
+            if crate::context::skip::is_skipped_path(&resolved.relative) {
+                return Err(format!(
+                    "skipped_path: {} is inside a dependency or build directory.                      Outline the project's own source instead.",
+                    resolved.relative
+                ));
+            }
             if !resolved.absolute.is_file() {
                 return Err(format!("{} is not a readable file", resolved.relative));
             }
@@ -1157,6 +1165,18 @@ impl ToolExecution<'_> {
         let mut tokens = 0i64;
         for requested in args.files {
             let resolved = paths::resolve(self.root, &requested.path).map_err(|e| e.to_string())?;
+            // Pruning the walk hides a dependency tree from discovery, but a
+            // path can also be named directly — and a single file from
+            // `node_modules` can be tens of thousands of tokens of code the
+            // model already knows and the user never wrote. Refused with a
+            // reason, so the model looks at the project's own source instead
+            // of retrying.
+            if crate::context::skip::is_skipped_path(&resolved.relative) {
+                return Err(format!(
+                    "skipped_path: {} is inside a dependency or build directory.                      Read the project's own source instead — a dependency's                      contents are set by its package version, not by this project.",
+                    resolved.relative
+                ));
+            }
             let mut selection = self.selection(&resolved.relative, SelectionSource::AgentRead);
             let overlay = self.proposal.lock().ok().and_then(|proposal| {
                 proposal
@@ -1511,11 +1531,11 @@ impl ToolExecution<'_> {
         let mut scanned_files = 0usize;
         let mut scanned_bytes = 0usize;
         let mut scan_limited = false;
-        let walker = WalkBuilder::new(self.root)
-            .hidden(false)
-            .git_ignore(true)
-            .git_exclude(true)
-            .build();
+        // The model has no use for someone else's dependency source, and
+        // reading it costs tokens as well as time. See `context::skip`.
+        let mut builder = WalkBuilder::new(self.root);
+        builder.hidden(false).git_ignore(true).git_exclude(true);
+        let walker = crate::context::skip::configure(&mut builder).build();
         for entry in walker {
             if self.cancellation.is_cancelled() {
                 return Err("cancelled: lexical search cancelled".into());

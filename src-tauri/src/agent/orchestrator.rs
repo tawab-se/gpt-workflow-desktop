@@ -1514,6 +1514,9 @@ fn recovery_hint(code: &str) -> &'static str {
         "invalid_path" => {
             "Confirm the project-relative path with list_project_files, then retry."
         }
+        "skipped_path" => {
+            "Read the project's own source rather than a dependency or build directory; its contents come from the package version, not from this project."
+        }
         "run_not_found" => "Omit run_id to read the latest run, or check available runs.",
         "invalid_arguments" => {
             "Re-read the tool's parameter schema and send corrected arguments. If a whole-file rewrite came back with no contents, it was too large to write in one reply — patch the sections that change instead."
@@ -2265,6 +2268,7 @@ fn tool_error_code(error: &str) -> &'static str {
         "discovery_unavailable",
         "invalid_arguments",
         "invalid_path",
+        "skipped_path",
         "invalid_regex",
         "search_timeout",
         "result_token_limit",

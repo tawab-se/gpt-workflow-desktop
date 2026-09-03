@@ -342,14 +342,21 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
 
         let text = match candidate.text {
             Some(text) => text,
-            None => match std::fs::read(&resolved.absolute) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(_) => {
-                    row.excluded_reason = Some(ExcludedReason::Unreadable);
-                    out.rows.push(row);
-                    continue;
+            // Read on a blocking thread: this loop runs inside an async
+            // command, and a synchronous read per candidate held the runtime
+            // for the whole assembly — on Windows enough to delay the send and
+            // stall the activity events waiting behind it.
+            None => {
+                let path = resolved.absolute.clone();
+                match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
+                    Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    _ => {
+                        row.excluded_reason = Some(ExcludedReason::Unreadable);
+                        out.rows.push(row);
+                        continue;
+                    }
                 }
-            },
+            }
         };
 
         match denylist::prompt_denial(&resolved.relative, &text, req.excludes, req.custom_denies) {
@@ -403,7 +410,7 @@ pub async fn resolve(req: ResolveRequest<'_>) -> ResolvedContext {
     // 5. The symbol map — trimmed last, whole or not at all.
     if req.include_symbol_map {
         if let (Some(sidecar), None) = (sidecar, &sidecar_failed) {
-            let files = symbol_map::candidate_files(req.root, &search_hit_paths);
+            let files = symbol_map::candidate_files(req.root, &search_hit_paths).await;
             let remaining = (req.limits.max_tokens - total_tokens).max(0);
             let budget = req.limits.max_map_tokens.min(remaining);
             match symbol_map::build(sidecar, req.root, &files, budget, req.limits.timeout).await {

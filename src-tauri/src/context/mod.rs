@@ -16,4 +16,5 @@ pub mod git_context;
 pub mod pins;
 pub mod query;
 pub mod sidecar;
+pub mod skip;
 pub mod symbol_map;

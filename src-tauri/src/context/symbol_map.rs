@@ -50,7 +50,25 @@ pub fn fingerprint(root: &Path) -> String {
 
 /// The files to list, search hits first (they are what this message is
 /// about), then path order, capped.
-pub fn candidate_files(root: &Path, search_hit_paths: &[String]) -> Vec<String> {
+/// The files worth mapping, walked off the async runtime.
+///
+/// The walk visits up to `MAX_WALK_FILES` entries and stats each one. Run
+/// directly inside a Tauri command it held the runtime thread for the whole
+/// scan, which on Windows — where filesystem calls cost several times what
+/// they do on Linux — put two to three seconds between pressing Send and the
+/// request leaving, and stalled the activity events queued behind it.
+///
+/// `spawn_blocking` moves it to a thread meant for this, so the runtime keeps
+/// delivering events while the disk is being read.
+pub async fn candidate_files(root: &Path, search_hit_paths: &[String]) -> Vec<String> {
+    let owned_root = root.to_path_buf();
+    let hits = search_hit_paths.to_vec();
+    tokio::task::spawn_blocking(move || candidate_files_blocking(&owned_root, &hits))
+        .await
+        .unwrap_or_default()
+}
+
+fn candidate_files_blocking(root: &Path, search_hit_paths: &[String]) -> Vec<String> {
     let mut all: Vec<String> = walk(root)
         .into_iter()
         .map(|(path, _)| path)
@@ -153,11 +171,12 @@ fn relative_to(root: &Path, absolute: &str) -> Option<String> {
 /// Gitignore-aware, denylist-filtered, capped walk: `(relative path, size)`.
 fn walk(root: &Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .build();
+    // Dependency caches are pruned by name, not left to `.gitignore`: a
+    // project with no ignore file walked 46,000 entries in `node_modules` to
+    // return the same answer. See `context::skip`.
+    let mut builder = WalkBuilder::new(root);
+    builder.hidden(false).git_ignore(true).git_exclude(true);
+    let walker = crate::context::skip::configure(&mut builder).build();
     for entry in walker {
         if out.len() >= MAX_WALK_FILES {
             break;
@@ -177,4 +196,84 @@ fn walk(root: &Path) -> Vec<(String, u64)> {
         out.push((path, size));
     }
     out
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+
+    /// A project with no `.gitignore` must not pay for its dependency tree.
+    ///
+    /// This was the real cost behind the Windows lag: the walk relied on Git
+    /// to keep it out of `node_modules`, so a folder without an ignore file —
+    /// a fresh scaffold, or anything not a repository — visited every
+    /// dependency file to return the same handful of sources.
+    #[tokio::test]
+    async fn a_dependency_tree_is_not_walked_without_a_gitignore() {
+        let root = std::env::temp_dir().join(format!("devloop-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.ts"), "export const x = 1;").unwrap();
+
+        // No `.gitignore` at all, and a dependency tree deep enough that
+        // walking it would show up.
+        for pkg in 0..30 {
+            let dir = root
+                .join("node_modules")
+                .join(format!("pkg{pkg}"))
+                .join("dist");
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..20 {
+                std::fs::write(dir.join(format!("m{f}.js")), "module.exports = 1;").unwrap();
+            }
+        }
+
+        let files = candidate_files(&root, &[]).await;
+        assert_eq!(
+            files,
+            vec!["index.ts".to_owned()],
+            "only the project's own source, not its dependencies",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Windows lag: the walk ran inside an async command and held the
+    /// runtime thread, so pressing Send waited on a filesystem scan and the
+    /// activity events queued behind it never arrived. Counted with a timer
+    /// that could not have advanced if the runtime were blocked.
+    #[tokio::test]
+    async fn the_walk_leaves_the_runtime_free() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let root =
+            std::env::temp_dir().join(format!("devloop-symbolmap-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in 0..20 {
+            let dir = root.join(format!("dir{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..40 {
+                std::fs::write(dir.join(format!("f{f}.ts")), "export const x = 1;").unwrap();
+            }
+        }
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let files = candidate_files(&root, &[]).await;
+        ticker.abort();
+
+        assert!(!files.is_empty(), "the tree should have been walked");
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "the runtime must keep running while the disk is read",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

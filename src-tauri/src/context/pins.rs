@@ -65,11 +65,11 @@ pub fn list_project_file_metadata(
         .collect::<Vec<_>>();
     let mut out = Vec::new();
 
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .build();
+    // See `context::skip`: pruned by name so a project without a
+    // `.gitignore` does not pay for its dependency tree.
+    let mut builder = WalkBuilder::new(root);
+    builder.hidden(false).git_ignore(true).git_exclude(true);
+    let walker = crate::context::skip::configure(&mut builder).build();
 
     for entry in walker {
         if out.len() >= MAX_LISTED_FILES {
