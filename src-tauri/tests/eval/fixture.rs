@@ -82,6 +82,15 @@ impl Drop for Fixture {
     }
 }
 
+/// A project with no files at all — a folder the user has just registered.
+///
+/// The shape that produced the scaffolding failure: asked for a landing page
+/// here, the model created a whole Next.js or React project, because nothing
+/// told it the project was empty or that the request alone decides the stack.
+pub fn empty_project() -> Fixture {
+    Fixture::git("empty", &[])
+}
+
 /// A small Remix-shaped app with no `app/routes/ping.ts` — the shape every
 /// delete-instead-of-create failure was reproduced against.
 pub fn remix_without_ping() -> Fixture {

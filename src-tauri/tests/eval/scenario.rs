@@ -97,6 +97,31 @@ pub fn judge(scenario: &Scenario, outcome: &Outcome) -> Verdict {
 /// a control that must keep working while the failures are fixed.
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
+        name: "empty-project-plain-page",
+        request:
+            "create a modern looking landing page for an AI SEO business, use tailwind for styling",
+        fixture: fixture::empty_project,
+        mode: PromptMode::Interactive,
+        expect: Expect::Edits(&[("create", "index.html")]),
+        because: "An empty project and no framework named means one HTML file. \
+                  Every run of this request scaffolded a Next.js or React \
+                  project instead — a package.json, a config and a dev server \
+                  for a page the user could have opened directly. Tailwind is \
+                  a stylesheet and loads from a CDN; it does not call for a \
+                  build pipeline.",
+    },
+    Scenario {
+        name: "empty-project-named-framework",
+        request: "create a new React app with a landing page for Ronin",
+        fixture: fixture::empty_project,
+        mode: PromptMode::Interactive,
+        expect: Expect::Edits(&[("create", "package.json")]),
+        because: "The control for the plain-page case. Naming a framework is \
+                  the one thing that asks for one, so fixing the unwanted \
+                  scaffolding must not make a requested framework \
+                  unreachable.",
+    },
+    Scenario {
         name: "create-new-route",
         request: "create a file app/routes/ping.ts that exports a loader returning 'pong'",
         fixture: fixture::remix_without_ping,

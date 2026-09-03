@@ -428,8 +428,8 @@ pub fn build_bundle(
 
     // Section 15 mode 1: the outline exists so the model can name the file it
     // wants, not so it can read the whole repository. Signatures are not bodies.
-    if let Some(map) = symbol_map {
-        messages.push(PromptMessage {
+    match symbol_map {
+        Some(map) => messages.push(PromptMessage {
             kind: PromptMessageKind::ProjectOutline,
             authority: PromptAuthority::Evidence,
             content: serde_json::json!({
@@ -437,7 +437,22 @@ pub fn build_bundle(
                 "note": "Signatures only; these are not file bodies. Ask to read a file if you need its content.",
                 "content": map.trim_end(),
             }),
-        });
+        }),
+        // An absent outline is ambiguous on its own: it means either that the
+        // project has no files or that nothing in them could be mapped. The
+        // difference decides what a "create a landing page" request should
+        // produce, so it is stated rather than left to be inferred. Without
+        // this the model read an empty project as an unknown one and scaffolded
+        // Next.js or React for a request that wanted one HTML file.
+        None if context.is_empty() => messages.push(PromptMessage {
+            kind: PromptMessageKind::ProjectOutline,
+            authority: PromptAuthority::Evidence,
+            content: serde_json::json!({
+                "type": "empty_project",
+                "note": "This project has no files yet. The request alone decides the technology; see the proposal contract.",
+            }),
+        }),
+        None => {}
     }
 
     for file in context {
@@ -721,6 +736,41 @@ mod roster_section_tests {
 
     pub(super) fn bundle(mode: PromptMode, available: &[&str]) -> PromptBundle {
         build_bundle("", None, &[], contract(mode, available))
+    }
+
+    /// An empty project is stated, not left to be inferred.
+    ///
+    /// A missing outline means either "no files" or "nothing mappable", and
+    /// the difference decides what "create a landing page" should produce.
+    /// Read as unknown, the model scaffolded Next.js or React for a request
+    /// that wanted a single HTML file.
+    #[test]
+    fn an_empty_project_says_so() {
+        let bundle = bundle(PromptMode::Interactive, &["list_project_files"]);
+        let stated = bundle.messages.iter().any(|message| {
+            message.kind == PromptMessageKind::ProjectOutline
+                && message.content.get("type").and_then(|t| t.as_str()) == Some("empty_project")
+        });
+        assert!(stated, "an empty project must be stated in the prompt");
+    }
+
+    /// And a project with an outline carries the outline instead, so the two
+    /// cases never both appear.
+    #[test]
+    fn a_mapped_project_carries_its_outline_and_not_the_empty_note() {
+        let bundle = build_bundle(
+            "",
+            Some("src/main.rs\n  fn main()"),
+            &[],
+            contract(PromptMode::Interactive, &["list_project_files"]),
+        );
+        let outlines: Vec<&str> = bundle
+            .messages
+            .iter()
+            .filter(|message| message.kind == PromptMessageKind::ProjectOutline)
+            .filter_map(|message| message.content.get("type").and_then(|t| t.as_str()))
+            .collect();
+        assert_eq!(outlines, vec!["symbol_map"], "got {outlines:?}");
     }
 
     #[test]
