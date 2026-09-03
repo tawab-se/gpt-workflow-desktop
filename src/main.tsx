@@ -6,10 +6,14 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 
 import App from "./App";
+import { ErrorBoundary } from "@/components/layout/ErrorBoundary";
 import "./index.css";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    {/* Outside App, so a throw in the shell still has somewhere to land. */}
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

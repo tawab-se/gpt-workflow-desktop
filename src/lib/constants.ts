@@ -107,6 +107,16 @@ export const EXPECTED_COMPLETION_TOKENS = 4_000;
  */
 export const DIFF_LARGE_FILE_LINES = 2_000;
 export const DIFF_HIGHLIGHT_MAX_LINES = 5_000;
+/**
+ * Past this, the diff is summarised rather than drawn.
+ *
+ * `react-diff-viewer-continued` renders every row, with no virtualisation, so
+ * a generated file or a minified bundle in a proposal locks the window for as
+ * long as it takes to lay out a hundred thousand rows. Collapsing by default
+ * only postponed that to the moment someone clicked. The counts still tell the
+ * user what changed, and the file itself is one click away in their editor.
+ */
+export const DIFF_MAX_RENDERED_LINES = 20_000;
 
 /**
  * Pinned Shiki grammar set (W7). Fixed and small on purpose: every language
