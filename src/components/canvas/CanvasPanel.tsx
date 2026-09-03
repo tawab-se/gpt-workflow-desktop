@@ -78,6 +78,11 @@ export function CanvasPanel() {
 
   const projectId = project?.id ?? null;
   const appUrl = project?.appUrl?.trim() ?? "";
+  // The project's own address wins. A framework project — React, Next,
+  // Angular, Vue — runs its own dev server and its port is detected into
+  // `appUrl`, so it previews there. The static server below is only for a
+  // project that announces no address, and its URL is never preferred over
+  // one the project or the user provided.
   const url = appUrl || served?.url || "";
   const valid = url.length > 0 && isHttpUrl(url);
 

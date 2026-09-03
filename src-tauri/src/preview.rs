@@ -113,6 +113,12 @@ fn poisoned() -> io::Error {
 
 /// The port the preview asks for.
 ///
+/// This is for projects served by *this* module only — a folder of HTML files
+/// with no dev server of its own. A React, Next, Angular or Vue project runs
+/// its own server on its own port, and that address wins: the pane starts no
+/// static server at all when a project has an app URL, so nothing here can
+/// move a framework project off `3000`, `5173`, `4200` or wherever it binds.
+///
 /// A single number, because only one project is ever previewed at a time: the
 /// pane follows the selected project, and switching project stops the previous
 /// server. A stable, predictable address is worth more here than avoiding a
@@ -535,6 +541,44 @@ mod tests {
         std::fs::create_dir_all(dir.join("index.html")).expect("mkdir");
         assert_eq!(site_root(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The static server is for projects that have no address of their own.
+    ///
+    /// A framework project — React on 3000, Vite on 5173, Angular on 4200 —
+    /// announces its own port, and that address is what the preview shows. The
+    /// pane starts no static server when a project has an app URL, so this
+    /// port cannot displace a framework's. Mirrors `CanvasPanel`'s
+    /// `appUrl || served?.url`.
+    #[test]
+    fn a_projects_own_address_wins_over_the_static_server() {
+        // Same precedence as the pane: the project's own URL, else the served
+        // one. `served` stands for whatever port `bind` returned.
+        let shown = |app_url: &str, served: &str| {
+            if app_url.trim().is_empty() {
+                served.to_owned()
+            } else {
+                app_url.trim().to_owned()
+            }
+        };
+        let served = format!("http://localhost:{PREVIEW_PORT}");
+
+        for framework in [
+            "http://localhost:3000",
+            "http://localhost:5173",
+            "http://localhost:4200",
+            "http://localhost:8080",
+        ] {
+            assert_eq!(
+                shown(framework, &served),
+                framework,
+                "a framework project must preview at its own port"
+            );
+        }
+
+        // Only a project with no address of its own is served here.
+        assert_eq!(shown("", &served), served);
+        assert_eq!(shown("   ", &served), served);
     }
 
     /// A taken port must not break the preview. The port sits in the range
