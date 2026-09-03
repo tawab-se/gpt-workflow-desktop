@@ -65,14 +65,27 @@ fn strip_ansi(text: &str) -> String {
 
 /// Whether a host is one this machine can actually open in the preview.
 ///
-/// `0.0.0.0` means "every interface" and is not itself connectable on Windows,
-/// so it is rewritten to `localhost`. A LAN address is a real address but it is
-/// the *other* line servers print ("On Your Network"), and preferring it would
-/// point the preview outside the machine.
+/// A LAN address is a real address but it is the *other* line servers print
+/// ("On Your Network"), and preferring it would point the preview outside the
+/// machine.
+///
+/// A literal the server printed is kept as the literal. Rewriting `127.0.0.1`
+/// to `localhost` discarded the one thing the server had told us — which
+/// address family it is listening on — and on Windows that loses the page:
+/// `localhost` resolves to `::1` first there, so a server bound only to IPv4
+/// was asked for on IPv6 and refused. The preview frames the address in an
+/// iframe, which does not retry the other family the way a browser does, so
+/// the result is a blank panel rather than a fallback. Linux resolves the
+/// other way round and never showed it.
+///
+/// The wildcards are the exception: `0.0.0.0` and `[::]` mean "every
+/// interface" and are not themselves connectable on Windows, so each becomes
+/// the loopback literal of its own family.
 fn normalise_host(host: &str) -> Option<&'static str> {
     match host {
-        "localhost" | "127.0.0.1" | "[::1]" | "::1" => Some("localhost"),
-        "0.0.0.0" | "[::]" => Some("localhost"),
+        "localhost" => Some("localhost"),
+        "127.0.0.1" | "0.0.0.0" => Some("127.0.0.1"),
+        "[::1]" | "::1" | "[::]" => Some("[::1]"),
         _ => None,
     }
 }
@@ -265,16 +278,40 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_wildcard_host_to_localhost() {
-        // 0.0.0.0 is not connectable on Windows.
+    fn rewrites_wildcard_host_to_its_own_familys_loopback() {
+        // Neither wildcard is connectable on Windows, and each stays in the
+        // family the server actually bound.
         let out = "Listening on http://0.0.0.0:8080";
-        assert_eq!(url_of(out).as_deref(), Some("http://localhost:8080"));
+        assert_eq!(url_of(out).as_deref(), Some("http://127.0.0.1:8080"));
+        let out = "Listening on http://[::]:8080";
+        assert_eq!(url_of(out).as_deref(), Some("http://[::1]:8080"));
     }
 
     #[test]
     fn reads_ipv6_loopback() {
         let out = "  Local:  http://[::1]:5000/";
-        assert_eq!(url_of(out).as_deref(), Some("http://localhost:5000"));
+        assert_eq!(url_of(out).as_deref(), Some("http://[::1]:5000"));
+    }
+
+    /// The Windows failure in the framework path, mirroring the one fixed in
+    /// the static preview server.
+    ///
+    /// Vite and friends print `127.0.0.1` when bound to IPv4 only. Rewriting
+    /// that to `localhost` sent Windows to `::1` first, where nothing was
+    /// listening, and the iframe showed a blank panel. Keeping the literal
+    /// keeps the address the server said it was on.
+    #[test]
+    fn an_ipv4_literal_is_not_rewritten_to_localhost() {
+        let out = "  ➜  Local:   http://127.0.0.1:5173/";
+        assert_eq!(url_of(out).as_deref(), Some("http://127.0.0.1:5173"));
+    }
+
+    /// And a server that says `localhost` is left saying it: that is the
+    /// server's own choice and it resolves to whichever family answers.
+    #[test]
+    fn a_localhost_host_is_left_alone() {
+        let out = "  ➜  Local:   http://localhost:5173/";
+        assert_eq!(url_of(out).as_deref(), Some("http://localhost:5173"));
     }
 
     #[test]
@@ -395,7 +432,7 @@ mod tests {
         // ...while the whole-output form still uses it as a last resort.
         assert_eq!(
             url_of("Available on:\n  http://127.0.0.1:8080").as_deref(),
-            Some("http://localhost:8080")
+            Some("http://127.0.0.1:8080")
         );
     }
 
