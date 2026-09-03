@@ -1,4 +1,4 @@
-# DevLoop
+# DevAssist
 
 Windows desktop tool that automates the loop between AI-assisted coding
 iterations: **chat → proposed changeset → review → Apply → Git checkpoint →
@@ -36,7 +36,7 @@ the OpenAI, Anthropic, and Custom transports with an observable safe manifest
 Provider capability: OpenAI Responses and Anthropic get the full bounded local
 tool loop plus native hosted web search. Custom Chat Completions gets the same
 sequential local read, planning, user-input, and ephemeral proposal tools, but
-not hosted web search. If a Custom endpoint rejects function tools, DevLoop
+not hosted web search. If a Custom endpoint rejects function tools, DevAssist
 discloses the reduction and retries once with the existing proposal-only flow.
 Hosted-search citations appear only when the provider natively supplies them. See `docs/prompt-evaluation.md`
 for the provider parity matrix, the manual evaluation procedure, and accepted
@@ -98,12 +98,12 @@ pnpm tauri dev
 
 ## Providers and agentic retrieval
 
-DevLoop supports OpenAI and Anthropic directly, plus one Custom
+DevAssist supports OpenAI and Anthropic directly, plus one Custom
 OpenAI-compatible endpoint. Each provider keeps its API key in a separate OS
 credential-store account, and models are selected from a dropdown populated by
 bundled defaults and provider discovery.
 
-On all tool-capable transports, DevLoop can list and inspect project paths,
+On all tool-capable transports, DevAssist can list and inspect project paths,
 search semantic blocks or deterministic exact text, inspect symbols, read
 bounded file ranges, inspect read-only Git status and explicit-path diffs, and
 retrieve persisted run diagnostics. It can also maintain a concise plan, ask
@@ -189,6 +189,6 @@ and Advanced tiers); every value is enforced by the run loop regardless of tier.
 ## Where things live
 
 The database, rolling logs, and per-run output are under the app data
-directory — `%APPDATA%/DevLoop` on Windows, `~/.local/share/DevLoop` on Linux.
+directory — `%APPDATA%/DevAssist` on Windows, `~/.local/share/DevAssist` on Linux.
 The API key is not among them; it is in the OS credential store under service
-`DevLoop`.
+`DevAssist`.

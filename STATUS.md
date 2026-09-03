@@ -1,4 +1,4 @@
-# DevLoop implementation status
+# DevAssist implementation status
 
 Last updated: 2026-08-29
 

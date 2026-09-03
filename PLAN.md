@@ -1,4 +1,4 @@
-# DevLoop — Implementation Plan
+# DevAssist — Implementation Plan
 
 Windows desktop tool that automates a GPT-assisted local development loop:
 **chat → proposed changeset → review → Apply → checkpoint → build → start → smoke test → bounded auto-repair → Open App.**
@@ -38,7 +38,7 @@ These were open. They are now closed, and the plan is costed against them. Each 
 | 5 | Code signing | The client supplies the certificate. 4 h is budgeted to integrate it. Without one, SmartScreen warns on every install and this is documented rather than solved. |
 | 6 | Non-Git projects | Supported. `git init` is offered with consent; if declined, a file-snapshot checkpoint is used instead. |
 | 7 | Automatic file discovery | **In scope.** Lexical and AST-based, using a bundled engine. No embeddings or vector database. Requests receive deterministic seed context; the V4 registry adds bounded exact path/text inspection, turn-local planning/input, and an ephemeral proposal overlay. The overlay cannot write the project; Review diff → Apply remains the only mutation gate. See section 4 and `prompts/v4-capability-toolset-and-proposal-workspace.md`. |
-| 8 | Product name | **DevLoop.** Fixed in the bundle identifier `com.tawab.devloop`, the data directory, the keyring service, and the installer. The client's concept HTML used "DevAssist" and the repository directory remains `gpt-workflow-desktop`; neither is authoritative. |
+| 8 | Product name | **DevAssist.** Fixed in the bundle identifier `com.tawab.devloop`, the data directory, the keyring service, and the installer. The client's concept HTML used "DevAssist" and the repository directory remains `gpt-workflow-desktop`; neither is authoritative. |
 | 9 | API key storage | The OS credential store via `keyring`, never SQLite. Cross-platform by crate: Credential Manager on Windows, Secret Service on Linux. Made user-editable through the Settings Provider tab — a plaintext settings row was considered and rejected. |
 | 10 | Development platform | OS-touching layers (`exec`, paths, secrets) sit behind a `cfg` boundary: Linux for local development, Windows for delivery. Permitted by `AGENTS.md` section 3. A Windows machine is available for build, runtime test, and the section 11 acceptance demonstration. |
 | 11 | Accessibility | **Descoped.** `AGENTS.md` section 25 removed; WCAG 2.1 AA is not a requirement. `eslint-plugin-jsx-a11y` dropped from the check list. Empty/loading/error states survive as UI completeness. Frees 4 h from Phase 8. |
@@ -107,15 +107,15 @@ Probe provides all four primitives discovery needs, already built and already te
 Probe is bundled as a **Tauri sidecar binary** and invoked as a child process with JSON output. It is *not* linked as a crate. This is a deliberate and binding decision:
 
 - The published crate declares its eighteen tree-sitter grammars and a CLI's worth of dependencies — `clap`, `arboard`, `turso`, `lsp-daemon`, `tokio`, `env_logger` — as **unconditional, not feature-gated**. Linking it drags all of that into the application binary.
-- A sidecar can crash, hang, or be absent without taking DevLoop down. The architecture already degrades to manual file pinning, which is built in Phase 2 and always present.
-- The sidecar version is pinned by exact tag and verified by SHA-256 at build time, independent of DevLoop's own dependency tree.
+- A sidecar can crash, hang, or be absent without taking DevAssist down. The architecture already degrades to manual file pinning, which is built in Phase 2 and always present.
+- The sidecar version is pinned by exact tag and verified by SHA-256 at build time, independent of DevAssist's own dependency tree.
 - Licence attribution stays cleanly separable in `NOTICE`.
 
 Cost of the sidecar: **~9 MB on the installer.** That takes the MSI from roughly 11–15 MB to roughly 20–27 MB. Worth stating plainly to the client, because "lightweight" was their word — this is still around a fifth of an Electron build, and the tradeoff buys a retrieval engine that would otherwise be six weeks of work.
 
 ### What is built on top
 
-Probe answers "what code matches this query." It does not answer "what should be in this prompt." That remaining layer is DevLoop's, and it is Phase 6:
+Probe answers "what code matches this query." It does not answer "what should be in this prompt." That remaining layer is DevAssist's, and it is Phase 6:
 
 1. **Query construction** — turn a user message, or a compiler error, into a search query
 2. **Error-trace extraction** — parse build/test output for `path:line`, resolve, and extract those blocks; this is the highest-value mode and takes priority during repair
@@ -132,7 +132,7 @@ Probe answers "what code matches this query." It does not answer "what should be
 | --- | --- |
 | Embeddings + `sqlite-vec` | Adds a recurring embedding cost, a cold-start index, and ships chunks of the client's proprietary code to a third party. Lexical + AST is sufficient at single-project scale. |
 | Aider's PageRank repo map | Excellent algorithm, but it is Python and the port is the expensive part. Probe's BM25 ranking plus error-trace priority covers the same need for this product. |
-| Unbounded model-driven retrieval | Request cost is unpredictable without controls. DevLoop permits only the post-Phase-8 bounded read-only tool loop, with per-round budget checks and hard round/call/token ceilings. |
+| Unbounded model-driven retrieval | Request cost is unpredictable without controls. DevAssist permits only the post-Phase-8 bounded read-only tool loop, with per-round budget checks and hard round/call/token ceilings. |
 | Linking `probe-code` as a crate | Unconditional dependency bloat, and a panic in the engine becomes a panic in the app. |
 | `code2prompt_core` | MIT, Rust, good gitignore-aware traversal and token counting — but it packs a whole codebase into a prompt rather than ranking within it. Kept as a fallback reference, not a dependency. |
 
@@ -151,7 +151,7 @@ Beyond Probe, three components are taken rather than written:
 | Streaming markdown, with output sanitising | `streamdown` | Apache-2.0 | ~2 h |
 | Syntax highlighting | `shiki` | MIT | counted above |
 
-The edit-format work is a **port of the approach**, not the code — Aider is Python, DevLoop is Rust. All attributions go in `NOTICE`, shipped with both the source and the installer.
+The edit-format work is a **port of the approach**, not the code — Aider is Python, DevAssist is Rust. All attributions go in `NOTICE`, shipped with both the source and the installer.
 
 ---
 
@@ -177,7 +177,7 @@ The edit-format work is a **port of the approach**, not the code — Aider is Py
 │      └── Store    ─── SQLite                         │
 └──────────────────────────────────────────────────────┘
         ↓                              ↓
-  Windows Credential Manager     %APPDATA%/DevLoop
+  Windows Credential Manager     %APPDATA%/DevAssist
         (API key only)          (db, run logs, sidecar)
 ```
 
@@ -441,7 +441,7 @@ M3, M4, and M5 are the ones worth watching. Everything before M3 is plumbing; ev
 Run on a clean Windows machine, from the signed installer, against a real project. This doubles as the contractual definition of done.
 
 1. Install from the MSI without administrator rights; app launches.
-2. Enter an API key. Verify it appears in Windows Credential Manager, and appears in no file under `%APPDATA%/DevLoop` and no database row.
+2. Enter an API key. Verify it appears in Windows Credential Manager, and appears in no file under `%APPDATA%/DevAssist` and no database row.
 3. Register two projects with different toolchains. Configure build, start, and test commands for each.
 4. Ask for a change **without naming any file**. Confirm the Files tab shows the discovered set with sources, ranks, and token counts before send.
 5. Place a `.env` containing a fake secret in the project. Confirm it never appears in any prompt, is reported as withheld in the UI, and is logged as denied. Attempt to add it as context; confirm selection is refused.
@@ -455,7 +455,7 @@ Run on a clean Windows machine, from the signed installer, against a real projec
 13. Click **Open App**. Confirm the configured URL opens in the default browser.
 14. Delete the Probe sidecar binary. Confirm the app still runs, reports discovery unavailable, and works with manually selected context files.
 15. Open the activity log. Confirm every step is present with token counts and costs, that totals reconcile against the provider dashboard, and that the API key appears nowhere in the export.
-16. Uninstall. Confirm clean removal with `%APPDATA%/DevLoop` retained unless removal is chosen.
+16. Uninstall. Confirm clean removal with `%APPDATA%/DevAssist` retained unless removal is chosen.
 
 ---
 
