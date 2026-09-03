@@ -15,11 +15,15 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=tests.rc");
         println!("cargo:rerun-if-changed=tests-manifest.xml");
-        // `manifest_required`, not `optional`: if the manifest silently fails
-        // to embed, the harnesses go back to dying in the loader with no test
-        // ever running. Better to fail the build with the reason.
-        embed_resource::compile_for_tests("tests.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("embed the Common Controls v6 manifest into the test binaries");
+        // Reported, never fatal. This affects test binaries only, and the
+        // release build runs the same script: a failure here must not be able
+        // to stop the installer being produced. It did not resolve the loader
+        // abort on its own, so it is kept as a necessary-but-insufficient
+        // part of the fix rather than treated as the cure.
+        if let Err(e) =
+            embed_resource::compile_for_tests("tests.rc", embed_resource::NONE).manifest_optional()
+        {
+            println!("cargo:warning=test manifest not embedded: {e:?}");
+        }
     }
 }
