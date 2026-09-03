@@ -40,3 +40,10 @@ similar = "2"
 base64 = "0.22"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 tower-http = { version = "0.7.0", features = ["fs"] }
+tauri-plugin-single-instance = "2.4.4"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+# `test` gives the mock runtime the agent-loop tests drive the real orchestrator
+# through. Dev-only: nothing in a shipped build can construct a mock app.
+tauri = { version = "2", features = ["test"] }

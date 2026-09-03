@@ -128,7 +128,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// The invariant this whole file exists for. Every proposal DevLoop has
+    /// The invariant this whole file exists for. Every proposal DevAssist has
     /// ever produced collapsed to `delete`, the only branch of the edit union
     /// that did not require a third, large field. No schema may contain a union.
     #[test]

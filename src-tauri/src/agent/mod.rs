@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod orchestrator;
 pub mod proposal;
 pub mod tools;
+pub mod transport;
 pub mod user_input;
 pub mod verify;
 
@@ -68,10 +69,16 @@ pub enum AgentTurnOutcome {
         final_message: String,
         changeset_call: Option<ToolCall>,
     },
-    /// The provider call failed before a terminal outcome.
-    ProviderFailed(crate::model::ModelError),
-    /// The user cancelled the turn.
-    Cancelled,
+    /// The provider call failed before a terminal outcome. `changeset_call`
+    /// carries any draft the turn had already built: a turn that fails on its
+    /// twelfth round has as much to lose as one that hits a ceiling there, and
+    /// discarding the work was never part of reporting the failure.
+    ProviderFailed {
+        error: crate::model::ModelError,
+        changeset_call: Option<ToolCall>,
+    },
+    /// The user cancelled the turn, keeping any draft it had staged so far.
+    Cancelled { changeset_call: Option<ToolCall> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

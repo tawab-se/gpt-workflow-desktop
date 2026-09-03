@@ -5,7 +5,12 @@ import ReactDiffViewer, {
   defaultLightHighlightTheme,
 } from "react-diff-viewer-continued";
 
-import { DIFF_HIGHLIGHT_LANGS, DIFF_HIGHLIGHT_MAX_LINES, DIFF_LARGE_FILE_LINES } from "@/lib/constants";
+import {
+  DIFF_HIGHLIGHT_LANGS,
+  DIFF_HIGHLIGHT_MAX_LINES,
+  DIFF_LARGE_FILE_LINES,
+  DIFF_MAX_RENDERED_LINES,
+} from "@/lib/constants";
 import type { FileDiff } from "@/lib/ipc";
 import { useLayoutStore } from "@/store/useLayoutStore";
 
@@ -111,11 +116,14 @@ export function FileDiffView({ file }: { file: FileDiff }) {
     [file.oldText, file.newText],
   );
   const isLarge = lineCount > DIFF_LARGE_FILE_LINES;
+  // Beyond this the viewer is not asked to draw at all: see
+  // `DIFF_MAX_RENDERED_LINES`.
+  const tooLargeToRender = lineCount > DIFF_MAX_RENDERED_LINES;
 
   // The large-file guard starts a file collapsed; anything smaller starts
   // open. Per-file collapse (independent of size) is the same piece of
   // state, so a small file can still be tucked away by hand.
-  const [expanded, setExpanded] = useState(!isLarge);
+  const [expanded, setExpanded] = useState(!isLarge && !tooLargeToRender);
 
   // Only highlight up to a size cap; a huge file renders plain so a single
   // diff never blocks on tokenising tens of thousands of lines.
@@ -143,7 +151,15 @@ export function FileDiffView({ file }: { file: FileDiff }) {
         </span>
       </button>
 
-      {expanded && (
+      {expanded && tooLargeToRender && (
+        <p className="text-muted-foreground border-border border-t px-3 py-2 text-[11px]">
+          {lineCount.toLocaleString()} lines — too large to display as a diff.
+          The change is still part of this proposal and will be applied; open
+          the file to read it.
+        </p>
+      )}
+
+      {expanded && !tooLargeToRender && (
         // Unified, single-line rendering. The diff region's own scroll
         // container (in DiffPanel) supplies the horizontal scrollbar when a
         // line runs past the panel edge, and removes it once the inspector is

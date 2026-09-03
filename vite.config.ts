@@ -15,6 +15,22 @@ export default defineConfig(async () => ({
     },
   },
 
+  build: {
+    rollupOptions: {
+      output: {
+        // One 1.2 MB chunk meant the window waited on the syntax highlighter
+        // and the diff viewer before it could paint anything. These three are
+        // large, stable, and not needed for the first frame.
+        manualChunks: {
+          react: ["react", "react-dom"],
+          diff: ["react-diff-viewer-continued"],
+          markdown: ["streamdown"],
+          highlight: ["shiki"],
+        },
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

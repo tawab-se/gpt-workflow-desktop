@@ -31,9 +31,26 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 4;
 pub const ALLOWED_ATTACHMENT_MIME_TYPES: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/// Application identity. Section 21 fixes the keyring service name.
+/// Application identity — **frozen**.
+///
+/// `APP_DIR_NAME` and `DB_FILE_NAME` are the address of the user's database;
+/// `KEYRING_SERVICE` is half the key their API key is stored under. The
+/// product is called DevAssist and these still say `DevLoop`, on purpose.
+///
+/// Renaming any of them silently orphans the data: the app starts clean, the
+/// old database sits on disk unreferenced, and no error is raised anywhere.
+/// That has already happened once here — moving the bundle identifier orphaned
+/// `app.db` at migration 0 — and a careless find-and-replace of the product
+/// name is exactly how it happens again.
+///
+/// Changing one on purpose means shipping a migration that moves the existing
+/// data first. Section 21 fixes the keyring service name.
 pub const APP_DIR_NAME: &str = "DevLoop";
 pub const DB_FILE_NAME: &str = "devloop.db";
+/// Dev servers this launch has started, kept beside the database so the next
+/// launch can clean up after a crash (`exec::orphans`). Not identity: losing
+/// this file costs one sweep, never any user data.
+pub const RUNNING_SERVERS_FILE: &str = "running-servers.json";
 pub const KEYRING_SERVICE: &str = "DevLoop";
 
 /// Section 16: the model name is never hardcoded, but the endpoint has a
@@ -125,3 +142,19 @@ pub const MAX_FILES_PER_TOOL_CALL: i64 = 25;
 pub const DEFAULT_SHELL: &str = "powershell";
 #[cfg(not(windows))]
 pub const DEFAULT_SHELL: &str = "sh";
+
+#[cfg(test)]
+mod tests {
+    /// A tripwire, not a unit test.
+    ///
+    /// If this fails, the change was almost certainly a rename that meant to
+    /// be cosmetic — the product is DevAssist, these three are not. Updating
+    /// the expected values here to make it pass orphans every existing user's
+    /// database and API key. See the note on `APP_DIR_NAME`.
+    #[test]
+    fn identity_is_frozen() {
+        assert_eq!(super::APP_DIR_NAME, "DevLoop");
+        assert_eq!(super::DB_FILE_NAME, "devloop.db");
+        assert_eq!(super::KEYRING_SERVICE, "DevLoop");
+    }
+}

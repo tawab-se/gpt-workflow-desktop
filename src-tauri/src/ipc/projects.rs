@@ -115,7 +115,7 @@ pub fn create_project(
     if let Some(existing) = db.with(|conn| projects::get_by_root(conn, &root_display))? {
         if !existing.archived {
             return Err(IpcError::InvalidInput(
-                "This project folder has already been added to DevLoop.".into(),
+                "This project folder has already been added to DevAssist.".into(),
             ));
         }
 

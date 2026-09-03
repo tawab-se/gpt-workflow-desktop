@@ -383,6 +383,9 @@ fn provider_error(status: reqwest::StatusCode, body: &str) -> ModelError {
             body.to_owned()
         }
     });
+    if crate::model::is_context_overflow(status, body, &message) {
+        return ModelError::ContextOverflow(crate::model::bounded_error(message));
+    }
     ModelError::Provider(crate::model::bounded_error(message))
 }
 

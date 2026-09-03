@@ -54,6 +54,12 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
 
+      # The suite gates the merge. Without this step every test in the
+      # repository is decoration: the agent loop drifted into three divergent
+      # copies while fmt and clippy stayed green throughout.
+      - run: cargo test --all-targets
+        working-directory: src-tauri
+
   # Windows is the delivery target. This is what stops a Linux-only assumption
   # reaching the installer.
   windows:
@@ -83,6 +89,11 @@ jobs:
       - run: pnpm fetch:sidecar
 
       - run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+
+      # Windows is where the platform-specific paths actually run: process
+      # trees, shells, path separators.
+      - run: cargo test --all-targets
         working-directory: src-tauri
 
       - run: pnpm tauri build

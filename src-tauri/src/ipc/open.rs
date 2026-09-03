@@ -4,7 +4,7 @@
 //! check is here rather than in the UI, and the opener plugin is invoked from
 //! Rust, so the webview keeps the minimum capability set and cannot reach the
 //! shell with a string of its own. Paths (Phase 5 W6) are accepted only under
-//! DevLoop's own data directory or a registered project root.
+//! DevAssist's own data directory or a registered project root.
 
 use std::path::Path;
 
@@ -220,7 +220,7 @@ pub(crate) fn listen_address(url: &str) -> Option<String> {
     }
 }
 
-/// Reveal a file DevLoop produced — a stage's full log under the runs
+/// Reveal a file DevAssist produced — a stage's full log under the runs
 /// directory — or a file inside a registered project. Anything else is
 /// refused (section 22).
 #[tauri::command]
@@ -246,7 +246,7 @@ pub fn open_path(app: AppHandle, db: State<'_, Db>, path: String) -> Result<(), 
     }
     if !allowed {
         return Err(IpcError::PathRejected(
-            "Only files under DevLoop's data directory or a registered project can be opened."
+            "Only files under DevAssist's data directory or a registered project can be opened."
                 .into(),
         ));
     }

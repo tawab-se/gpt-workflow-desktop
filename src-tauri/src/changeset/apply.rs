@@ -8,6 +8,7 @@
 //! first remains the authoritative recovery (section 11).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::validate::Validation;
@@ -93,10 +94,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_owned());
     let tmp = path.with_file_name(format!(".devloop-tmp-{file_name}"));
-    fs::write(&tmp, bytes)?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    // Write, flush to the disk, then rename. Without the fsync the rename can
+    // land before the bytes do, and a machine that loses power mid-apply comes
+    // back with a file that exists, is the right length, and is full of
+    // zeroes — worse than either the old content or none.
+    let durable = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = durable {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
     Ok(())
 }

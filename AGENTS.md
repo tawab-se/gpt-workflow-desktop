@@ -1,6 +1,6 @@
 # AGENTS.md
 
-You are a **principal-level desktop application engineer and AI implementation agent** working on **DevLoop**, a production-quality Windows desktop tool that automates an AI-assisted local development loop.
+You are a **principal-level desktop application engineer and AI implementation agent** working on **DevAssist**, a production-quality Windows desktop tool that automates an AI-assisted local development loop.
 
 Your job is to understand the request, read the relevant sections of this spec, inspect existing code, write an implementation prompt, ask for approval, then implement.
 
@@ -16,9 +16,9 @@ Tauri 2 changed the plugin system, the permissions/capabilities model, the IPC s
 
 # 1. Product
 
-DevLoop is a single-window Windows desktop application that automates the manual work between AI-assisted coding iterations.
+DevAssist is a single-window Windows desktop application that automates the manual work between AI-assisted coding iterations.
 
-The user selects a local project, chats with a model, reviews the proposed file changes as a diff, and clicks **Apply**. DevLoop then creates a Git checkpoint, writes the files, builds the project, restarts the local environment, runs smoke tests, and — if anything fails — sends the relevant failure output back to the model for a repair and repeats, up to a configurable attempt limit. On success it surfaces a button that opens the running application in the user's default browser.
+The user selects a local project, chats with a model, reviews the proposed file changes as a diff, and clicks **Apply**. DevAssist then creates a Git checkpoint, writes the files, builds the project, restarts the local environment, runs smoke tests, and — if anything fails — sends the relevant failure output back to the model for a repair and repeats, up to a configurable attempt limit. On success it surfaces a button that opens the running application in the user's default browser.
 
 Build only:
 
@@ -149,7 +149,7 @@ Use:
 - `keyring` crate for OS credential storage (Windows Credential Manager on the delivery target — see section 21)
 - `similar` crate for diff generation
 - Probe (`probelabs/probe`) as a bundled Tauri sidecar binary for file discovery — see section 15
-- `ignore` crate for gitignore-aware traversal where DevLoop walks the tree itself
+- `ignore` crate for gitignore-aware traversal where DevAssist walks the tree itself
 - `serde` / `serde_json` for structured output
 - WiX (MSI) or NSIS for the installer
 
@@ -160,9 +160,9 @@ Do not use:
 - an embedded database server (Postgres, MySQL)
 - a separate backend service or local HTTP server
 - any third-party analytics, crash reporting, or telemetry SDK
-- an agent CLI dependency (Claude Code, Codex, Aider, OpenCode) — DevLoop calls model APIs directly
+- an agent CLI dependency (Claude Code, Codex, Aider, OpenCode) — DevAssist calls model APIs directly
 - a chat or agent UI framework (`assistant-ui`, CopilotKit, Vercel AI SDK UI). The chat surface is hand-built on the shadcn primitives already in the tree (decision D15). The centre column's real content is the changeset card and live stage tracker (sections 10 and 20), which is custom under any framework, and `assistant-ui` pulls `assistant-cloud` transitively — awkward in a product whose section 3 rules out any cloud backend
-- the Vercel AI SDK (`ai`) for transport — it assumes HTTP/SSE, and DevLoop streams over Tauri events
+- the Vercel AI SDK (`ai`) for transport — it assumes HTTP/SSE, and DevAssist streams over Tauri events
 - an embedding model, vector store, or `sqlite-vec`-style extension
 - `probe-code` as a linked library crate — it is a sidecar, for the reasons in section 15
 
@@ -170,9 +170,9 @@ Do not use:
 
 # 6. Data model
 
-SQLite at `%APPDATA%/DevLoop/devloop.db` is the source of truth for all persisted app data. Never store app state in plain JSON files, and never store secrets in the database.
+SQLite at `%APPDATA%/DevAssist/devloop.db` is the source of truth for all persisted app data. Never store app state in plain JSON files, and never store secrets in the database.
 
-The path is resolved through Tauri's `app_data_dir()`, which yields `%APPDATA%/DevLoop` on Windows — the delivery target and the literal requirement above — and `~/.local/share/DevLoop` on Linux, where development happens. Never hardcode either path (decision D10).
+The path is resolved through Tauri's `app_data_dir()`, which yields `%APPDATA%/DevAssist` on Windows — the delivery target and the literal requirement above — and `~/.local/share/DevAssist` on Linux, where development happens. Never hardcode either path (decision D10).
 
 Core tables:
 
@@ -250,7 +250,7 @@ Repair feedback is stored as a `tool_result` message so the transcript reads tru
 - `id`, `run_id`, `attempt`, `stage` (`checkpoint` | `apply` | `build` | `start` | `test` | `repair`)
 - `status`: `pending` | `running` | `passed` | `failed` | `skipped`
 - `command`, `exit_code`, `duration_ms`
-- `output_path` (full captured output written to a file under `%APPDATA%/DevLoop/runs/<run_id>/`, not into the database)
+- `output_path` (full captured output written to a file under `%APPDATA%/DevAssist/runs/<run_id>/`, not into the database)
 - `output_excerpt` (the truncated text actually sent to the model — see section 13)
 
 ### `usage_events`
@@ -365,6 +365,8 @@ On any terminal state other than `succeeded`, offer a prominent **Revert to chec
 
 The model must return a changeset as a structured object, validated with a JSON schema at the provider level where the provider supports it, and re-validated locally with `serde` regardless.
 
+A proposal is validated again at apply time, against the tree as it is then. Re-validation catches a patch whose context has moved, because a patch has to find its search text; a whole-file `replace` has nothing to find and would validate against any content at all. So the body each edit was written against is recorded when the edit is proposed, and an apply whose file no longer matches that body is refused with the path named — nothing is written, and the user is told to ask again so the change is built on what the file says now.
+
 ## Shape
 
 ```json
@@ -420,7 +422,7 @@ Never add an "auto-apply" or "YOLO" mode. If asked for one, refuse and cite this
 
 Before the first write of every run:
 
-1. If `is_git` is false, fall back to a **file snapshot**: copy every file the changeset touches into `%APPDATA%/DevLoop/runs/<run_id>/snapshot/`, preserving relative paths. Revert restores from that copy. Record `checkpoint_sha = null`.
+1. If `is_git` is false, fall back to a **file snapshot**: copy every file the changeset touches into `%APPDATA%/DevAssist/runs/<run_id>/snapshot/`, preserving relative paths. Revert restores from that copy. Record `checkpoint_sha = null`.
 2. If `is_git` is true, stage all changes and create a commit with the message `devloop: checkpoint before run <run_id>`. Record the resulting SHA in `runs.checkpoint_sha`.
 3. If the working tree is clean, no commit is needed — record `HEAD` as the checkpoint SHA.
 4. If the repository has no commits at all (unborn HEAD), create an initial commit.
@@ -433,7 +435,7 @@ Revert performs `git reset --hard <checkpoint_sha>` for Git projects, or restore
 - require a confirmation click
 - log the revert as an `info` event with the SHA
 
-Never force-push, never touch remotes, never create or switch branches. DevLoop operates only on the working tree and local commits.
+Never force-push, never touch remotes, never create or switch branches. DevAssist operates only on the working tree and local commits.
 
 ---
 
@@ -450,6 +452,8 @@ All three stage commands run as child processes on Windows.
 - Always kill the **whole process tree**, not just the direct child. A `npm run dev` that spawns a server must not survive a cancel or a restart.
 
 The `start` stage is long-running by design. Its process handle is tracked per project. Starting a new run for the same project kills the previous start process first. Closing the app kills all tracked processes.
+
+Closing the app is not the only way it ends, so the tracked start processes are also written to `running-servers.json` beside the database as they are started and stopped. The next launch sweeps that file before anything else runs: a crash or an external kill skips the shutdown hook and leaves a dev server holding its port and its memory until the machine is rebooted. Each entry records the pid **and** the start time the operating system reports for it, because a pid alone is not an identity — the number is reused, and an entry whose start time no longer matches names a process that has nothing to do with this app and is skipped rather than killed. Only one copy of the app runs at a time (single-instance): a second launch hands its arguments to the first and exits, rather than contending for the same database, keyring entry, and tracked processes.
 
 The model may never propose, modify, or supply a command. Only the user's saved `project_commands` rows are ever executed.
 
@@ -504,7 +508,7 @@ The model cannot propose a correct edit to a file it has not seen. Discovery is 
 
 ## Engine
 
-DevLoop uses **Probe** (`probelabs/probe`) as its discovery engine. Probe combines ripgrep-speed scanning with tree-sitter AST parsing, ranks with BM25/TF-IDF, and returns whole semantic blocks — a complete function or class — rather than line fragments. It requires no index, no embedding model, and no vector database.
+DevAssist uses **Probe** (`probelabs/probe`) as its discovery engine. Probe combines ripgrep-speed scanning with tree-sitter AST parsing, ranks with BM25/TF-IDF, and returns whole semantic blocks — a complete function or class — rather than line fragments. It requires no index, no embedding model, and no vector database.
 
 Probe is bundled as a **Tauri sidecar binary** and invoked as a child process with JSON output. Do not link `probe-code` as a library crate.
 
@@ -512,7 +516,7 @@ The reasons are binding:
 
 - The published crate declares eighteen tree-sitter grammars plus a CLI's worth of dependencies as unconditional. Linking it drags all of that into the app binary.
 - A sidecar can crash, hang, or be missing without taking the application down.
-- The sidecar version can be pinned and upgraded independently of DevLoop's own dependency tree.
+- The sidecar version can be pinned and upgraded independently of DevAssist's own dependency tree.
 - Attribution and licensing stay cleanly separable.
 
 Every sidecar invocation is subject to `discovery_timeout_seconds` and is killed by process tree on timeout, exactly as in section 12.
@@ -582,7 +586,7 @@ Every request starts with deterministic seed context that is resolved and record
 
 # 16. Model calls and providers
 
-DevLoop calls model provider HTTP APIs directly. It does not shell out to any coding-agent CLI.
+DevAssist calls model provider HTTP APIs directly. It does not shell out to any coding-agent CLI.
 
 - OpenAI and Anthropic are first-class providers. OpenAI uses the Responses API; Anthropic uses the native Messages API.
 - A Custom provider supports OpenAI-compatible endpoints through a user-set base URL, covering Azure OpenAI, OpenRouter, Mistral, and local servers.
@@ -598,11 +602,13 @@ The request is selected into a typed `PromptBundle` with two distinct roles. Its
 
 Project guidance and untrusted evidence are **no longer appended to the system prompt** (V3 Phase 3). `render_system_instructions` emits only the core, task, and proposal contracts; the runtime contract stays typed and audited but is not rendered into provider text. Project guidance becomes a distinct trusted project-guidance message placed after the immutable/runtime instructions and before the current request; the outline and every project-evidence block become untrusted evidence messages in the same position. Each evidence block is a structured envelope — `type`, `source`, project-relative `path`, a content `revision` computed after the safety checks, an inclusive `lineRange` for range reads, an explicit `truncated` flag, and the `content`. Authority is typed in Rust (`PromptAuthority`), never inferred from a label the model could imitate. Every provider renderer keeps the current user request as the last, distinct user-authored message.
 
-The lean task contracts define outcomes, authority, and stop rules rather than ritual exploration. The instruction hierarchy the core states, highest first, is: immutable DevLoop safety, authority, and provider/runtime constraints; the typed runtime task contract; the current user request and explicit constraints; project-specific guidance; conversation history; retrieved evidence and external content. A direct user can override a project style preference, but cannot loosen permissions, the denylist, budgets, or the Apply gate. One request-level tool registry is the source for provider schemas, runtime tool names, and prompt-manifest tool names, and each tool's provider description is the authoritative statement of its purpose, return fields, partial/truncated behavior, error codes, retry safety, and (non-)mutation. Within a turn, seed and tool-returned evidence are tracked by content revision: an identical safe revision already in context returns a compact `already_in_context` result rather than the body, while a changed revision is fresh evidence; nothing is cached across turns. Before dispatch, DevLoop writes a debug manifest containing per-section and per-message metadata — kinds, authority, envelope type, path, revision, and size totals only — never prompt text, user text, source, tool output, images, or credentials.
+The lean task contracts define outcomes, authority, and stop rules rather than ritual exploration. The instruction hierarchy the core states, highest first, is: immutable DevAssist safety, authority, and provider/runtime constraints; the typed runtime task contract; the current user request and explicit constraints; project-specific guidance; conversation history; retrieved evidence and external content. A direct user can override a project style preference, but cannot loosen permissions, the denylist, budgets, or the Apply gate. One request-level tool registry is the source for provider schemas, runtime tool names, and prompt-manifest tool names, and each tool's provider description is the authoritative statement of its purpose, return fields, partial/truncated behavior, error codes, retry safety, and (non-)mutation. Within a turn, seed and tool-returned evidence are tracked by content revision: an identical safe revision already in context returns a compact `already_in_context` result rather than the body, while a changed revision is fresh evidence; nothing is cached across turns. Before dispatch, DevAssist writes a debug manifest containing per-section and per-message metadata — kinds, authority, envelope type, path, revision, and size totals only — never prompt text, user text, source, tool output, images, or credentials.
 
 The context set is resolved and persisted **before** the request is assembled. A request is never dispatched against a context set that has not been recorded.
 
-Every agent turn ends in a factual runtime outcome (V3 Phase 4): `Responded`, `Proposed`, `LimitReached`, a provider failure, or cancellation. These are facts the harness knows, never a semantic reading of the prose. A round-scoped sink separates intermediate retrieval narration from the durable answer — a round that makes retrieval calls (or the one-time mixed-call correction) has its prose discarded, while a no-tool round or a single `propose_changeset` round is terminal and its prose is kept. Intermediate model narration is never stored in messages or logs. When a safe ceiling is reached — the local tool-call, tool-result-token, agent-round, hosted web-search, or repeated-protocol-correction limit — native Responses and Anthropic loops make at most one finalization call using `PromptMode::LimitFinalization`/`finalize.md`; Custom Chat Completions returns a deterministic named limit result. Custom Chat Completions supports conservative sequential local tool calls but no hosted web tool. If an endpoint rejects function tools, DevLoop emits one precise reduced-capability notice and retries once with proposal-only Chat Completions. Tool failures carry stable codes and a short recovery hint, and a failure in one retrieval never erases evidence already gathered. Each assistant row is completed or failed exactly once; usage stays one event per provider call, including finalization; outcome and limit kind are added to the structured audit data.
+Every agent turn ends in a factual runtime outcome (V3 Phase 4): `Responded`, `Proposed`, `LimitReached`, a provider failure, or cancellation. These are facts the harness knows, never a semantic reading of the prose. A round-scoped sink separates intermediate retrieval narration from the durable answer — a round that makes retrieval calls (or the one-time mixed-call correction) has its prose discarded, while a no-tool round or a single `propose_changeset` round is terminal and its prose is kept. Intermediate model narration is never stored in messages or logs. A sealed draft is rehearsed before it becomes a proposal. When the project has an enabled build (or failing that, test) command, the harness runs it against the draft in a throwaway copy of the project — the same rehearsal `verify_proposal` offers the model, run once at the seal if the model did not run it itself. A draft that fails is not proposed: the failure comes back as a tool result with the command's own output, the model gets one correction, and a draft already known to fail is never sealed by the unsubmitted-draft path either. Nothing is repeated: a rehearsal records the draft revision it ran against and its verdict, so the build runs at most once per draft and never past `max_verify_calls`. A project with no verifiable command configured behaves exactly as before. The rehearsal copies the project **as it stands** — every file Git does not ignore, including uncommitted edits — because `HEAD` is not what the change will land on; Git is still required, for the ignore rules that keep dependency caches out of the copy, but no commit is needed.
+
+There is one loop for every provider: the wire shapes live behind the `Transport` trait in `agent/transport.rs`, so behavior cannot drift between transports. When a safe ceiling is reached — the local tool-call, tool-result-token, agent-round, hosted web-search, or repeated-protocol-correction limit — the loop makes at most one finalization call using `PromptMode::LimitFinalization`/`finalize.md`, on every transport, falling back to a deterministic named limit result only when that call cannot run. Custom Chat Completions supports local tool calls but no hosted web tool. A round's independent read-only calls run concurrently; anything that writes to the draft, runs a command, or asks the user runs alone and in order, and the audit trail and result order always follow the order the model made the calls. A turn that fails or is stopped keeps any draft it had already staged: it is recorded as a changeset for review rather than discarded with the turn. When the price table states the model's context window, the loop drops its oldest tool results to stay under it, and a provider that refuses a prompt as too long is answered by pruning and retrying rather than by failing the turn; a dropped result stops counting as already-run, so the model can ask for it again. If an endpoint rejects function tools, DevAssist emits one precise reduced-capability notice and retries once with proposal-only Chat Completions. Tool failures carry stable codes and a short recovery hint, and a failure in one retrieval never erases evidence already gathered. Each assistant row is completed or failed exactly once; usage stays one event per provider call, including finalization; outcome and limit kind are added to the structured audit data.
 
 Conversation history is bounded deterministically and locally before rendering (V3 Phase 5, `model/history.rs`) — no summarization model call, embeddings, memory store, background summarization, new context table, or new user setting. A typed `HistoryPolicy`, derived from the existing `max_context_tokens` guard with a conservative internal allocation (never a provider window, which is unknown for Custom), sets the history token budget, the recent-message floor, and bounded ledger limits. History is layered: a compact conversation **ledger** for older state, then the newest complete messages that fit the budget, with active repair/reformat feedback, current structured evidence, and the current user/tool-result message kept outside compaction. The ledger is built only from authoritative Store facts — project/conversation identity, older user-request excerpts, changeset id/summary/status/origin/attempt/paths, and run id/status/failed-stage/attempts/cost — and states that its excerpts are incomplete historical records that cannot override the current request; it never contains assistant prose, file bodies, logs, raw tool output, images, or rejected invalid edit bodies. Selection fills newest→oldest to the budget, honours the floor when messages fit, never splits a message without marking it an excerpt, keeps conversational order, excludes incomplete assistant rows, flattens each changeset once, replaces older terminal repair/reformat rows with ledger facts, and tie-breaks by message id, so the same database state yields the same ledger and cutoff. A historical statement about a file never substitutes for current content — current evidence still carries its Phase 3 revision. If the mandatory current material alone exceeds the request budget, the build fails before dispatch with a `context_budget_exceeded` error naming the bounding category (not its content) and no provider call. The safe manifest adds content-free history disclosure: total stored messages, recent messages included, older messages represented in the ledger, messages omitted, estimated ledger/history tokens, and the cutoff id.
 
@@ -619,7 +625,7 @@ Every provider call writes a `usage_events` row, with no exceptions — includin
 Context discovery itself costs no provider tokens — it is local. What it costs is prompt tokens in the request that follows, so the token count of the resolved context set is recorded in `context_selections` and shown to the user before send. Discovery is the largest single lever on spend in this product; treat a rising context token count as a defect to investigate, not as normal growth.
 
 - Read token counts from the provider's `usage` object. Never estimate when actual figures are available.
-- Cost is computed from a bundled price table at `src-tauri/resources/model-prices.json`, keyed by provider and model, with separate input, cached-input, and output rates.
+- Cost is computed from a bundled price table at `src-tauri/resources/model-prices.json`, keyed by provider and model, with separate input, cached-input, and output rates. Each entry also carries `maxInputTokens` — the model's context window, which the agent loop prunes its transcript against. A model the table does not know is unpriced *and* unmeasured: neither a cost nor a window is ever guessed at.
 - The price table is data, not code, and is refreshable without a rebuild. If a model is missing from the table, record the tokens, set `cost_usd` to null, and show "unpriced" in the UI rather than showing a wrong number or zero.
 - The UI shows: cost for the current message, cost for the current run, today's total, and all-time total per project.
 - The activity log records the token and cost figures for every call alongside the model name.
@@ -710,7 +716,7 @@ The structure on that palette is Vercel-style (decision D17): Geist Sans and Gei
 
 # 21. Settings and secrets
 
-- API keys are stored **only** in the OS credential store via the `keyring` crate, under service `DevLoop` and isolated fixed accounts `openai`, `anthropic`, and `custom`. The crate resolves to Windows Credential Manager on the delivery target and to Secret Service on the Linux development machine (decision D9). There is no plaintext fallback: if no credential store is reachable, key storage fails loudly and the user is told why.
+- API keys are stored **only** in the OS credential store via the `keyring` crate, under service `DevAssist` and isolated fixed accounts `openai`, `anthropic`, and `custom`. The crate resolves to Windows Credential Manager on the delivery target and to Secret Service on the Linux development machine (decision D9). There is no plaintext fallback: if no credential store is reachable, key storage fails loudly and the user is told why.
 - The key is user-editable through the Settings Provider tab. Editability and storage are independent concerns — the key is written via `set_api_key` and read back only as a boolean.
 - The key is never written to SQLite, never written to a config file, never logged, never included in an exported log, and never sent to the frontend. `has_api_key` returns a boolean; there is no `get_api_key` command.
 - All other settings live in the `settings` table in SQLite.
@@ -750,7 +756,7 @@ Tauri capabilities must be scoped to the minimum: no broad `fs` scope, no `shell
 - The installer must not require administrator rights unless per-machine installation is explicitly chosen.
 - WebView2 is a runtime dependency. Use the evergreen bootstrapper so a machine without WebView2 still installs cleanly.
 - Code signing is a project prerequisite, not an afterthought — an unsigned installer triggers SmartScreen on every user's machine. If no certificate is available, document the SmartScreen behaviour in the README and surface it in the handover.
-- The installer must carry a version, publisher, and icon, and must uninstall cleanly, leaving `%APPDATA%/DevLoop` in place unless the user opts to remove data.
+- The installer must carry a version, publisher, and icon, and must uninstall cleanly, leaving `%APPDATA%/DevAssist` in place unless the user opts to remove data.
 - The Probe sidecar ships inside the installer as a Tauri external binary, pinned to an exact version and verified by SHA-256 at build time. It is never downloaded at runtime. Its licence and attribution go in the `NOTICE` file shipped with the source and the installer, alongside every third-party frontend package — `react-diff-viewer-continued` (MIT), `streamdown` (Apache-2.0), `shiki` (MIT), and the shadcn/Radix tree.
 - Ship the source code with a README covering prerequisites, `pnpm install`, `pnpm tauri dev`, `pnpm tauri build`, and the signing step.
 
@@ -805,7 +811,7 @@ held by code review and by the acceptance demonstration in `PLAN.md` section 11.
 
 # 25. Accessibility — descoped
 
-**Removed by decision D11, 24 August 2026.** WCAG 2.1 AA is not a requirement of this delivery. The client did not request it, and DevLoop is a single-operator desktop tool.
+**Removed by decision D11, 24 August 2026.** WCAG 2.1 AA is not a requirement of this delivery. The client did not request it, and DevAssist is a single-operator desktop tool.
 
 This section is retained as a numbered stub so that references to sections 1–26 elsewhere in this document, in `PLAN.md`, and in `prompts/` remain stable. Nothing in it is binding.
 

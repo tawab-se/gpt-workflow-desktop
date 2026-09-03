@@ -314,6 +314,8 @@ mod tests {
     /// is only reachable if the detached task keeps feeding the emitter, so
     /// this drives a command that prints after readiness and checks the line
     /// arrives.
+    // Drives a real `sh`, so it is a Unix test. Windows CI runs the rest.
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_after_readiness_still_reaches_the_emitter() {
         let dir = std::env::temp_dir().join(format!("devloop-late-url-{}", std::process::id()));
@@ -379,6 +381,7 @@ mod tests {
     /// than the grace period to print its banner, so readiness expired first
     /// and the caller reported "did not report an address" a moment before the
     /// address arrived. Readiness now waits for the announcement.
+    #[cfg(unix)]
     #[tokio::test]
     async fn readiness_waits_for_an_address_announced_after_the_grace_period() {
         let dir = std::env::temp_dir().join(format!("devloop-announced-{}", std::process::id()));

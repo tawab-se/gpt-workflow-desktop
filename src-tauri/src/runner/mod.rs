@@ -1353,6 +1353,38 @@ pub(crate) fn repair_apply(
     result
 }
 
+/// Files that changed between the proposal and this apply.
+///
+/// Re-validating catches a patch whose context has moved, because a patch has
+/// to find its search text. A whole-file `replace` has nothing to find: it
+/// validates against any content at all and would overwrite whatever the user
+/// wrote in their editor while the proposal sat in the review pane, with the
+/// run's checkpoint as the only way back.
+///
+/// The body each edit was written against was recorded when it was proposed,
+/// so the comparison is exact rather than heuristic. Rows from before bodies
+/// were captured are skipped: an unknown base cannot be checked, and refusing
+/// every old changeset would be worse than the risk.
+fn files_changed_since_proposal(
+    edits: &[cs_store::EditRow],
+    validation: &changeset::validate::Validation,
+) -> Vec<String> {
+    edits
+        .iter()
+        .zip(validation.edits.iter())
+        .filter(|(row, outcome)| {
+            row.bodies_captured && row.pre_content.as_deref() != Some(outcome.old_text.as_str())
+        })
+        .map(|(row, _)| {
+            format!(
+                "`{}` changed after this was proposed — nothing was written. \
+                 Ask again so the change is built on what the file says now.",
+                row.path
+            )
+        })
+        .collect()
+}
+
 fn apply_validated(
     db: &Db,
     changeset: &Changeset,
@@ -1367,6 +1399,11 @@ fn apply_validated(
         }
         db.with(|conn| cs_store::set_status(conn, changeset.id, ChangesetStatus::Invalid))?;
         return Err(StageFailure::Invalid(validation.reasons));
+    }
+    let moved = files_changed_since_proposal(edits, &validation);
+    if !moved.is_empty() {
+        db.with(|conn| cs_store::set_status(conn, changeset.id, ChangesetStatus::Invalid))?;
+        return Err(StageFailure::Invalid(moved));
     }
     match changeset::apply::apply(&validation) {
         Ok(applied) => {
@@ -1419,7 +1456,86 @@ pub fn is_paused_repair(changeset: &Changeset) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{completed_changeset_ids, needs_restart, SERVING_PROBE};
+    use super::{
+        completed_changeset_ids, files_changed_since_proposal, needs_restart, SERVING_PROBE,
+    };
+    use crate::changeset::schema::Edit;
+    use crate::changeset::validate::{EditOutcome, Validation};
+    use crate::store::changesets::{EditOp, EditRow, ValidationStatus};
+
+    fn row(path: &str, pre: Option<&str>, captured: bool) -> EditRow {
+        EditRow {
+            id: 1,
+            changeset_id: 1,
+            path: path.to_owned(),
+            op: EditOp::Replace,
+            content: Some("new".to_owned()),
+            blocks_json: None,
+            validation_status: ValidationStatus::Valid,
+            order_index: 0,
+            pre_content: pre.map(str::to_owned),
+            resolved_content: Some("new".to_owned()),
+            bodies_captured: captured,
+        }
+    }
+
+    fn outcome(path: &str, on_disk: &str) -> EditOutcome {
+        EditOutcome {
+            edit: Edit::Replace {
+                path: path.to_owned(),
+                content: "new".to_owned(),
+            },
+            relative: path.to_owned(),
+            absolute: None,
+            status: ValidationStatus::Valid,
+            reason: None,
+            old_text: on_disk.to_owned(),
+            new_text: Some("new".to_owned()),
+        }
+    }
+
+    fn validation(outcomes: Vec<EditOutcome>) -> Validation {
+        Validation {
+            edits: outcomes,
+            all_valid: true,
+            reasons: Vec::new(),
+        }
+    }
+
+    /// A whole-file replace validates against any content at all, so nothing
+    /// but this comparison stands between a proposal reviewed an hour ago and
+    /// the paragraph the user typed in the meantime.
+    #[test]
+    fn a_file_edited_after_the_proposal_is_refused() {
+        let refused = files_changed_since_proposal(
+            &[row("page.html", Some("before"), true)],
+            &validation(vec![outcome("page.html", "edited by hand")]),
+        );
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("page.html"));
+        assert!(refused[0].contains("changed after this was proposed"));
+    }
+
+    /// The ordinary case: nothing touched the file, so the apply proceeds.
+    #[test]
+    fn an_untouched_file_applies() {
+        assert!(files_changed_since_proposal(
+            &[row("page.html", Some("before"), true)],
+            &validation(vec![outcome("page.html", "before")]),
+        )
+        .is_empty());
+    }
+
+    /// A changeset from before bodies were recorded has no base to compare
+    /// against. Refusing every one of those would be worse than the risk.
+    #[test]
+    fn a_changeset_without_a_recorded_base_is_left_alone() {
+        assert!(files_changed_since_proposal(
+            &[row("page.html", None, false)],
+            &validation(vec![outcome("page.html", "anything at all")]),
+        )
+        .is_empty());
+    }
     /// A run that repaired and then failed left the repair's card showing
     /// "Applying…" indefinitely: `run:state` for a repair's apply carries the
     /// repair's changeset id, but completion was announced only under the

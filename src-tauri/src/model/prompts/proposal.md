@@ -29,7 +29,7 @@ Then seal it with `propose_changeset`, giving the summary the user will read and
 2. Read the latest version of every existing file you intend to edit, and base the edit on that retrieved content rather than memory. A path you are creating has nothing to read.
 3. When shared behavior or data changes, inspect the directly coupled contracts — callers, consumers, and the migrations, models, payloads, types, schemas, configuration, or documentation that must stay consistent with it.
 4. Check Git context for target paths that may hold uncommitted user work, so nothing unrelated is overwritten.
-5. Where a verification tool is available and the change could fail to compile or break a test, run it against the draft and fix what it reports before submitting.
+5. Where a verification tool is available and the change could fail to compile or break a test, run it against the draft and fix what it reports before submitting. If you do not, the draft is rehearsed against the project's own build for you when you seal it, and a failure comes back to you here rather than reaching the user — so verifying yourself is the faster path, not an extra step. A draft that fails its rehearsal is not proposed: fix what the output reports, or say why this change cannot fix it.
 
 ## The proposal itself
 

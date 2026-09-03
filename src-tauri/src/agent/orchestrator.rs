@@ -1,25 +1,29 @@
-//! Bounded stateless Responses loop. Each provider round is budget-checked,
-//! metered, and followed only by audited read-only local tool execution.
+//! The bounded agent loop. Each provider round is budget-checked, metered, and
+//! followed only by audited local tool execution.
+//!
+//! One loop serves every provider: the wire shapes live behind
+//! `agent::transport`, so a fix to how a turn behaves lands on OpenAI
+//! Responses, Anthropic Messages, and OpenAI-compatible Chat Completions at
+//! once, rather than on whichever copy of the loop happened to be edited.
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use base64::Engine;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use super::tools::{self, ToolExecution};
-use super::{AgentLimitKind, AgentTurnOutcome};
-use crate::model::anthropic::{
-    anthropic_tool, initial_messages, AnthropicProvider, AnthropicRequest,
+use super::transport::{
+    self, response_function, AnthropicTransport, ChatCompletionsTransport, ResponsesTransport,
+    Transport,
 };
-use crate::model::responses::{Citation, ResponsesProvider, ResponsesRequest};
-use crate::model::{ChatRequest, ModelError, Provider, Sink, ToolCall};
+use super::{AgentLimitKind, AgentTurnOutcome};
+use crate::model::responses::Citation;
+use crate::model::{ChatRequest, ModelError, Sink, ToolCall};
 use crate::store::agent_tools::{self, NewAgentToolCall};
-use crate::store::messages::Role;
 use crate::store::settings;
 use crate::store::usage::{self, Usage as StoreUsage};
 use crate::store::Db;
@@ -58,17 +62,17 @@ pub struct AgentCompletion {
 /// So deltas are buffered for the durable sink and simultaneously emitted live
 /// as `agent:thinking`. The UI renders those in a transient area it clears when
 /// the durable message lands.
-struct RoundSink<'a> {
+struct RoundSink<'a, R: Runtime> {
     inner: &'a mut dyn Sink,
     round_text: String,
-    app: AppHandle,
+    app: AppHandle<R>,
     conversation_id: i64,
     message_id: i64,
     round: i64,
 }
 
-impl<'a> RoundSink<'a> {
-    fn new(inner: &'a mut dyn Sink, app: &AppHandle, ctx: &AgentRunContext<'_>) -> Self {
+impl<'a, R: Runtime> RoundSink<'a, R> {
+    fn new(inner: &'a mut dyn Sink, app: &AppHandle<R>, ctx: &AgentRunContext<'_>) -> Self {
         Self {
             inner,
             round_text: String::new(),
@@ -125,374 +129,7 @@ impl<'a> RoundSink<'a> {
     }
 }
 
-/// Conservative OpenAI-compatible tool loop. Hosted provider tools are not
-/// advertised on this transport; every local call is still guarded and
-/// audited by the same executor used by native Responses and Anthropic.
-async fn run_chat_completions(
-    app: &AppHandle,
-    ctx: AgentRunContext<'_>,
-    req: &ChatRequest,
-    sink: &mut dyn Sink,
-    token: &CancellationToken,
-) -> Result<AgentCompletion, ModelError> {
-    let db = app.state::<Db>();
-    let provider = crate::model::openai::OpenAiProvider::new(ctx.provider);
-    let mut round_sink = RoundSink::new(sink, app, &ctx);
-    let mut messages = crate::model::openai::initial_messages(req)?;
-    let changeset = req
-        .provider_tools()
-        .find(|tool| tool.name == crate::changeset::schema::TOOL_NAME)
-        .map(response_function)
-        .unwrap_or_else(|| json!({}));
-    let tools = req
-        .agent_tools
-        .response_specs(changeset)
-        .into_iter()
-        .map(|tool| {
-            json!({
-                "type":"function",
-                "function":{
-                    "name":tool.get("name"),
-                    "description":tool.get("description"),
-                    "parameters":tool.get("parameters")
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut local_calls = 0i64;
-    let mut tool_tokens = 0i64;
-    let mut seen = HashSet::new();
-    // See the Responses site: which files this turn has actually read.
-    let mut files_read: HashSet<String> = HashSet::new();
-    let seen_revisions = tools::seed_revisions(req);
-    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
-    let plan = Mutex::new(tools::TurnPlan::default());
-    let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
-    let mut corrected_unsupported = false;
-
-    if req.web_search_requested {
-        app.emit("agent:fallback", json!({
-            "conversationId":ctx.conversation_id,
-            "message":"Hosted web search is not available through Custom Chat Completions. Local project tools remain enabled; use OpenAI Responses or Anthropic for hosted search."
-        })).ok();
-    }
-
-    for round in 1..=req.agent.max_rounds {
-        round_sink.begin_round(round, req.agent.max_rounds);
-        if token.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-        enforce_budget(&db, app, &ctx, req, &messages)?;
-        app.emit(
-            "agent:round",
-            json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"round":round}),
-        )
-        .ok();
-        let started = Instant::now();
-        audit_round_started(&db, &ctx, round);
-        let response = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ModelError::Cancelled),
-            result = provider.stream_messages(&req.base_url, &req.model, &messages, &tools, json!("auto"), &mut round_sink) => result,
-        };
-        let completed = match response {
-            Ok(value) => value,
-            Err(error) => {
-                if round == 1 && chat_tools_unsupported(&error) {
-                    app.emit("agent:fallback", json!({
-                        "conversationId":ctx.conversation_id,
-                        "message":"This custom provider rejected function tools. DevLoop is continuing once with proposal-only Chat Completions; project exploration tools are unavailable for this turn."
-                    })).ok();
-                    round_sink.discard();
-                    let fallback = provider.stream_chat(req, &mut round_sink).await?;
-                    let cost = record_usage(app, &db, &ctx, fallback.usage)?;
-                    audit_round_completed(&db, &ctx, round, started, fallback.usage, cost);
-                    if let Some(change) = fallback
-                        .tool_calls
-                        .iter()
-                        .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
-                    {
-                        round_sink.commit();
-                        let arguments = audit_terminal_proposal(
-                            app,
-                            &db,
-                            &ctx,
-                            ctx.root,
-                            &proposal,
-                            round,
-                            &change.call_id,
-                            &change.name,
-                            &change.arguments,
-                        )?;
-                        return Ok(AgentCompletion {
-                            outcome: AgentTurnOutcome::Proposed {
-                                changeset_call: ToolCall {
-                                    call_id: change.call_id.clone(),
-                                    name: change.name.clone(),
-                                    arguments,
-                                },
-                            },
-                            citations: Vec::new(),
-                        });
-                    }
-                    round_sink.commit();
-                    return Ok(AgentCompletion {
-                        outcome: AgentTurnOutcome::Responded,
-                        citations: Vec::new(),
-                    });
-                }
-                audit_round_failed(&db, &ctx, round, started, &error);
-                return Err(error);
-            }
-        };
-        let cost = record_usage(app, &db, &ctx, completed.usage)?;
-        audit_round_completed(&db, &ctx, round, started, completed.usage, cost);
-        if completed.tool_calls.is_empty() {
-            let prose = round_sink.round_text.clone();
-            round_sink.commit();
-            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
-                audit_auto_seal(&db, &ctx, round);
-                return Ok(AgentCompletion {
-                    outcome: AgentTurnOutcome::Proposed { changeset_call },
-                    citations: Vec::new(),
-                });
-            }
-            return Ok(AgentCompletion {
-                outcome: AgentTurnOutcome::Responded,
-                citations: Vec::new(),
-            });
-        }
-        if let Some(change) = completed
-            .tool_calls
-            .iter()
-            .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
-        {
-            if completed.tool_calls.len() != 1 {
-                return Err(ModelError::Parse(
-                    "propose_changeset must be the only tool call in its terminal round".into(),
-                ));
-            }
-            round_sink.commit();
-            let arguments = audit_terminal_proposal(
-                app,
-                &db,
-                &ctx,
-                ctx.root,
-                &proposal,
-                round,
-                &change.call_id,
-                &change.name,
-                &change.arguments,
-            )?;
-            return Ok(AgentCompletion {
-                outcome: AgentTurnOutcome::Proposed {
-                    changeset_call: ToolCall {
-                        call_id: change.call_id.clone(),
-                        name: change.name.clone(),
-                        arguments,
-                    },
-                },
-                citations: Vec::new(),
-            });
-        }
-
-        round_sink.discard();
-        messages.push(json!({
-            "role":"assistant",
-            "content": Value::Null,
-            "tool_calls": completed.tool_calls.iter().map(|call| json!({
-                "id":call.call_id,"type":"function","function":{"name":call.name,"arguments":call.arguments}
-            })).collect::<Vec<_>>()
-        }));
-        for (index, call) in completed.tool_calls.into_iter().enumerate() {
-            let output = if !tools::is_local(&call.name) {
-                if corrected_unsupported {
-                    return Err(ModelError::Parse(format!(
-                        "unsupported function call `{}` repeated after correction",
-                        call.name
-                    )));
-                }
-                corrected_unsupported = true;
-                protocol_error("unsupported_tool", tools::supported_names())
-            } else {
-                local_calls += 1;
-                let sanitized = sanitize_arguments(&call.name, &call.arguments);
-                let audit_id = db
-                    .with(|connection| {
-                        agent_tools::create(
-                            connection,
-                            &NewAgentToolCall {
-                                conversation_id: ctx.conversation_id,
-                                message_id: ctx.message_id,
-                                run_id: ctx.run_id,
-                                attempt: ctx.attempt,
-                                round_index: round,
-                                call_index: index as i64 + 1,
-                                provider_call_id: &call.call_id,
-                                tool_name: &call.name,
-                                arguments_json: &sanitized,
-                            },
-                        )
-                    })
-                    .map_err(|error| ModelError::Persistence(error.to_string()))?;
-                // See the note at the Responses site: the key is claimed on
-                // success, not on dispatch, so a failed call stays retryable.
-                let duplicate_key = format!("{}:{sanitized}", call.name);
-                let duplicate = seen.contains(&duplicate_key);
-                if duplicate || local_calls > req.agent.max_local_tool_calls {
-                    let (code, message) = if duplicate {
-                        (
-                            "duplicate_tool_call",
-                            "This unchanged tool call already ran in this turn",
-                        )
-                    } else {
-                        ("tool_call_limit", "Local tool call limit reached")
-                    };
-                    db.with(|connection| {
-                        agent_tools::finish(
-                            connection,
-                            audit_id,
-                            "blocked",
-                            None,
-                            Some(code),
-                            Some(message),
-                            0,
-                        )
-                    })
-                    .ok();
-                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
-                    protocol_error(code, message)
-                } else {
-                    db.with(|connection| agent_tools::set_running(connection, audit_id))
-                        .map_err(|error| ModelError::Persistence(error.to_string()))?;
-                    app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
-                    let tool_started = Instant::now();
-                    let executor = ToolExecution {
-                        app,
-                        call_id: &call.call_id,
-                        cancellation: token,
-                        db: &db,
-                        root: ctx.root,
-                        project_id: ctx.project_id,
-                        conversation_id: ctx.conversation_id,
-                        message_id: ctx.message_id,
-                        run_id: ctx.run_id,
-                        attempt: ctx.attempt,
-                        max_results: req.agent.max_search_results,
-                        max_files: req.agent.max_files_per_call,
-                        timeout_seconds: req.agent.timeout_seconds,
-                        remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
-                        max_excerpt_chars: req.agent.max_excerpt_chars,
-                        rounds_remaining: req.agent.max_rounds - round,
-                        local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
-                        web_calls_remaining: 0,
-                        proposal: &proposal,
-                        plan: &plan,
-                        verify_budget: &verify_budget,
-                        max_verify_calls: req.agent.max_verify_calls,
-                        verify_timeout_seconds: req.agent.verify_timeout_seconds,
-                        seen_revisions: &seen_revisions,
-                    };
-                    let result = executor.execute(&call.name, &call.arguments).await;
-                    let duration = tool_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-                    match result {
-                        Ok(value) => {
-                            tool_tokens += value.tokens;
-                            let meta = value.result_meta.to_string();
-                            db.with(|connection| {
-                                agent_tools::finish(
-                                    connection,
-                                    audit_id,
-                                    "completed",
-                                    Some(&meta),
-                                    None,
-                                    None,
-                                    duration,
-                                )
-                            })
-                            .ok();
-                            app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":value.result_meta})).ok();
-                            files_read
-                                .extend(read_paths_from_arguments(&call.name, &call.arguments));
-                            seen.insert(duplicate_key);
-                            value.provider_output
-                        }
-                        Err(error) => {
-                            let audit_error = audit_error_message(&error);
-                            db.with(|connection| {
-                                agent_tools::finish(
-                                    connection,
-                                    audit_id,
-                                    "failed",
-                                    None,
-                                    Some(tool_error_code(&error)),
-                                    Some(&audit_error),
-                                    duration,
-                                )
-                            })
-                            .ok();
-                            app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration})).ok();
-                            // See the Responses site: `no_effect` is the one
-                            // failure an identical retry cannot fix.
-                            if tool_error_code(&error) == "no_effect" {
-                                seen.insert(duplicate_key.clone());
-                            }
-                            tool_failure_output_with_reads(&error, &files_read)
-                        }
-                    }
-                }
-            };
-            messages.push(json!({"role":"tool","tool_call_id":call.call_id,"content":output}));
-        }
-        if local_calls >= req.agent.max_local_tool_calls || tool_tokens >= req.agent.max_tool_tokens
-        {
-            let kind = if tool_tokens >= req.agent.max_tool_tokens {
-                AgentLimitKind::ToolResultTokens
-            } else {
-                AgentLimitKind::LocalToolCalls
-            };
-            // Sealing decides the wording, so the completion is built first
-            // and its own message is what streams to the user.
-            let completion = limit_reached(
-                &proposal,
-                ctx.root,
-                kind,
-                LimitProse::Describe,
-                "",
-                Vec::new(),
-            );
-            if let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome {
-                round_sink.inner.on_delta(final_message);
-            }
-            return Ok(completion);
-        }
-    }
-    let kind = AgentLimitKind::AgentRounds;
-    let completion = limit_reached(
-        &proposal,
-        ctx.root,
-        kind,
-        LimitProse::Describe,
-        "",
-        Vec::new(),
-    );
-    if let AgentTurnOutcome::LimitReached { final_message, .. } = &completion.outcome {
-        round_sink.inner.on_delta(final_message);
-    }
-    Ok(completion)
-}
-
-fn chat_tools_unsupported(error: &ModelError) -> bool {
-    let text = error.to_string().to_ascii_lowercase();
-    text.contains("tool")
-        && (text.contains("unsupported")
-            || text.contains("not support")
-            || text.contains("unknown"))
-        || text.contains("function calling") && text.contains("not")
-        || text.contains("parallel_tool_calls")
-}
-
-impl Sink for RoundSink<'_> {
+impl<R: Runtime> Sink for RoundSink<'_, R> {
     fn on_delta(&mut self, text: &str) {
         self.round_text.push_str(text);
         // Live and ephemeral: this is what the user watches. Whether it also
@@ -694,61 +331,149 @@ fn limit_fallback(
     kind: AgentLimitKind,
     citations: Vec<Citation>,
 ) -> Result<AgentCompletion, ModelError> {
-    match seal_unsubmitted_draft(proposal, root, "") {
-        Some(changeset_call) => Ok(AgentCompletion {
-            outcome: AgentTurnOutcome::LimitReached {
-                kind,
-                final_message: limit_message(true),
-                changeset_call: Some(changeset_call),
-            },
-            citations,
-        }),
+    let completion = limit_reached(proposal, root, kind, LimitProse::Describe, "", citations);
+    match &completion.outcome {
+        AgentTurnOutcome::LimitReached {
+            changeset_call: Some(_),
+            ..
+        } => Ok(completion),
         // The kind stays on the error for the log; the sentence does not
         // name it, because an implementation detail suggests no next step.
-        None => Err(limit_error(kind.code(), &limit_message(false))),
+        _ => Err(limit_error(kind.code(), &limit_message(false))),
     }
 }
-
-pub async fn run(
-    app: &AppHandle,
+/// The turn, whatever the provider.
+///
+/// One loop, three wire shapes (`agent::transport`). Every provider gets the
+/// same budget checks, the same audit trail, the same one-correction recovery,
+/// the same continuation nudge, the same ceilings, and the same finalization
+/// call — because there is only one place where any of that is written down.
+pub async fn run<R: Runtime>(
+    app: &AppHandle<R>,
     ctx: AgentRunContext<'_>,
     req: &ChatRequest,
     sink: &mut dyn Sink,
     token: &CancellationToken,
 ) -> Result<AgentCompletion, ModelError> {
     if ctx.provider == "anthropic" {
-        return run_anthropic(app, ctx, req, sink, token).await;
+        let transport = AnthropicTransport::new(ctx.provider);
+        return run_loop(app, ctx, req, sink, token, transport).await;
     }
     if req.provider_transport == "chat_completions" {
-        return run_chat_completions(app, ctx, req, sink, token).await;
+        let transport = ChatCompletionsTransport::new(app, ctx.provider, ctx.conversation_id);
+        return run_loop(app, ctx, req, sink, token, transport).await;
     }
+    let transport = ResponsesTransport::new(ctx.provider);
+    run_loop(app, ctx, req, sink, token, transport).await
+}
+
+/// The turn, plus the promise that its work outlives its failures.
+///
+/// `rounds` does the work and may end in an error — a provider that went away,
+/// a database that would not write, a Stop from the user. Any of those used to
+/// discard everything the turn had built: the draft lives in a turn-local
+/// workspace, so a 502 on round twelve threw away twelve rounds of retrieval
+/// and a finished set of files the user had already paid for. Sealing here is
+/// the same courtesy a runtime ceiling already got.
+async fn run_loop<R: Runtime, T: Transport>(
+    app: &AppHandle<R>,
+    ctx: AgentRunContext<'_>,
+    req: &ChatRequest,
+    sink: &mut dyn Sink,
+    token: &CancellationToken,
+    transport: T,
+) -> Result<AgentCompletion, ModelError> {
     let db = app.state::<Db>();
-    let provider = ResponsesProvider::new(ctx.provider);
+    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
+    let mut citations = Vec::new();
     let mut round_sink = RoundSink::new(sink, app, &ctx);
-    let mut input = initial_input(req)?;
+    transport.on_turn_start(req);
+
+    let result = rounds(
+        app,
+        &db,
+        &ctx,
+        req,
+        &transport,
+        &mut round_sink,
+        token,
+        &proposal,
+        &mut citations,
+    )
+    .await;
+
+    let error = match result {
+        Ok(completion) => return Ok(completion),
+        Err(error) => error,
+    };
+    let changeset_call = seal_unsubmitted_draft(&proposal, ctx.root, "");
+    if changeset_call.is_some() {
+        audit_salvage(&db, &ctx, &error);
+    }
+    match (error, changeset_call) {
+        // Stopping is the user's decision, but the files the turn had already
+        // staged are still theirs to keep or discard.
+        (ModelError::Cancelled, changeset_call) => Ok(AgentCompletion {
+            outcome: AgentTurnOutcome::Cancelled { changeset_call },
+            citations,
+        }),
+        (error, Some(changeset_call)) => Ok(AgentCompletion {
+            outcome: AgentTurnOutcome::ProviderFailed {
+                error,
+                changeset_call: Some(changeset_call),
+            },
+            citations,
+        }),
+        // Nothing was staged, so there is nothing to save and the error is the
+        // whole story.
+        (error, None) => Err(error),
+    }
+}
+
+/// The round loop itself. Every exit is either a finished turn or an error the
+/// caller salvages against the draft.
+#[allow(clippy::too_many_arguments)]
+async fn rounds<R: Runtime, T: Transport>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    transport: &T,
+    round_sink: &mut RoundSink<'_, R>,
+    token: &CancellationToken,
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    citations: &mut Vec<Citation>,
+) -> Result<AgentCompletion, ModelError> {
     let system_prompt = req.system_prompt();
-    let changeset = req
-        .provider_tools()
-        .find(|t| t.name == crate::changeset::schema::TOOL_NAME)
-        .map(response_function)
-        .unwrap_or_else(|| json!({}));
-    let base_tool_specs = req.agent_tools.response_specs(changeset);
+    let cache = cache_key(ctx);
+    let mut transcript = transport.initial_transcript(req)?;
     let mut local_calls = 0i64;
     let mut web_calls = 0i64;
     let mut tool_tokens = 0i64;
-    let mut citations = Vec::new();
     let mut protocol_correction_used = false;
     let mut continuation_used = false;
+    // The harness rehearses a sealed draft once, and offers one correction if
+    // it fails. Spent whether the correction lands or not, so a model that
+    // breaks the build twice does not loop on builds.
+    let mut verification_correction_used = false;
     let mut seen_local_calls = HashSet::new();
     // Which files this turn has actually read, so a patch that misses on a
     // file never opened can be told so instead of being sent away with
     // generic advice.
     let mut files_read: HashSet<String> = HashSet::new();
+    // Which duplicate key belongs to which call, so a result dropped by
+    // pruning can be made repeatable again.
+    let mut keys_by_call: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let seen_revisions = tools::seed_revisions(req);
-    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
     let plan = Mutex::new(tools::TurnPlan::default());
     let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
-    let mut pending_limit: Option<AgentLimitKind> = None;
+    // What the model can actually be sent before it refuses. `None` when the
+    // price table does not know this model — an unknown window is never
+    // guessed at, and the loop then relies on the provider's own refusal.
+    let context_window = app
+        .state::<crate::cost::PriceTable>()
+        .context_window(ctx.model);
 
     for round in 1..=req.agent.max_rounds {
         round_sink.begin_round(round, req.agent.max_rounds);
@@ -756,89 +481,153 @@ pub async fn run(
             return Err(ModelError::Cancelled);
         }
         if local_calls > 0 && tool_tokens >= req.agent.max_tool_tokens {
-            return finalize_responses(
+            return finalize(
                 app,
-                &db,
-                &ctx,
+                db,
+                ctx,
                 req,
-                &proposal,
-                &input,
+                transport,
+                proposal,
+                &transcript,
                 AgentLimitKind::ToolResultTokens,
-                citations,
-                &mut round_sink,
+                std::mem::take(citations),
+                round_sink,
                 token,
+                &plan,
             )
             .await;
         }
-        enforce_budget(&db, app, &ctx, req, &input)?;
-        let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
-        let mut tool_specs = base_tool_specs.clone();
-        if req.agent_tools.web_search_enabled() && remaining_web > 0 {
-            tool_specs.push(json!({"type":"web_search"}));
-        }
+        // Make room before asking rather than after being refused: a prompt
+        // that has outgrown the window fails the same way every round, and the
+        // failure costs a round trip to discover.
+        prune_to_fit(
+            app,
+            db,
+            ctx,
+            transport,
+            &mut transcript,
+            &system_prompt,
+            context_window,
+            &mut seen_local_calls,
+            &keys_by_call,
+            round_sink,
+        );
+        enforce_budget(db, app, ctx, req, &transcript)?;
+        let remaining_web = if transport.supports_web_search() {
+            (req.agent.max_web_search_calls - web_calls).max(0)
+        } else {
+            0
+        };
         app.emit(
             "agent:round",
             json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"round":round}),
         )
         .ok();
         let round_started = Instant::now();
-        audit_round_started(&db, &ctx, round);
-        let request = ResponsesRequest {
-            base_url: req.base_url.clone(),
-            model: req.model.clone(),
-            instructions: system_prompt.clone(),
-            input: input.clone(),
-            tools: tool_specs.clone(),
-            // Repair turns may be constructed as Required for the legacy
-            // one-call transport. The agent must first be free to retrieve;
-            // its prompt still requires propose_changeset as the terminal call.
-            tool_choice: json!("auto"),
-            max_tool_calls: (req.agent_tools.web_search_enabled() && remaining_web > 0)
-                .then_some(remaining_web),
-            cache_key: Some(cache_key(&ctx)),
-        };
-        let response = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ModelError::Cancelled),
-            result = provider.stream(&request, &mut round_sink) => result,
-        };
-        let completed = match response {
-            Ok(completed) => completed,
-            Err(error) => {
-                audit_round_failed(&db, &ctx, round, round_started, &error);
-                return Err(error);
+        audit_round_started(db, ctx, round);
+
+        // A context overflow is the one provider refusal the loop can answer
+        // by itself: drop the oldest tool results and send the same round
+        // again. Bounded, because a prompt that still does not fit once there
+        // is nothing left to drop is not going to start fitting.
+        let mut completed = None;
+        for attempt in 0..=MAX_OVERFLOW_RETRIES {
+            let spec = transport::RoundSpec {
+                round,
+                base_url: &req.base_url,
+                model: &req.model,
+                system: &system_prompt,
+                transcript: &transcript,
+                tools: transport.tool_specs(req, remaining_web),
+                web_budget: remaining_web,
+                cache_key: &cache,
+            };
+            let response = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(ModelError::Cancelled),
+                result = transport.round(req, spec, round_sink) => result,
+            };
+            match response {
+                Ok(value) => {
+                    completed = Some(value);
+                    break;
+                }
+                Err(ModelError::ContextOverflow(detail)) if attempt < MAX_OVERFLOW_RETRIES => {
+                    round_sink.discard();
+                    let reclaimed = prune_once(
+                        db,
+                        ctx,
+                        transport,
+                        &mut transcript,
+                        "provider refused the prompt as too long",
+                        &mut seen_local_calls,
+                        &keys_by_call,
+                    );
+                    if reclaimed.is_none() {
+                        audit_round_failed(
+                            db,
+                            ctx,
+                            round,
+                            round_started,
+                            &ModelError::ContextOverflow(detail.clone()),
+                        );
+                        return Err(ModelError::ContextOverflow(detail));
+                    }
+                    round_sink.on_status(
+                        "The prompt outgrew the model's context window — dropping an earlier tool result and trying again.",
+                    );
+                    app.emit(
+                        "agent:context_pruned",
+                        json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+                            "round":round,"reason":"provider_refused"}),
+                    )
+                    .ok();
+                }
+                Err(error) => {
+                    audit_round_failed(db, ctx, round, round_started, &error);
+                    return Err(error);
+                }
             }
+        }
+        let Some(completed) = completed else {
+            // Every attempt was an overflow and the last one had nothing left
+            // to prune.
+            let error = ModelError::ContextOverflow("the prompt does not fit".to_owned());
+            audit_round_failed(db, ctx, round, round_started, &error);
+            return Err(error);
         };
-        let cost = match record_usage(app, &db, &ctx, completed.usage) {
+
+        let cost = match record_usage(app, db, ctx, completed.usage) {
             Ok(cost) => cost,
             Err(error) => {
-                audit_round_failed(&db, &ctx, round, round_started, &error);
+                audit_round_failed(db, ctx, round, round_started, &error);
                 return Err(error);
             }
         };
-        audit_round_completed(&db, &ctx, round, round_started, completed.usage, cost);
-        web_calls += completed.web_search_calls as i64;
+        audit_round_completed(db, ctx, round, round_started, completed.usage, cost);
+        web_calls += completed.web_search_calls;
         if web_calls > req.agent.max_web_search_calls {
             round_sink.discard();
-            return finalize_responses(
+            return finalize(
                 app,
-                &db,
-                &ctx,
+                db,
+                ctx,
                 req,
-                &proposal,
-                &input,
+                transport,
+                proposal,
+                &transcript,
                 AgentLimitKind::WebSearch,
-                citations,
-                &mut round_sink,
+                std::mem::take(citations),
+                round_sink,
                 token,
+                &plan,
             )
             .await;
         }
-        citations.extend(completed.citations.clone());
-        record_web_calls(app, &db, &ctx, round, &completed.output);
+        citations.extend(completed.citations.iter().cloned());
+        record_web_calls(app, db, ctx, round, &completed.output);
 
-        let function_calls = completed.function_calls;
-        if function_calls.is_empty() {
+        if completed.tool_calls.is_empty() {
             // Terminal prose: this round's text is the durable answer.
             let prose = round_sink.round_text.clone();
             // A model that signed off with "next I will…" has not finished:
@@ -850,70 +639,91 @@ pub async fn run(
             {
                 continuation_used = true;
                 round_sink.discard();
-                audit_continuation(&db, &ctx, round);
-                input.extend(completed.output);
-                input.push(json!({
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": CONTINUE_NUDGE}]
-                }));
+                audit_continuation(db, ctx, round);
+                transport.append_assistant(&mut transcript, &completed, &prose);
+                transport.append_user_text(&mut transcript, CONTINUE_NUDGE);
                 continue;
             }
             round_sink.commit();
             // A draft built this turn and never submitted would otherwise be
             // discarded with the workspace, leaving prose that describes work
             // the user never gets to review.
-            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
-                audit_auto_seal(&db, &ctx, round);
+            //
+            // Unless it is known not to build. Sealing it here would walk the
+            // proposal straight past the rehearsal that just refused it, and
+            // hand the user a change that provably fails — with prose beside
+            // it saying so.
+            if known_to_fail(proposal, &verify_budget) {
+                audit_withheld_draft(db, ctx, round);
+            } else if let Some(changeset_call) = seal_unsubmitted_draft(proposal, ctx.root, &prose)
+            {
+                audit_auto_seal(db, ctx, round);
                 return Ok(AgentCompletion {
                     outcome: AgentTurnOutcome::Proposed { changeset_call },
-                    citations,
+                    citations: std::mem::take(citations),
                 });
             }
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Responded,
-                citations,
+                citations: std::mem::take(citations),
             });
         }
-        if let Some(change) = function_calls
+
+        if let Some(change) = completed
+            .tool_calls
             .iter()
-            .find(|c| c.name == crate::changeset::schema::TOOL_NAME)
+            .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
         {
-            if function_calls.len() != 1 {
+            if completed.tool_calls.len() != 1 {
                 if protocol_correction_used {
                     round_sink.discard();
-                    return finalize_responses(
+                    return finalize(
                         app,
-                        &db,
-                        &ctx,
+                        db,
+                        ctx,
                         req,
-                        &proposal,
-                        &input,
+                        transport,
+                        proposal,
+                        &transcript,
                         AgentLimitKind::RepeatedProtocolCorrection,
-                        citations,
-                        &mut round_sink,
+                        std::mem::take(citations),
+                        round_sink,
                         token,
+                        &plan,
                     )
                     .await;
                 }
                 // Invalid mixed round: its prose is not persisted.
+                let prose = round_sink.round_text.clone();
                 round_sink.discard();
                 protocol_correction_used = true;
-                audit_protocol_error(&db, &ctx, round, "mixed_terminal_call");
-                input.extend(completed.output);
-                for call in function_calls {
-                    input.push(json!({"type":"function_call_output","call_id":call.call_id,
-                        "output":protocol_error("mixed_terminal_call", "propose_changeset must be the only call in its terminal round")}));
-                }
+                audit_protocol_error(db, ctx, round, "mixed_terminal_call");
+                transport.append_assistant(&mut transcript, &completed, &prose);
+                transport.append_tool_results(
+                    &mut transcript,
+                    completed
+                        .tool_calls
+                        .iter()
+                        .map(|call| transport::ToolResult {
+                            call_id: call.call_id.clone(),
+                            output: protocol_error(
+                                "mixed_terminal_call",
+                                "propose_changeset must be the only call in its terminal round",
+                            ),
+                        })
+                        .collect(),
+                );
                 continue;
             }
             // Terminal proposal round: keep any concise prose it emitted.
+            let prose = round_sink.round_text.clone();
             round_sink.commit();
             let arguments = match audit_terminal_proposal(
                 app,
-                &db,
-                &ctx,
+                db,
+                ctx,
                 ctx.root,
-                &proposal,
+                proposal,
                 round,
                 &change.call_id,
                 &change.name,
@@ -927,16 +737,49 @@ pub async fn run(
                 // is most to lose. One correction, then it stands as before.
                 Err(error) if !protocol_correction_used => {
                     protocol_correction_used = true;
-                    audit_protocol_error(&db, &ctx, round, "invalid_proposal_arguments");
-                    input.extend(completed.output);
-                    input.push(
-                        json!({"type":"function_call_output","call_id":change.call_id,
-                        "output":tool_failure_output(&error.to_string())}),
+                    audit_protocol_error(db, ctx, round, "invalid_proposal_arguments");
+                    transport.append_assistant(&mut transcript, &completed, &prose);
+                    transport.append_tool_results(
+                        &mut transcript,
+                        vec![transport::ToolResult {
+                            call_id: change.call_id.clone(),
+                            output: tool_failure_output(&error.to_string()),
+                        }],
                     );
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            // The build runs before the proposal leaves the turn, not after it
+            // reaches the user's disk. One rehearsal, one correction: a
+            // proposal that does not compile goes back to the model with the
+            // compiler's own words instead of into the review pane.
+            if !verification_correction_used {
+                if let Some(failure) = rehearse_before_sealing(
+                    app,
+                    db,
+                    ctx,
+                    req,
+                    proposal,
+                    &verify_budget,
+                    round_sink,
+                    token,
+                )
+                .await
+                {
+                    verification_correction_used = true;
+                    audit_gate_failure(db, ctx, round);
+                    transport.append_assistant(&mut transcript, &completed, &prose);
+                    transport.append_tool_results(
+                        &mut transcript,
+                        vec![transport::ToolResult {
+                            call_id: change.call_id.clone(),
+                            output: failure,
+                        }],
+                    );
+                    continue;
+                }
+            }
             return Ok(AgentCompletion {
                 outcome: AgentTurnOutcome::Proposed {
                     changeset_call: ToolCall {
@@ -945,156 +788,446 @@ pub async fn run(
                         arguments,
                     },
                 },
-                citations,
+                citations: std::mem::take(citations),
             });
         }
+
         // Retrieval round: its narration is intermediate and never persisted.
+        let prose = round_sink.round_text.clone();
         round_sink.discard();
-        input.extend(completed.output);
-        for (index, call) in function_calls.into_iter().enumerate() {
+        transport.append_assistant(&mut transcript, &completed, &prose);
+
+        let execution = execute_round(
+            app,
+            db,
+            ctx,
+            req,
+            RoundState {
+                round,
+                local_calls: &mut local_calls,
+                tool_tokens: &mut tool_tokens,
+                web_calls,
+                seen_local_calls: &mut seen_local_calls,
+                keys_by_call: &mut keys_by_call,
+                files_read: &mut files_read,
+                protocol_correction_used: &mut protocol_correction_used,
+            },
+            &ToolSites {
+                proposal,
+                plan: &plan,
+                verify_budget: &verify_budget,
+                seen_revisions: &seen_revisions,
+            },
+            completed.tool_calls,
+            token,
+        )
+        .await?;
+        transport.append_tool_results(&mut transcript, execution.results);
+        // A ceiling reached inside the round: the results it did produce are
+        // already in the transcript, so finalization can speak to them.
+        if let Some(kind) = execution.limit {
+            return finalize(
+                app,
+                db,
+                ctx,
+                req,
+                transport,
+                proposal,
+                &transcript,
+                kind,
+                std::mem::take(citations),
+                round_sink,
+                token,
+                &plan,
+            )
+            .await;
+        }
+    }
+    finalize(
+        app,
+        db,
+        ctx,
+        req,
+        transport,
+        proposal,
+        &transcript,
+        AgentLimitKind::AgentRounds,
+        std::mem::take(citations),
+        round_sink,
+        token,
+        &plan,
+    )
+    .await
+}
+
+/// How many times one round may be pruned and re-sent after the provider says
+/// the prompt is too long.
+const MAX_OVERFLOW_RETRIES: usize = 3;
+
+/// The share of a model's context window the loop will fill before it starts
+/// dropping old tool results. The remainder is headroom for the round's own
+/// completion and for the estimate being an estimate — it is chars/4, the same
+/// stand-in used everywhere else, and it is not exact.
+const CONTEXT_HEADROOM: f64 = 0.80;
+
+/// The rough token size of what the next round would send.
+fn estimated_prompt_tokens(transcript: &[Value], system: &str) -> i64 {
+    let chars = system.len()
+        + transcript
+            .iter()
+            .map(|item| item.to_string().len())
+            .sum::<usize>();
+    chars.div_ceil(4) as i64
+}
+
+/// Drop the oldest tool results until the prompt fits under the window again.
+///
+/// Only ever runs when the window is known. Nothing here is a guess about a
+/// model the price table has never heard of: an unknown window prunes nothing,
+/// and the provider's own refusal is what triggers pruning instead.
+#[allow(clippy::too_many_arguments)]
+fn prune_to_fit<R: Runtime, T: Transport>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    transport: &T,
+    transcript: &mut [Value],
+    system: &str,
+    window: Option<i64>,
+    seen_local_calls: &mut HashSet<String>,
+    keys_by_call: &std::collections::HashMap<String, String>,
+    round_sink: &mut RoundSink<'_, R>,
+) {
+    let Some(window) = window else {
+        return;
+    };
+    let ceiling = (window as f64 * CONTEXT_HEADROOM) as i64;
+    // Measured once. Each drop reports what it reclaimed, so the running
+    // estimate is arithmetic rather than another pass over the whole
+    // transcript — which, on the turn where this matters most, is the largest
+    // thing in memory.
+    let mut estimate = estimated_prompt_tokens(transcript, system);
+    let mut dropped = 0usize;
+    while estimate > ceiling {
+        let Some(reclaimed) = prune_once(
+            db,
+            ctx,
+            transport,
+            transcript,
+            "prompt approaching the model's context window",
+            seen_local_calls,
+            keys_by_call,
+        ) else {
+            break;
+        };
+        estimate -= (reclaimed / 4) as i64;
+        dropped += 1;
+    }
+    if dropped > 0 {
+        // Say it, rather than quietly shortening the conversation: a model
+        // that suddenly cannot remember a file it read is confusing enough
+        // without the reason being invisible.
+        round_sink.on_status(&format!(
+            "Making room in the model's context window — dropped {dropped} earlier tool {}.",
+            if dropped == 1 { "result" } else { "results" }
+        ));
+        app.emit(
+            "agent:context_pruned",
+            json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+                "dropped":dropped,"reason":"window"}),
+        )
+        .ok();
+    }
+}
+
+/// Drop one tool result, and let the call that produced it be made again.
+///
+/// The second half matters as much as the first: results are deduplicated by
+/// call, so a dropped result whose key stayed claimed would be information the
+/// model can neither see nor ask for again.
+fn prune_once<T: Transport>(
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    transport: &T,
+    transcript: &mut [Value],
+    reason: &str,
+    seen_local_calls: &mut HashSet<String>,
+    keys_by_call: &std::collections::HashMap<String, String>,
+) -> Option<usize> {
+    let pruned = transport.prune_oldest_tool_result(transcript)?;
+    if let Some(key) = keys_by_call.get(&pruned.call_id) {
+        seen_local_calls.remove(key);
+    }
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "dropped a tool result to make room in the context window",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "callId": pruned.call_id,
+                "reclaimedChars": pruned.reclaimed,
+                "reason": reason,
+            })
+            .to_string(),
+        ),
+    );
+    Some(pruned.reclaimed)
+}
+
+/// The turn-scoped state one round of tool execution reads and advances.
+struct RoundState<'a> {
+    round: i64,
+    local_calls: &'a mut i64,
+    tool_tokens: &'a mut i64,
+    web_calls: i64,
+    seen_local_calls: &'a mut HashSet<String>,
+    keys_by_call: &'a mut std::collections::HashMap<String, String>,
+    files_read: &'a mut HashSet<String>,
+    protocol_correction_used: &'a mut bool,
+}
+
+/// The turn-scoped workspaces the tools themselves write through.
+struct ToolSites<'a> {
+    proposal: &'a Mutex<super::proposal::ProposalWorkspace>,
+    plan: &'a Mutex<tools::TurnPlan>,
+    verify_budget: &'a Mutex<super::verify::VerifyBudget>,
+    seen_revisions: &'a Mutex<HashSet<String>>,
+}
+
+/// What one round's tool calls produced.
+struct Executed {
+    results: Vec<transport::ToolResult>,
+    limit: Option<AgentLimitKind>,
+}
+
+/// A call that passed its pre-flight checks and is ready to run.
+struct Prepared {
+    call: ToolCall,
+    audit_id: i64,
+    duplicate_key: String,
+}
+
+/// How many read-only calls may run at once.
+///
+/// A round that asks for four files gets four reads at once instead of four in
+/// series, which is most of what a retrieval round spends its time on. Capped
+/// low: these are local disk and one network fetch, and the point is to remove
+/// the round trip, not to saturate the machine.
+const MAX_PARALLEL_TOOLS: usize = 4;
+
+/// Run one round's tool calls: read-only ones together, everything else in
+/// order, on its own.
+///
+/// Ordering is preserved in every observable way — audit `call_index`, the
+/// order results are appended, the order budgets are claimed — so a round that
+/// happens to contain only serial tools behaves exactly as it did when every
+/// round was serial.
+#[allow(clippy::too_many_arguments)]
+async fn execute_round<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    state: RoundState<'_>,
+    sites: &ToolSites<'_>,
+    calls: Vec<ToolCall>,
+    token: &CancellationToken,
+) -> Result<Executed, ModelError> {
+    // Keyed rather than pushed, because the round's calls are answered in
+    // batches and the loop can stop partway through: every call the model made
+    // still has to come back with something. An unanswered call is a protocol
+    // error on the next request — Anthropic rejects an assistant turn whose
+    // `tool_use` has no `tool_result` — and the request after a ceiling is the
+    // finalization call, which is exactly when that must not happen.
+    let mut answered: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(calls.len());
+    let mut limit = None;
+    let mut index = 0usize;
+    let mut call_index = 0i64;
+
+    while index < calls.len() {
+        // Consecutive read-only calls form one batch; anything that writes to
+        // the draft, runs a command, or waits on the user stands alone.
+        let mut end = index + 1;
+        if tools::is_parallel_safe(&calls[index].name) {
+            while end < calls.len()
+                && tools::is_parallel_safe(&calls[end].name)
+                && end - index < MAX_PARALLEL_TOOLS
+            {
+                end += 1;
+            }
+        }
+
+        // Pre-flight, in order, so the audit trail and the budgets see the
+        // calls in exactly the order the model made them.
+        let mut prepared: Vec<Prepared> = Vec::new();
+        for call in &calls[index..end] {
+            call_index += 1;
             if !tools::is_local(&call.name) {
-                if protocol_correction_used {
+                if *state.protocol_correction_used {
                     return Err(ModelError::Parse(format!(
                         "unsupported function call `{}` repeated after correction",
                         call.name
                     )));
                 }
-                protocol_correction_used = true;
-                audit_protocol_error(&db, &ctx, round, "unsupported_tool");
-                input.push(json!({"type":"function_call_output","call_id":call.call_id,
-                    "output":protocol_error("unsupported_tool", tools::supported_names())}));
+                *state.protocol_correction_used = true;
+                audit_protocol_error(db, ctx, state.round, "unsupported_tool");
+                answered.insert(
+                    call.call_id.clone(),
+                    protocol_error("unsupported_tool", tools::supported_names()),
+                );
                 continue;
             }
-            local_calls += 1;
+            *state.local_calls += 1;
             let sanitized = sanitize_arguments(&call.name, &call.arguments);
             let audit_id = db
-                .with(|c| {
+                .with(|connection| {
                     agent_tools::create(
-                        c,
+                        connection,
                         &NewAgentToolCall {
                             conversation_id: ctx.conversation_id,
                             message_id: ctx.message_id,
                             run_id: ctx.run_id,
                             attempt: ctx.attempt,
-                            round_index: round,
-                            call_index: index as i64 + 1,
+                            round_index: state.round,
+                            call_index,
                             provider_call_id: &call.call_id,
                             tool_name: &call.name,
                             arguments_json: &sanitized,
                         },
                     )
                 })
-                .map_err(|e| ModelError::Persistence(e.to_string()))?;
+                .map_err(|error| ModelError::Persistence(error.to_string()))?;
             // A call is only "already ran" once it actually produced a result.
             // Claiming the key up front made a failed call unrepeatable: the
             // identical corrected retry came back `duplicate_tool_call`, which
             // is how a recoverable `invalid_arguments` turned terminal.
             let duplicate_key = format!("{}:{sanitized}", call.name);
-            if seen_local_calls.contains(&duplicate_key) {
-                db.with(|c| {
-                    agent_tools::finish(
-                        c,
-                        audit_id,
-                        "blocked",
-                        None,
-                        Some("duplicate_tool_call"),
-                        Some("This unchanged tool call already ran in the current turn"),
-                        0,
-                    )
-                })
-                .ok();
-                app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
-                input.push(json!({"type":"function_call_output","call_id":call.call_id,"output":protocol_error("duplicate_tool_call","The identical result is already available earlier in this turn")}));
+            state
+                .keys_by_call
+                .insert(call.call_id.clone(), duplicate_key.clone());
+            if state.seen_local_calls.contains(&duplicate_key) {
+                blocked(
+                    app,
+                    db,
+                    ctx,
+                    audit_id,
+                    &call.name,
+                    "duplicate_tool_call",
+                    "This unchanged tool call already ran in the current turn",
+                );
+                answered.insert(
+                    call.call_id.clone(),
+                    protocol_error(
+                        "duplicate_tool_call",
+                        "The identical result is already available earlier in this turn",
+                    ),
+                );
                 continue;
             }
-            if local_calls > req.agent.max_local_tool_calls {
-                db.with(|c| {
+            if *state.local_calls > req.agent.max_local_tool_calls {
+                blocked(
+                    app,
+                    db,
+                    ctx,
+                    audit_id,
+                    &call.name,
+                    "tool_call_limit",
+                    "Local tool call limit reached",
+                );
+                limit = Some(AgentLimitKind::LocalToolCalls);
+                break;
+            }
+            db.with(|connection| agent_tools::set_running(connection, audit_id))
+                .map_err(|error| ModelError::Persistence(error.to_string()))?;
+            app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
+            prepared.push(Prepared {
+                call: call.clone(),
+                audit_id,
+                duplicate_key,
+            });
+        }
+
+        // Each call in a batch gets an equal share of what is left of the
+        // token budget, so running four at once cannot spend four times the
+        // ceiling before anyone notices.
+        let share = ((req.agent.max_tool_tokens - *state.tool_tokens).max(0)
+            / prepared.len().max(1) as i64)
+            .max(0);
+        let started = Instant::now();
+        let limits = BatchLimits {
+            share,
+            round: state.round,
+            local_calls: *state.local_calls,
+            web_calls: state.web_calls,
+        };
+        let cancelled = |duration: i64| {
+            for item in &prepared {
+                db.with(|connection| {
                     agent_tools::finish(
-                        c,
-                        audit_id,
-                        "blocked",
+                        connection,
+                        item.audit_id,
+                        "cancelled",
                         None,
-                        Some("tool_call_limit"),
-                        Some("Local tool call limit reached"),
-                        0,
+                        Some("cancelled"),
+                        Some("Tool execution cancelled"),
+                        duration,
                     )
                 })
                 .ok();
-                app.emit(
-                    "agent:tool_completed",
-                    json!({"conversationId":ctx.conversation_id,
-                    "messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,
-                    "status":"blocked","durationMs":0}),
-                )
-                .ok();
-                pending_limit = Some(AgentLimitKind::LocalToolCalls);
-                break;
             }
-            db.with(|c| agent_tools::set_running(c, audit_id))
-                .map_err(|e| ModelError::Persistence(e.to_string()))?;
-            app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
-            let started = Instant::now();
-            let executor = ToolExecution {
-                app,
-                call_id: &call.call_id,
-                cancellation: token,
-                db: &db,
-                root: ctx.root,
-                project_id: ctx.project_id,
-                conversation_id: ctx.conversation_id,
-                message_id: ctx.message_id,
-                run_id: ctx.run_id,
-                attempt: ctx.attempt,
-                max_results: req.agent.max_search_results,
-                max_files: req.agent.max_files_per_call,
-                timeout_seconds: req.agent.timeout_seconds,
-                remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
-                max_excerpt_chars: req.agent.max_excerpt_chars,
-                rounds_remaining: req.agent.max_rounds - round,
-                local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
-                web_calls_remaining: req.agent.max_web_search_calls - web_calls,
-                proposal: &proposal,
-                plan: &plan,
-                verify_budget: &verify_budget,
-                max_verify_calls: req.agent.max_verify_calls,
-                verify_timeout_seconds: req.agent.verify_timeout_seconds,
-                seen_revisions: &seen_revisions,
-            };
-            let result = tokio::select! {
+        };
+        let outcomes = if prepared.len() > 1 {
+            // Genuinely at the same time, on threads of their own.
+            //
+            // Awaiting them together would not have done this: most of these
+            // tools are synchronous file work inside an `async fn`, so joined
+            // futures complete one after another on the first poll — and they
+            // do it on the runtime's own worker, stalling every other task in
+            // the app while a search walks five thousand files. Scoped threads
+            // fix both halves, and they can borrow, which a spawned task
+            // cannot.
+            run_batch_in_parallel(app, db, ctx, req, sites, token, &prepared, limits)
+        } else {
+            // One call: nothing to overlap, and awaiting keeps Stop instant.
+            let outcome = tokio::select! {
                 biased;
                 _ = token.cancelled() => {
-                    let duration=started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-                    db.with(|c|agent_tools::finish(c,audit_id,"cancelled",None,Some("cancelled"),Some("Tool execution cancelled"),duration)).ok();
+                    cancelled(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
                     return Err(ModelError::Cancelled);
                 }
-                result = executor.execute(&call.name, &call.arguments) => result,
-            };
-            let duration = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            let output = match result {
-                Ok(out) => {
-                    tool_tokens += out.tokens;
-                    if tool_tokens > req.agent.max_tool_tokens {
-                        db.with(|c| {
-                            agent_tools::finish(
-                                c,
-                                audit_id,
-                                "blocked",
-                                None,
-                                Some("tool_token_limit"),
-                                Some("Agent tool token limit reached"),
-                                duration,
-                            )
-                        })
-                        .ok();
-                        app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
-                        pending_limit = Some(AgentLimitKind::ToolResultTokens);
-                        break;
+                outcome = async {
+                    match prepared.first() {
+                        Some(item) => Some(
+                            executor_for(app, db, ctx, req, sites, token, item, limits)
+                                .execute(&item.call.name, &item.call.arguments)
+                                .await,
+                        ),
+                        None => None,
                     }
-                    let meta = out.result_meta.to_string();
-                    db.with(|c| {
+                } => outcome,
+            };
+            outcome.into_iter().collect::<Vec<_>>()
+        };
+        if token.is_cancelled() {
+            cancelled(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+            return Err(ModelError::Cancelled);
+        }
+        let duration = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+
+        // Results are recorded in call order, whatever order they finished in.
+        for (item, outcome) in prepared.iter().zip(outcomes) {
+            let output = match outcome {
+                Ok(value) => {
+                    *state.tool_tokens += value.tokens;
+                    let meta = value.result_meta.to_string();
+                    db.with(|connection| {
                         agent_tools::finish(
-                            c,
-                            audit_id,
+                            connection,
+                            item.audit_id,
                             "completed",
                             Some(&meta),
                             None,
@@ -1103,17 +1236,26 @@ pub async fn run(
                         )
                     })
                     .ok();
-                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":out.result_meta})).ok();
-                    files_read.extend(read_paths_from_arguments(&call.name, &call.arguments));
-                    seen_local_calls.insert(duplicate_key);
-                    out.provider_output
+                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":item.audit_id,"toolName":item.call.name,"status":"completed","durationMs":duration,"resultMeta":value.result_meta})).ok();
+                    state.files_read.extend(read_paths_from_arguments(
+                        &item.call.name,
+                        &item.call.arguments,
+                    ));
+                    state.seen_local_calls.insert(item.duplicate_key.clone());
+                    // The result is kept even when it is the one that crossed
+                    // the ceiling: it has already been produced and paid for,
+                    // and the finalization round can use what it says.
+                    if *state.tool_tokens > req.agent.max_tool_tokens {
+                        limit = Some(AgentLimitKind::ToolResultTokens);
+                    }
+                    value.provider_output
                 }
                 Err(error) => {
                     let audit_error = audit_error_message(&error);
-                    db.with(|c| {
+                    db.with(|connection| {
                         agent_tools::finish(
-                            c,
-                            audit_id,
+                            connection,
+                            item.audit_id,
                             "failed",
                             None,
                             Some(tool_error_code(&error)),
@@ -1122,64 +1264,374 @@ pub async fn run(
                         )
                     })
                     .ok();
-                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
+                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":item.audit_id,"toolName":item.call.name,"status":"failed","durationMs":duration,"error":error})).ok();
                     // A failed call normally stays retryable, because most
-                    // failures are worth a corrected second attempt. `no_effect`
-                    // is the exception: the call was well formed and simply
-                    // changed nothing, so re-sending these exact arguments can
-                    // only fail the same way. Claim the key so the identical
-                    // retry is refused as a duplicate and the model has to
-                    // read the file or change its edit instead of burning
-                    // rounds on a no-op.
+                    // failures are worth a corrected second attempt.
+                    // `no_effect` is the exception: the call was well formed
+                    // and simply changed nothing, so re-sending these exact
+                    // arguments can only fail the same way. Claim the key so
+                    // the identical retry is refused as a duplicate and the
+                    // model has to read the file or change its edit instead of
+                    // burning rounds on a no-op.
                     if tool_error_code(&error) == "no_effect" {
-                        seen_local_calls.insert(duplicate_key.clone());
+                        state.seen_local_calls.insert(item.duplicate_key.clone());
                     }
-                    tool_failure_output_with_reads(&error, &files_read)
+                    tool_failure_output_with_reads(&error, state.files_read)
                 }
             };
-            input.push(
-                json!({"type":"function_call_output","call_id":call.call_id,"output":output}),
-            );
+            answered.insert(item.call.call_id.clone(), output);
         }
-        if let Some(kind) = pending_limit {
-            return finalize_responses(
-                app,
-                &db,
-                &ctx,
-                req,
-                &proposal,
-                &input,
-                kind,
-                citations,
-                &mut round_sink,
-                token,
-            )
-            .await;
+
+        if limit.is_some() {
+            break;
         }
+        index = end;
     }
-    finalize_responses(
-        app,
-        &db,
-        &ctx,
-        req,
-        &proposal,
-        &input,
-        AgentLimitKind::AgentRounds,
-        citations,
-        &mut round_sink,
-        token,
-    )
-    .await
+
+    // In the order the model made them, with a stated refusal for anything a
+    // ceiling stopped the loop from reaching.
+    let results = calls
+        .iter()
+        .map(|call| transport::ToolResult {
+            call_id: call.call_id.clone(),
+            output: answered.remove(&call.call_id).unwrap_or_else(|| {
+                protocol_error(
+                    "tool_call_limit",
+                    "A runtime limit ended the turn before this call could run",
+                )
+            }),
+        })
+        .collect();
+    Ok(Executed { results, limit })
 }
 
+/// Whether the draft as it stands has already failed a rehearsal.
+fn known_to_fail(
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    verify_budget: &Mutex<super::verify::VerifyBudget>,
+) -> bool {
+    let Ok(guard) = proposal.lock() else {
+        return false;
+    };
+    if !guard.is_active() {
+        return false;
+    }
+    let revision = guard.revision().map(str::to_owned);
+    drop(guard);
+    verify_budget
+        .lock()
+        .ok()
+        .and_then(|budget| budget.verdict_for(revision.as_deref()))
+        == Some(false)
+}
+
+fn audit_withheld_draft(db: &Db, ctx: &AgentRunContext<'_>, round: i64) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "did not seal a draft that failed its rehearsal",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "round": round,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Rehearse the sealed draft, and describe the failure if there is one.
+///
+/// `None` means the proposal may go to the user: the build passed, or there was
+/// nothing to rehearse with, or the model already rehearsed this exact draft
+/// itself. `Some(result)` is the tool-shaped failure the model gets one chance
+/// to fix.
+///
+/// This exists because the prompt asking the model to verify was advice, and
+/// advice is taken variably. The pipeline was going to run this build anyway —
+/// after applying to the user's tree, needing a checkpoint and a revert to
+/// undo. Running it here costs the same build and risks nothing.
+#[allow(clippy::too_many_arguments)]
+async fn rehearse_before_sealing<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    proposal: &Mutex<super::proposal::ProposalWorkspace>,
+    verify_budget: &Mutex<super::verify::VerifyBudget>,
+    round_sink: &mut RoundSink<'_, R>,
+    token: &CancellationToken,
+) -> Option<String> {
+    if token.is_cancelled() {
+        return None;
+    }
+    // Only a draft built with the edit tools can be rehearsed: an inline
+    // changeset has no resolved contents until validation, and resolving it
+    // here would be a second implementation of the validator.
+    let revision = {
+        let guard = proposal.lock().ok()?;
+        if !guard.is_active() {
+            return None;
+        }
+        guard.revision().map(str::to_owned)
+    };
+    let stage = super::verify::stage_to_rehearse(db, ctx.project_id)?;
+
+    // What is already known about this exact draft. A model that rehearsed it
+    // itself is not made to pay for a second build of the same thing — and if
+    // that rehearsal failed, the answer is already in.
+    match verify_budget.lock().ok()?.verdict_for(revision.as_deref()) {
+        Some(true) => return None,
+        Some(false) => return Some(known_failure(stage)),
+        None => {}
+    }
+    // Never past the ceiling the user set.
+    {
+        let mut budget = verify_budget.lock().ok()?;
+        if !budget.claim(req.agent.max_verify_calls) {
+            return None;
+        }
+    }
+
+    let draft = tools::draft_snapshot(proposal).ok()?;
+    if draft.is_empty() {
+        return None;
+    }
+    round_sink.on_status(&format!(
+        "Running the project {} against the proposed change…",
+        stage.as_str()
+    ));
+    let rehearsed = super::verify::rehearse(
+        app,
+        db,
+        ctx.root,
+        ctx.project_id,
+        ctx.message_id,
+        stage,
+        &draft,
+        std::time::Duration::from_secs(req.agent.verify_timeout_seconds.max(1) as u64),
+        req.agent.max_excerpt_chars.max(0) as usize,
+        token,
+    )
+    .await;
+    let ran = match rehearsed {
+        // A rehearsal that could not run is not a verdict on the draft. The
+        // proposal goes to the user, as it did before any of this existed.
+        Ok(super::verify::Verified::Unavailable(_)) | Err(_) => return None,
+        Ok(super::verify::Verified::Ran(ran)) => ran,
+    };
+    audit_gate_result(db, ctx, stage, &ran);
+    if let Ok(mut budget) = verify_budget.lock() {
+        budget.last = Some(super::verify::Rehearsed {
+            revision,
+            passed: ran.passed,
+        });
+    }
+    if ran.passed {
+        return None;
+    }
+    // Shaped like any other tool failure, so the model reads it the way it
+    // reads every other correctable result.
+    Some(
+        json!({"error":{
+            "code": "verification_failed",
+            "message": format!(
+                "The project {} failed against this draft, so it was not proposed. Fix what the output reports and submit again. If the failure is not something this change can fix, say so instead of proposing.",
+                stage.as_str()
+            ),
+            "stage": stage.as_str(),
+            "exitCode": ran.exit_code,
+            "timedOut": ran.timed_out,
+            "excerpt": ran.excerpt,
+            "retryable": true,
+        }})
+        .to_string(),
+    )
+}
+
+/// The seal held on a verdict that is already in, without paying for the
+/// build a second time.
+fn known_failure(stage: crate::store::projects::Stage) -> String {
+    json!({"error":{
+        "code": "verification_failed",
+        "message": format!(
+            "The project {} already failed against this draft, so it was not proposed. Fix what that output reported and submit again, or say why this change cannot fix it.",
+            stage.as_str()
+        ),
+        "stage": stage.as_str(),
+        "retryable": true,
+    }})
+    .to_string()
+}
+
+/// The per-round ceilings a tool call is handed.
+#[derive(Clone, Copy)]
+struct BatchLimits {
+    share: i64,
+    round: i64,
+    local_calls: i64,
+    web_calls: i64,
+}
+
+/// One prepared call's executor, borrowing the turn's workspaces.
+#[allow(clippy::too_many_arguments)]
+fn executor_for<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+    db: &'a Db,
+    ctx: &'a AgentRunContext<'a>,
+    req: &'a ChatRequest,
+    sites: &'a ToolSites<'a>,
+    token: &'a CancellationToken,
+    item: &'a Prepared,
+    limits: BatchLimits,
+) -> ToolExecution<'a, R> {
+    ToolExecution {
+        app,
+        call_id: &item.call.call_id,
+        cancellation: token,
+        db,
+        root: ctx.root,
+        project_id: ctx.project_id,
+        conversation_id: ctx.conversation_id,
+        message_id: ctx.message_id,
+        run_id: ctx.run_id,
+        attempt: ctx.attempt,
+        max_results: req.agent.max_search_results,
+        max_files: req.agent.max_files_per_call,
+        timeout_seconds: req.agent.timeout_seconds,
+        remaining_tokens: limits.share,
+        max_excerpt_chars: req.agent.max_excerpt_chars,
+        rounds_remaining: req.agent.max_rounds - limits.round,
+        local_calls_remaining: req.agent.max_local_tool_calls - limits.local_calls,
+        web_calls_remaining: req.agent.max_web_search_calls - limits.web_calls,
+        proposal: sites.proposal,
+        plan: sites.plan,
+        verify_budget: sites.verify_budget,
+        max_verify_calls: req.agent.max_verify_calls,
+        verify_timeout_seconds: req.agent.verify_timeout_seconds,
+        seen_revisions: sites.seen_revisions,
+    }
+}
+
+/// Run one batch of prepared calls at the same time, each on its own thread.
+///
+/// `std::thread::scope` is what makes this possible without restructuring the
+/// executor: the threads borrow the turn's workspaces directly and are all
+/// joined before the scope ends, so nothing needs to be `'static` or cloned.
+///
+/// Each thread drives its own current-thread runtime rather than borrowing the
+/// caller's. A tool that reaches for a timer, a subprocess or the network then
+/// finds a runtime that is actually being driven — the outer one is blocked
+/// here waiting, and a borrowed handle to it would not be.
+///
+/// The whole scope is wrapped in `block_in_place`, so tokio moves this
+/// worker's other tasks to a replacement thread while it waits. Taking the
+/// tools off the worker on one side only to block it on the other would have
+/// been no gain at all. `block_in_place` exists only on the multi-threaded
+/// runtime, so under a current-thread one (the tests) the scope runs directly.
+#[allow(clippy::too_many_arguments)]
+fn run_batch_in_parallel<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    req: &ChatRequest,
+    sites: &ToolSites<'_>,
+    token: &CancellationToken,
+    prepared: &[Prepared],
+    limits: BatchLimits,
+) -> Vec<Result<tools::ToolOutput, String>> {
+    let run = || {
+        std::thread::scope(|scope| {
+            let threads = prepared
+                .iter()
+                .map(|item| {
+                    scope.spawn(move || {
+                        let executor = executor_for(app, db, ctx, req, sites, token, item, limits);
+                        let work = executor.execute(&item.call.name, &item.call.arguments);
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime.block_on(work),
+                            Err(error) => {
+                                Err(format!("tool_failed: no runtime for this call: {error}"))
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread.join().unwrap_or_else(|_| {
+                        Err("tool_panicked: the tool ended unexpectedly".to_owned())
+                    })
+                })
+                .collect()
+        })
+    };
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(run),
+        _ => run(),
+    }
+}
+
+/// Record and announce a call the harness refused to run.
+fn blocked<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    audit_id: i64,
+    tool: &str,
+    code: &str,
+    message: &str,
+) {
+    db.with(|connection| {
+        agent_tools::finish(
+            connection,
+            audit_id,
+            "blocked",
+            None,
+            Some(code),
+            Some(message),
+            0,
+        )
+    })
+    .ok();
+    app.emit(
+        "agent:tool_completed",
+        json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,
+            "toolCallId":audit_id,"toolName":tool,"status":"blocked","durationMs":0}),
+    )
+    .ok();
+}
 /// The compact structured limit data included in the finalization request.
-fn limit_data(kind: AgentLimitKind) -> Value {
-    json!({
+fn limit_data(kind: AgentLimitKind, plan: &Mutex<tools::TurnPlan>) -> Value {
+    let mut data = json!({
         "type": "runtime_limit",
         "limit": kind.code(),
         "description": kind.description(),
         "note": "No further retrieval or tool calls can run. State established findings, the exact blocker, and the smallest next action.",
-    })
+    });
+    // The turn's own plan, if it declared one.
+    //
+    // Finalization is asked for "the smallest useful next action" at exactly
+    // the moment the harness is holding a list of steps with statuses — the
+    // model's own, written earlier in this turn — and used to throw it away and
+    // ask the model to remember. What is left undone is a fact here, not a
+    // recollection.
+    if let Ok(plan) = plan.lock() {
+        if !plan.steps.is_empty() {
+            data["plan"] = json!({
+                "explanation": plan.explanation,
+                "steps": plan.steps,
+                "note": "Your own plan for this turn. Say what remains from it, in its terms.",
+            });
+        }
+    }
+    data
 }
 
 /// At most one finalization provider call for the Responses loop when a safe
@@ -1188,61 +1640,62 @@ fn limit_data(kind: AgentLimitKind) -> Value {
 /// enforces budgets first. If it cannot run — cancellation, budget rejection,
 /// missing credentials, or provider transport failure — it returns the
 /// deterministic limit error naming the specific ceiling, never a generic
-/// model failure.
+/// model failure./// At most one finalization provider call when a safe ceiling is reached (V3
+/// Phase 4). It exposes no tools, includes the evidence already in the
+/// conversation plus compact limit data, records usage, and enforces budgets
+/// first. If it cannot run — cancellation, budget rejection, missing
+/// credentials, or provider transport failure — it returns the deterministic
+/// limit error naming the specific ceiling, never a generic model failure.
 #[allow(clippy::too_many_arguments)]
-async fn finalize_responses(
-    app: &AppHandle,
+async fn finalize<R: Runtime, T: Transport>(
+    app: &AppHandle<R>,
     db: &Db,
     ctx: &AgentRunContext<'_>,
     req: &ChatRequest,
+    transport: &T,
     proposal: &Mutex<super::proposal::ProposalWorkspace>,
-    input: &[Value],
+    transcript: &[Value],
     kind: AgentLimitKind,
     citations: Vec<Citation>,
-    round_sink: &mut RoundSink<'_>,
+    round_sink: &mut RoundSink<'_, R>,
     token: &CancellationToken,
+    plan: &Mutex<tools::TurnPlan>,
 ) -> Result<AgentCompletion, ModelError> {
     if token.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
     audit_limit_reached(db, ctx, kind);
-    let mut final_input = input.to_vec();
-    final_input.push(json!({"role":"user","content":limit_data(kind).to_string()}));
+    let mut final_transcript = transcript.to_vec();
+    transport.append_user_text(&mut final_transcript, &limit_data(kind, plan).to_string());
     // Budget must pass before the finalization dispatch, like any other call.
-    if enforce_budget(db, app, ctx, req, &final_input).is_err() {
+    if enforce_budget(db, app, ctx, req, &final_transcript).is_err() {
         return limit_fallback(proposal, ctx.root, kind, citations);
     }
-    let provider = ResponsesProvider::new(ctx.provider);
-    let request = ResponsesRequest {
-        base_url: req.base_url.clone(),
+    let spec = transport::FinalSpec {
+        base_url: &req.base_url,
         // Finalization turns a structured ceiling into readable prose. It
         // decides nothing, so it runs on the utility model when one is set.
-        model: req.utility_model.clone(),
-        instructions: crate::model::prompt::finalization_system(),
-        input: final_input,
-        tools: Vec::new(),
-        tool_choice: json!("none"),
-        max_tool_calls: Some(0),
-        // The same conversation key: finalization shares the Core contract
-        // with the loop it follows, so it should share the routing too.
-        cache_key: Some(cache_key(ctx)),
+        model: &req.utility_model,
+        system: &crate::model::prompt::finalization_system(),
+        transcript: &final_transcript,
+        cache_key: &cache_key(ctx),
     };
     let started = Instant::now();
     let response = tokio::select! {
         biased;
         _ = token.cancelled() => return Err(ModelError::Cancelled),
-        result = provider.stream(&request, round_sink) => result,
+        result = transport.finalize(spec, round_sink) => result,
     };
-    let completed = match response {
-        Ok(completed) => completed,
+    let usage = match response {
+        Ok(usage) => usage,
         Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
     };
     // One usage event for the finalization call, like any provider call.
     // Finalization ran on the utility model, so the usage row names it.
-    let cost = record_usage_for(app, db, ctx, &req.utility_model, completed.usage)
+    let cost = record_usage_for(app, db, ctx, &req.utility_model, usage)
         .ok()
         .flatten();
-    audit_round_completed(db, ctx, 0, started, completed.usage, cost);
+    audit_round_completed(db, ctx, 0, started, usage, cost);
     let final_message = round_sink.take_final();
     Ok(limit_reached(
         proposal,
@@ -1252,6 +1705,75 @@ async fn finalize_responses(
         &final_message,
         citations,
     ))
+}
+
+/// What the harness's own rehearsal found.
+fn audit_gate_result(
+    db: &Db,
+    ctx: &AgentRunContext<'_>,
+    stage: crate::store::projects::Stage,
+    ran: &super::verify::Ran,
+) {
+    crate::logging::audit(
+        db,
+        if ran.passed {
+            crate::store::logs::Level::Info
+        } else {
+            crate::store::logs::Level::Warn
+        },
+        "agent",
+        if ran.passed {
+            "rehearsed the draft before proposing: passed"
+        } else {
+            "rehearsed the draft before proposing: failed"
+        },
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "stage": stage.as_str(),
+                "exitCode": ran.exit_code,
+                "timedOut": ran.timed_out,
+                "durationMs": ran.duration_ms,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+fn audit_gate_failure(db: &Db, ctx: &AgentRunContext<'_>, round: i64) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "held back a proposal that failed its rehearsal",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "round": round,
+            })
+            .to_string(),
+        ),
+    );
+}
+
+/// Note in the audit trail that a failed turn's work was kept.
+fn audit_salvage(db: &Db, ctx: &AgentRunContext<'_>, error: &ModelError) {
+    crate::logging::audit(
+        db,
+        crate::store::logs::Level::Warn,
+        "agent",
+        "kept the draft a failed turn had already built",
+        Some(
+            &json!({
+                "conversationId": ctx.conversation_id,
+                "messageId": ctx.message_id,
+                "cause": error.to_string(),
+            })
+            .to_string(),
+        ),
+    );
 }
 
 /// A structured tool-failure result with a stable code and a short recovery
@@ -1273,8 +1795,8 @@ async fn finalize_responses(
 /// A failure here is still returned to the caller; the audit row is a
 /// by-product and never changes the outcome of the turn.
 #[allow(clippy::too_many_arguments)]
-fn audit_terminal_proposal(
-    app: &AppHandle,
+fn audit_terminal_proposal<R: Runtime>(
+    app: &AppHandle<R>,
     db: &Db,
     ctx: &AgentRunContext<'_>,
     root: &Path,
@@ -1558,534 +2080,6 @@ fn limit_message(sealed: bool) -> String {
     }
 }
 
-async fn run_anthropic(
-    app: &AppHandle,
-    ctx: AgentRunContext<'_>,
-    req: &ChatRequest,
-    sink: &mut dyn Sink,
-    token: &CancellationToken,
-) -> Result<AgentCompletion, ModelError> {
-    let db = app.state::<Db>();
-    let provider = AnthropicProvider::new(ctx.provider);
-    let mut round_sink = RoundSink::new(sink, app, &ctx);
-    let mut messages = initial_messages(req)?;
-    let system_prompt = req.system_prompt();
-    let changeset = req
-        .provider_tools()
-        .find(|tool| tool.name == crate::changeset::schema::TOOL_NAME)
-        .map(anthropic_tool)
-        .unwrap_or_else(|| json!({}));
-    let mut base_tools = req
-        .agent_tools
-        .response_specs(response_function_from_value(&changeset));
-    for tool in &mut base_tools {
-        if tool.get("type").and_then(Value::as_str) == Some("function") {
-            *tool = json!({
-                "name": tool.get("name"),
-                "description": tool.get("description"),
-                "input_schema": tool.get("parameters"),
-                "strict": tool.get("strict"),
-            });
-        }
-    }
-    let mut local_calls = 0i64;
-    let mut web_calls = 0i64;
-    let mut tool_tokens = 0i64;
-    let mut citations = Vec::new();
-    let mut protocol_correction_used = false;
-    let mut continuation_used = false;
-    let mut seen_local_calls = HashSet::new();
-    // Which files this turn has actually read, so a patch that misses on a
-    // file never opened can be told so instead of being sent away with
-    // generic advice.
-    let mut files_read: HashSet<String> = HashSet::new();
-    let seen_revisions = tools::seed_revisions(req);
-    let proposal = Mutex::new(super::proposal::ProposalWorkspace::default());
-    let plan = Mutex::new(tools::TurnPlan::default());
-    let verify_budget = Mutex::new(super::verify::VerifyBudget::default());
-    let mut pending_limit: Option<AgentLimitKind> = None;
-
-    for round in 1..=req.agent.max_rounds {
-        round_sink.begin_round(round, req.agent.max_rounds);
-        if token.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-        if local_calls > 0 && tool_tokens >= req.agent.max_tool_tokens {
-            return finalize_anthropic(
-                app,
-                &db,
-                &ctx,
-                req,
-                &proposal,
-                &messages,
-                AgentLimitKind::ToolResultTokens,
-                citations,
-                &mut round_sink,
-                token,
-            )
-            .await;
-        }
-        enforce_budget(&db, app, &ctx, req, &messages)?;
-        let remaining_web = (req.agent.max_web_search_calls - web_calls).max(0);
-        let mut tool_specs = base_tools.clone();
-        if req.agent_tools.web_search_enabled() && remaining_web > 0 {
-            tool_specs.push(json!({
-                "type":"web_search_20260318",
-                "name":"web_search",
-                "max_uses":remaining_web,
-            }));
-        }
-        app.emit(
-            "agent:round",
-            json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"round":round}),
-        )
-        .ok();
-        let round_started = Instant::now();
-        audit_round_started(&db, &ctx, round);
-        let request = AnthropicRequest {
-            base_url: req.base_url.clone(),
-            model: req.model.clone(),
-            system: system_prompt.clone(),
-            messages: messages.clone(),
-            tools: tool_specs,
-            tool_choice: json!({"type":"auto","disable_parallel_tool_use":true}),
-            max_tokens: 16_384,
-        };
-        let response = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ModelError::Cancelled),
-            result = provider.stream_messages(&request, &mut round_sink) => result,
-        };
-        let completed = match response {
-            Ok(completed) => completed,
-            Err(error) => {
-                audit_round_failed(&db, &ctx, round, round_started, &error);
-                return Err(error);
-            }
-        };
-        let cost = match record_usage(app, &db, &ctx, completed.usage) {
-            Ok(cost) => cost,
-            Err(error) => {
-                audit_round_failed(&db, &ctx, round, round_started, &error);
-                return Err(error);
-            }
-        };
-        audit_round_completed(&db, &ctx, round, round_started, completed.usage, cost);
-        web_calls += completed.web_search_calls as i64;
-        if web_calls > req.agent.max_web_search_calls {
-            round_sink.discard();
-            return finalize_anthropic(
-                app,
-                &db,
-                &ctx,
-                req,
-                &proposal,
-                &messages,
-                AgentLimitKind::WebSearch,
-                citations,
-                &mut round_sink,
-                token,
-            )
-            .await;
-        }
-        citations.extend(completed.citations.clone());
-        record_web_calls(app, &db, &ctx, round, &completed.output);
-
-        let function_calls = completed.tool_calls;
-        if function_calls.is_empty() {
-            // Terminal prose: this round's text is the durable answer.
-            let prose = round_sink.round_text.clone();
-            // A model that signed off with "next I will…" has not finished:
-            // stopping here is what ends the turn. Give it one round to do the
-            // work it just promised, rather than shipping the promise.
-            if !continuation_used
-                && round < req.agent.max_rounds
-                && announces_unfinished_work(&prose)
-            {
-                continuation_used = true;
-                round_sink.discard();
-                audit_continuation(&db, &ctx, round);
-                messages.push(json!({"role":"assistant","content":completed.output}));
-                messages.push(json!({"role":"user","content":CONTINUE_NUDGE}));
-                continue;
-            }
-            round_sink.commit();
-            // A draft built this turn and never submitted would otherwise be
-            // discarded with the workspace, leaving prose that describes work
-            // the user never gets to review.
-            if let Some(changeset_call) = seal_unsubmitted_draft(&proposal, ctx.root, &prose) {
-                audit_auto_seal(&db, &ctx, round);
-                return Ok(AgentCompletion {
-                    outcome: AgentTurnOutcome::Proposed { changeset_call },
-                    citations,
-                });
-            }
-            return Ok(AgentCompletion {
-                outcome: AgentTurnOutcome::Responded,
-                citations,
-            });
-        }
-        if let Some(change) = function_calls
-            .iter()
-            .find(|call| call.name == crate::changeset::schema::TOOL_NAME)
-        {
-            if function_calls.len() != 1 {
-                if protocol_correction_used {
-                    round_sink.discard();
-                    return finalize_anthropic(
-                        app,
-                        &db,
-                        &ctx,
-                        req,
-                        &proposal,
-                        &messages,
-                        AgentLimitKind::RepeatedProtocolCorrection,
-                        citations,
-                        &mut round_sink,
-                        token,
-                    )
-                    .await;
-                }
-                // Invalid mixed round: its prose is not persisted.
-                round_sink.discard();
-                protocol_correction_used = true;
-                audit_protocol_error(&db, &ctx, round, "mixed_terminal_call");
-                messages.push(json!({"role":"assistant","content":completed.output}));
-                let results = function_calls.iter().map(|call| json!({"type":"tool_result","tool_use_id":call.call_id,
-                    "content":protocol_error("mixed_terminal_call", "propose_changeset must be the only call in its terminal round")})).collect::<Vec<_>>();
-                messages.push(json!({"role":"user","content":results}));
-                continue;
-            }
-            // Terminal proposal round: keep any concise prose it emitted.
-            round_sink.commit();
-            let arguments = match audit_terminal_proposal(
-                app,
-                &db,
-                &ctx,
-                ctx.root,
-                &proposal,
-                round,
-                &change.call_id,
-                &change.name,
-                &change.arguments,
-            ) {
-                Ok(arguments) => arguments,
-                // As in the Responses loop: a malformed terminal call is a
-                // correctable mistake, and ending the turn here would discard
-                // a finished draft over an argument shape.
-                Err(error) if !protocol_correction_used => {
-                    protocol_correction_used = true;
-                    audit_protocol_error(&db, &ctx, round, "invalid_proposal_arguments");
-                    messages.push(json!({"role":"assistant","content":completed.output.clone()}));
-                    messages.push(json!({"role":"user","content":[json!({
-                        "type":"tool_result","tool_use_id":change.call_id,
-                        "content":tool_failure_output(&error.to_string())})]}));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            return Ok(AgentCompletion {
-                outcome: AgentTurnOutcome::Proposed {
-                    changeset_call: ToolCall {
-                        call_id: change.call_id.clone(),
-                        name: change.name.clone(),
-                        arguments,
-                    },
-                },
-                citations,
-            });
-        }
-
-        // Retrieval round: its narration is intermediate and never persisted.
-        round_sink.discard();
-        messages.push(json!({"role":"assistant","content":completed.output}));
-        let mut tool_results = Vec::new();
-        for (index, call) in function_calls.into_iter().enumerate() {
-            if !tools::is_local(&call.name) {
-                if protocol_correction_used {
-                    return Err(ModelError::Parse(format!(
-                        "unsupported function call `{}` repeated after correction",
-                        call.name
-                    )));
-                }
-                protocol_correction_used = true;
-                audit_protocol_error(&db, &ctx, round, "unsupported_tool");
-                tool_results.push(json!({"type":"tool_result","tool_use_id":call.call_id,
-                    "content":protocol_error("unsupported_tool", tools::supported_names())}));
-                continue;
-            }
-            local_calls += 1;
-            let sanitized = sanitize_arguments(&call.name, &call.arguments);
-            let audit_id = db
-                .with(|connection| {
-                    agent_tools::create(
-                        connection,
-                        &NewAgentToolCall {
-                            conversation_id: ctx.conversation_id,
-                            message_id: ctx.message_id,
-                            run_id: ctx.run_id,
-                            attempt: ctx.attempt,
-                            round_index: round,
-                            call_index: index as i64 + 1,
-                            provider_call_id: &call.call_id,
-                            tool_name: &call.name,
-                            arguments_json: &sanitized,
-                        },
-                    )
-                })
-                .map_err(|error| ModelError::Persistence(error.to_string()))?;
-            // A call is only "already ran" once it actually produced a result.
-            // Claiming the key up front made a failed call unrepeatable: the
-            // identical corrected retry came back `duplicate_tool_call`, which
-            // is how a recoverable `invalid_arguments` turned terminal.
-            let duplicate_key = format!("{}:{sanitized}", call.name);
-            if seen_local_calls.contains(&duplicate_key) {
-                db.with(|connection| {
-                    agent_tools::finish(
-                        connection,
-                        audit_id,
-                        "blocked",
-                        None,
-                        Some("duplicate_tool_call"),
-                        Some("This unchanged tool call already ran in the current turn"),
-                        0,
-                    )
-                })
-                .ok();
-                app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
-                tool_results.push(json!({"type":"tool_result","tool_use_id":call.call_id,"content":protocol_error("duplicate_tool_call","The identical result is already available earlier in this turn")}));
-                continue;
-            }
-            if local_calls > req.agent.max_local_tool_calls {
-                db.with(|connection| {
-                    agent_tools::finish(
-                        connection,
-                        audit_id,
-                        "blocked",
-                        None,
-                        Some("tool_call_limit"),
-                        Some("Local tool call limit reached"),
-                        0,
-                    )
-                })
-                .ok();
-                app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":0})).ok();
-                pending_limit = Some(AgentLimitKind::LocalToolCalls);
-                break;
-            }
-            db.with(|connection| agent_tools::set_running(connection, audit_id))
-                .map_err(|error| ModelError::Persistence(error.to_string()))?;
-            app.emit("agent:tool_started",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name})).ok();
-            let started = Instant::now();
-            let executor = ToolExecution {
-                app,
-                call_id: &call.call_id,
-                cancellation: token,
-                db: &db,
-                root: ctx.root,
-                project_id: ctx.project_id,
-                conversation_id: ctx.conversation_id,
-                message_id: ctx.message_id,
-                run_id: ctx.run_id,
-                attempt: ctx.attempt,
-                max_results: req.agent.max_search_results,
-                max_files: req.agent.max_files_per_call,
-                timeout_seconds: req.agent.timeout_seconds,
-                remaining_tokens: (req.agent.max_tool_tokens - tool_tokens).max(0),
-                max_excerpt_chars: req.agent.max_excerpt_chars,
-                rounds_remaining: req.agent.max_rounds - round,
-                local_calls_remaining: req.agent.max_local_tool_calls - local_calls,
-                web_calls_remaining: req.agent.max_web_search_calls - web_calls,
-                proposal: &proposal,
-                plan: &plan,
-                verify_budget: &verify_budget,
-                max_verify_calls: req.agent.max_verify_calls,
-                verify_timeout_seconds: req.agent.verify_timeout_seconds,
-                seen_revisions: &seen_revisions,
-            };
-            let result = tokio::select! {
-                biased;
-                _ = token.cancelled() => {
-                    let duration=started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-                    db.with(|connection|agent_tools::finish(connection,audit_id,"cancelled",None,Some("cancelled"),Some("Tool execution cancelled"),duration)).ok();
-                    return Err(ModelError::Cancelled);
-                }
-                result = executor.execute(&call.name, &call.arguments) => result,
-            };
-            let duration = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            let output = match result {
-                Ok(output) => {
-                    tool_tokens += output.tokens;
-                    if tool_tokens > req.agent.max_tool_tokens {
-                        db.with(|connection| {
-                            agent_tools::finish(
-                                connection,
-                                audit_id,
-                                "blocked",
-                                None,
-                                Some("tool_token_limit"),
-                                Some("Agent tool token limit reached"),
-                                duration,
-                            )
-                        })
-                        .ok();
-                        app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"blocked","durationMs":duration})).ok();
-                        pending_limit = Some(AgentLimitKind::ToolResultTokens);
-                        break;
-                    }
-                    let meta = output.result_meta.to_string();
-                    db.with(|connection| {
-                        agent_tools::finish(
-                            connection,
-                            audit_id,
-                            "completed",
-                            Some(&meta),
-                            None,
-                            None,
-                            duration,
-                        )
-                    })
-                    .ok();
-                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"completed","durationMs":duration,"resultMeta":output.result_meta})).ok();
-                    files_read.extend(read_paths_from_arguments(&call.name, &call.arguments));
-                    seen_local_calls.insert(duplicate_key);
-                    output.provider_output
-                }
-                Err(error) => {
-                    let audit_error = audit_error_message(&error);
-                    db.with(|connection| {
-                        agent_tools::finish(
-                            connection,
-                            audit_id,
-                            "failed",
-                            None,
-                            Some(tool_error_code(&error)),
-                            Some(&audit_error),
-                            duration,
-                        )
-                    })
-                    .ok();
-                    app.emit("agent:tool_completed",json!({"conversationId":ctx.conversation_id,"messageId":ctx.message_id,"toolCallId":audit_id,"toolName":call.name,"status":"failed","durationMs":duration,"error":error})).ok();
-                    // See the Responses site: `no_effect` is the one failure
-                    // an identical retry cannot fix, so its key is claimed.
-                    if tool_error_code(&error) == "no_effect" {
-                        seen_local_calls.insert(duplicate_key.clone());
-                    }
-                    tool_failure_output_with_reads(&error, &files_read)
-                }
-            };
-            tool_results.push(json!({
-                "type":"tool_result",
-                "tool_use_id":call.call_id,
-                "content":output,
-            }));
-        }
-        messages.push(json!({"role":"user","content":tool_results}));
-        if let Some(kind) = pending_limit {
-            return finalize_anthropic(
-                app,
-                &db,
-                &ctx,
-                req,
-                &proposal,
-                &messages,
-                kind,
-                citations,
-                &mut round_sink,
-                token,
-            )
-            .await;
-        }
-    }
-    finalize_anthropic(
-        app,
-        &db,
-        &ctx,
-        req,
-        &proposal,
-        &messages,
-        AgentLimitKind::AgentRounds,
-        citations,
-        &mut round_sink,
-        token,
-    )
-    .await
-}
-
-/// At most one finalization provider call for the Anthropic loop when a safe
-/// ceiling is reached (V3 Phase 4). Mirrors `finalize_responses`: no tools,
-/// evidence already in the conversation plus compact limit data, usage
-/// recorded, budgets enforced first, and a deterministic limit error rather
-/// than a generic failure when it cannot run.
-#[allow(clippy::too_many_arguments)]
-async fn finalize_anthropic(
-    app: &AppHandle,
-    db: &Db,
-    ctx: &AgentRunContext<'_>,
-    req: &ChatRequest,
-    proposal: &Mutex<super::proposal::ProposalWorkspace>,
-    messages: &[Value],
-    kind: AgentLimitKind,
-    citations: Vec<Citation>,
-    round_sink: &mut RoundSink<'_>,
-    token: &CancellationToken,
-) -> Result<AgentCompletion, ModelError> {
-    if token.is_cancelled() {
-        return Err(ModelError::Cancelled);
-    }
-    audit_limit_reached(db, ctx, kind);
-    let mut final_messages = messages.to_vec();
-    final_messages.push(json!({"role":"user","content":limit_data(kind).to_string()}));
-    if enforce_budget(db, app, ctx, req, &final_messages).is_err() {
-        return limit_fallback(proposal, ctx.root, kind, citations);
-    }
-    let provider = AnthropicProvider::new(ctx.provider);
-    let request = AnthropicRequest {
-        base_url: req.base_url.clone(),
-        // As above: prose over an already-decided outcome.
-        model: req.utility_model.clone(),
-        system: crate::model::prompt::finalization_system(),
-        messages: final_messages,
-        tools: Vec::new(),
-        tool_choice: json!({"type":"auto"}),
-        max_tokens: 16_384,
-    };
-    let started = Instant::now();
-    let response = tokio::select! {
-        biased;
-        _ = token.cancelled() => return Err(ModelError::Cancelled),
-        result = provider.stream_messages(&request, round_sink) => result,
-    };
-    let completed = match response {
-        Ok(completed) => completed,
-        Err(_) => return limit_fallback(proposal, ctx.root, kind, citations),
-    };
-    // Finalization ran on the utility model, so the usage row names it.
-    let cost = record_usage_for(app, db, ctx, &req.utility_model, completed.usage)
-        .ok()
-        .flatten();
-    audit_round_completed(db, ctx, 0, started, completed.usage, cost);
-    let final_message = round_sink.take_final();
-    Ok(limit_reached(
-        proposal,
-        ctx.root,
-        kind,
-        LimitProse::Model(final_message.clone()),
-        &final_message,
-        citations,
-    ))
-}
-
-fn response_function_from_value(tool: &Value) -> Value {
-    json!({
-        "type":"function",
-        "name":tool.get("name"),
-        "description":tool.get("description"),
-        "parameters":tool.get("input_schema"),
-        "strict":tool.get("strict"),
-    })
-}
-
 /// The routing key for this conversation's cached prefix.
 ///
 /// Stable for the life of a conversation and distinct between conversations:
@@ -2094,54 +2088,6 @@ fn response_function_from_value(tool: &Value) -> Value {
 /// The project is included because a conversation id is only unique within it.
 fn cache_key(ctx: &AgentRunContext<'_>) -> String {
     format!("p{}-c{}", ctx.project_id, ctx.conversation_id)
-}
-
-fn initial_input(req: &ChatRequest) -> Result<Vec<Value>, ModelError> {
-    let mut input = Vec::new();
-    for message in &req.history {
-        let role = match message.role {
-            Role::Assistant => "assistant",
-            Role::System => "system",
-            Role::User | Role::ToolResult => "user",
-        };
-        input.push(json!({"role":role,"content":message.content}));
-    }
-    // V3 Phase 3: project guidance and seed evidence are ordered input
-    // messages before the current user request; the stable instructions stay
-    // in the Responses `instructions` field, and the current request is last.
-    for evidence in req.evidence_messages() {
-        let content =
-            crate::model::prompt::render_message_content(evidence).map_err(ModelError::Parse)?;
-        input.push(json!({"role": "user", "content": content}));
-    }
-    input.push(user_input(req));
-    Ok(input)
-}
-
-/// The current user turn, as a plain string when there are no images, or as
-/// an array of `{type: "input_text"}` / `{type: "input_image"}` blocks when
-/// there are — the Responses API's own multimodal input format, distinct
-/// from Chat Completions' `image_url` block naming.
-fn user_input(req: &ChatRequest) -> Value {
-    if req.user_images.is_empty() {
-        return json!({"role": "user", "content": req.user_message});
-    }
-    let mut blocks = vec![json!({"type": "input_text", "text": req.user_message})];
-    for image in &req.user_images {
-        blocks.push(json!({
-            "type": "input_image",
-            "image_url": format!(
-                "data:{};base64,{}",
-                image.mime_type,
-                base64::engine::general_purpose::STANDARD.encode(&image.data),
-            ),
-        }));
-    }
-    json!({"role": "user", "content": blocks})
-}
-
-fn response_function(tool: &crate::model::ToolSpec) -> Value {
-    json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":tool.strict})
 }
 fn sanitize_arguments(name: &str, arguments: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(arguments) else {
@@ -2326,9 +2272,9 @@ fn audit_error_message(error: &str) -> String {
     crate::secrets::redact(&message)
 }
 
-fn enforce_budget(
+fn enforce_budget<R: Runtime>(
     db: &Db,
-    app: &AppHandle,
+    app: &AppHandle<R>,
     ctx: &AgentRunContext<'_>,
     req: &ChatRequest,
     input: &[Value],
@@ -2384,8 +2330,8 @@ fn enforce_budget(
     }
 }
 
-fn record_usage(
-    app: &AppHandle,
+fn record_usage<R: Runtime>(
+    app: &AppHandle<R>,
     db: &Db,
     ctx: &AgentRunContext<'_>,
     u: crate::model::Usage,
@@ -2398,8 +2344,8 @@ fn record_usage(
 /// Finalization may be routed to the utility model, and the row has to name
 /// the model that was actually called: pricing reads it, and a row naming the
 /// wrong model would report the utility call at the main model's rate.
-fn record_usage_for(
-    app: &AppHandle,
+fn record_usage_for<R: Runtime>(
+    app: &AppHandle<R>,
     db: &Db,
     ctx: &AgentRunContext<'_>,
     model: &str,
@@ -2525,6 +2471,7 @@ fn audit_round_failed(
         ModelError::Cancelled => "cancelled",
         ModelError::Budget { code, .. } | ModelError::AgentLimit { code, .. } => code,
         ModelError::Persistence(_) => "persistence_error",
+        ModelError::ContextOverflow(_) => "context_overflow",
     };
     crate::logging::audit(db, crate::store::logs::Level::Error, "chat", "agent model call failed",
         Some(&json!({"conversationId":ctx.conversation_id,"runId":ctx.run_id,"provider":ctx.provider,
@@ -2532,8 +2479,8 @@ fn audit_round_failed(
             "usageAvailable":false}).to_string()));
 }
 
-fn record_web_calls(
-    app: &AppHandle,
+fn record_web_calls<R: Runtime>(
+    app: &AppHandle<R>,
     db: &Db,
     ctx: &AgentRunContext<'_>,
     round: i64,
@@ -3120,5 +3067,1084 @@ mod unread_patch_hint_tests {
         let output = tool_failure_output_with_reads(error, &HashSet::new());
         assert!(output.contains("no_effect"), "{output}");
         assert!(!output.contains("has not read"), "{output}");
+    }
+}
+
+/// The loop, driven end to end against a scripted provider.
+///
+/// Every fix to the agent loop used to be validated by running the app by
+/// hand: the helpers were tested, the loop they served was not. These tests
+/// script a provider's side of a turn and assert on what the loop did with it
+/// — which is where the behaviour that matters actually lives.
+#[cfg(test)]
+mod loop_tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use serde_json::{json, Value};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::agent::transport::{FinalSpec, Pruned, Round, RoundSpec, ToolResult, Transport};
+    use crate::model::{ChatRequest, ModelError, Sink, ToolCall, Usage};
+    use crate::test_support::{self, Scratch, TestApp, TextSink};
+
+    /// One scripted provider turn.
+    enum Scene {
+        /// Prose and no tool calls: a terminal round.
+        Prose(&'static str),
+        /// A retrieval or terminal-proposal round.
+        Calls(Vec<ToolCall>),
+        /// The provider refusing.
+        Fails(fn() -> ModelError),
+        /// A terminal `propose_changeset`, sealed with whatever draft revision
+        /// the edit tools last returned. The model reads that off its own
+        /// results; a test cannot know it in advance, so the transport looks
+        /// it up in the transcript it was just handed.
+        Seal(&'static str),
+    }
+
+    /// A provider that says exactly what the test told it to say.
+    struct Scripted {
+        scenes: Mutex<VecDeque<Scene>>,
+        /// What each round was sent, so a test can assert on the transcript
+        /// the loop built rather than only on the outcome.
+        sent: Mutex<Vec<Vec<Value>>>,
+        finalized: Mutex<bool>,
+    }
+
+    impl Scripted {
+        fn new(scenes: Vec<Scene>) -> Self {
+            Self {
+                scenes: Mutex::new(scenes.into()),
+                sent: Mutex::new(Vec::new()),
+                finalized: Mutex::new(false),
+            }
+        }
+
+        fn rounds_used(&self) -> usize {
+            self.sent.lock().unwrap().len()
+        }
+
+        fn last_sent(&self) -> Vec<Value> {
+            self.sent
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn finalized(&self) -> bool {
+            *self.finalized.lock().unwrap()
+        }
+    }
+
+    /// The wire shape is the Responses one; which shape does not matter to the
+    /// loop, which is the point of the trait.
+    impl Transport for Scripted {
+        fn supports_web_search(&self) -> bool {
+            false
+        }
+
+        fn initial_transcript(&self, req: &ChatRequest) -> Result<Vec<Value>, ModelError> {
+            Ok(vec![json!({"role":"user","content":req.user_message})])
+        }
+
+        fn tool_specs(&self, _req: &ChatRequest, _web_budget: i64) -> Vec<Value> {
+            Vec::new()
+        }
+
+        async fn round(
+            &self,
+            _req: &ChatRequest,
+            spec: RoundSpec<'_>,
+            sink: &mut dyn Sink,
+        ) -> Result<Round, ModelError> {
+            self.sent.lock().unwrap().push(spec.transcript.to_vec());
+            let scene = self
+                .scenes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Scene::Prose("the script ran out"));
+            match scene {
+                Scene::Fails(make) => Err(make()),
+                Scene::Seal(summary) => {
+                    let revision = spec
+                        .transcript
+                        .iter()
+                        .rev()
+                        .filter_map(|item| item.get("output").and_then(Value::as_str))
+                        .filter_map(|output| {
+                            serde_json::from_str::<Value>(output)
+                                .ok()?
+                                .get("draftRevision")?
+                                .as_str()
+                                .map(str::to_owned)
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    let sealed = call(
+                        "seal",
+                        "propose_changeset",
+                        json!({"summary": summary, "draft_revision": revision, "edits": null}),
+                    );
+                    Ok(Round {
+                        output: vec![json!({"type":"function_call","call_id":sealed.call_id,
+                            "name":sealed.name,"arguments":sealed.arguments})],
+                        tool_calls: vec![sealed],
+                        citations: Vec::new(),
+                        web_search_calls: 0,
+                        usage: Usage::default(),
+                    })
+                }
+                Scene::Prose(text) => {
+                    sink.on_delta(text);
+                    Ok(Round {
+                        output: vec![json!({"role":"assistant","content":text})],
+                        tool_calls: Vec::new(),
+                        citations: Vec::new(),
+                        web_search_calls: 0,
+                        usage: Usage::default(),
+                    })
+                }
+                Scene::Calls(calls) => Ok(Round {
+                    output: calls
+                        .iter()
+                        .map(|call| {
+                            json!({"type":"function_call","call_id":call.call_id,
+                                "name":call.name,"arguments":call.arguments})
+                        })
+                        .collect(),
+                    tool_calls: calls,
+                    citations: Vec::new(),
+                    web_search_calls: 0,
+                    usage: Usage::default(),
+                }),
+            }
+        }
+
+        async fn finalize(
+            &self,
+            spec: FinalSpec<'_>,
+            sink: &mut dyn Sink,
+        ) -> Result<Usage, ModelError> {
+            // Recorded like a round: what the finalization call is sent is
+            // exactly the transcript the ceiling left behind.
+            self.sent.lock().unwrap().push(spec.transcript.to_vec());
+            *self.finalized.lock().unwrap() = true;
+            sink.on_delta("I ran out of room; here is where it got to.");
+            Ok(Usage::default())
+        }
+
+        fn append_assistant(&self, transcript: &mut Vec<Value>, round: &Round, _prose: &str) {
+            transcript.extend(round.output.iter().cloned());
+        }
+
+        fn append_tool_results(&self, transcript: &mut Vec<Value>, results: Vec<ToolResult>) {
+            for result in results {
+                transcript.push(json!({"type":"function_call_output",
+                    "call_id":result.call_id,"output":result.output}));
+            }
+        }
+
+        fn append_user_text(&self, transcript: &mut Vec<Value>, text: &str) {
+            transcript.push(json!({"role":"user","content":text}));
+        }
+
+        fn prune_oldest_tool_result(&self, transcript: &mut [Value]) -> Option<Pruned> {
+            let placeholder = crate::agent::transport::pruned_placeholder();
+            for item in transcript.iter_mut() {
+                if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                    continue;
+                }
+                let current = item.get("output").and_then(Value::as_str).unwrap_or("");
+                if current.len() <= placeholder.len() {
+                    continue;
+                }
+                let call_id = item["call_id"].as_str().unwrap_or_default().to_owned();
+                let reclaimed = current.len() - placeholder.len();
+                item["output"] = json!(placeholder);
+                return Some(Pruned { call_id, reclaimed });
+            }
+            None
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            call_id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    /// A read the fixture project can actually answer.
+    fn read(id: &str, path: &str) -> ToolCall {
+        call(
+            id,
+            "read_project_files",
+            json!({"files":[{"path":path,"start_line":null,"end_line":null}]}),
+        )
+    }
+
+    /// A fixture project, an app managing a real database, and a request.
+    struct Fixture {
+        app: TestApp,
+        seeded: test_support::Seeded,
+        request: ChatRequest,
+        scratch: Scratch,
+    }
+
+    fn fixture(tag: &str, agent: crate::agent::AgentConfig) -> Fixture {
+        fixture_with_window(tag, agent, None)
+    }
+
+    fn fixture_with_window(
+        tag: &str,
+        agent: crate::agent::AgentConfig,
+        window: Option<i64>,
+    ) -> Fixture {
+        let scratch = Scratch::new(tag);
+        scratch.write("index.html", "<h1>hello</h1>");
+        scratch.write("about.html", "<h1>about</h1>");
+        scratch.write("contact.html", "<h1>contact</h1>");
+        // Big enough that dropping its result actually reclaims room; a
+        // result smaller than the placeholder is not worth pruning.
+        scratch.write("big.html", &"<p>filler</p>\n".repeat(400));
+        // A rehearsal needs a repository for its ignore rules, and the
+        // fixture is cheap enough to always be one.
+        test_support::git_init(scratch.path());
+        let app = test_support::app_with_window(&scratch, window);
+        let seeded = test_support::seed(&app, scratch.path());
+        let db = app.state::<Db>();
+        let project = db
+            .with(|conn| crate::store::projects::get(conn, seeded.project_id))
+            .unwrap()
+            .unwrap();
+        let request = test_support::request(&project, agent);
+        Fixture {
+            app,
+            seeded,
+            request,
+            scratch,
+        }
+    }
+
+    async fn drive(
+        fixture: &Fixture,
+        transport: &Scripted,
+        sink: &mut TextSink,
+        token: &CancellationToken,
+    ) -> Result<AgentCompletion, ModelError> {
+        let ctx = AgentRunContext {
+            provider: "openai",
+            conversation_id: fixture.seeded.conversation_id,
+            project_id: fixture.seeded.project_id,
+            message_id: fixture.seeded.message_id,
+            run_id: None,
+            attempt: 1,
+            root: fixture.scratch.path(),
+            model: "test-model",
+        };
+        let db = fixture.app.state::<Db>();
+        let proposal = Mutex::new(crate::agent::proposal::ProposalWorkspace::default());
+        let mut citations = Vec::new();
+        let mut round_sink = RoundSink::new(sink, &fixture.app, &ctx);
+        let result = rounds(
+            &fixture.app,
+            &db,
+            &ctx,
+            &fixture.request,
+            transport,
+            &mut round_sink,
+            token,
+            &proposal,
+            &mut citations,
+        )
+        .await;
+        match result {
+            Ok(completion) => Ok(completion),
+            Err(ModelError::Cancelled) => Ok(AgentCompletion {
+                outcome: AgentTurnOutcome::Cancelled {
+                    changeset_call: seal_unsubmitted_draft(&proposal, ctx.root, ""),
+                },
+                citations,
+            }),
+            Err(error) => match seal_unsubmitted_draft(&proposal, ctx.root, "") {
+                Some(changeset_call) => Ok(AgentCompletion {
+                    outcome: AgentTurnOutcome::ProviderFailed {
+                        error,
+                        changeset_call: Some(changeset_call),
+                    },
+                    citations,
+                }),
+                None => Err(error),
+            },
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Retrieval narration is working-out, not the answer. Only the terminal
+    /// round's prose is supposed to survive into the saved message.
+    #[test]
+    fn only_the_terminal_round_reaches_the_durable_message() {
+        let fixture = fixture("terminal", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "index.html")]),
+            Scene::Prose("The page says hello."),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        assert!(matches!(completion.outcome, AgentTurnOutcome::Responded));
+        assert_eq!(sink.text, "The page says hello.");
+        assert_eq!(transport.rounds_used(), 2);
+    }
+
+    /// A turn that signs off with "next I will…" has not finished: stopping
+    /// there is what ends it. One nudge, then the work it promised.
+    #[test]
+    fn a_promise_of_more_work_buys_one_more_round() {
+        let fixture = fixture("nudge", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Prose("Next, I will read the page."),
+            Scene::Prose("Done: the page says hello."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        assert_eq!(sink.text, "Done: the page says hello.");
+        let nudge = transport
+            .last_sent()
+            .iter()
+            .any(|item| item["content"].as_str() == Some(CONTINUE_NUDGE));
+        assert!(nudge, "the second round should carry the nudge");
+    }
+
+    /// The nudge is spent once. A model that promises twice is not looping
+    /// forever on the harness's dime.
+    #[test]
+    fn the_nudge_is_only_offered_once() {
+        let fixture = fixture("nudge-once", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Prose("Next, I will read the page."),
+            Scene::Prose("Let me read it now."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        assert_eq!(sink.text, "Let me read it now.");
+        assert_eq!(transport.rounds_used(), 2);
+    }
+
+    /// Running out of rounds is a ceiling, not a failure: the loop asks for one
+    /// last message rather than handing back an empty one.
+    #[test]
+    fn a_round_ceiling_ends_in_a_finalization_call() {
+        let mut agent = test_support::agent_config();
+        agent.max_rounds = 2;
+        let fixture = fixture("rounds", agent);
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "index.html")]),
+            Scene::Calls(vec![read("c2", "about.html")]),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a limit outcome");
+        assert!(transport.finalized(), "finalization should have run");
+        assert_eq!(transport.rounds_used(), 3, "two rounds, then finalization");
+        match completion.outcome {
+            AgentTurnOutcome::LimitReached { kind, .. } => {
+                assert_eq!(kind, AgentLimitKind::AgentRounds);
+            }
+            other => panic!("expected a round ceiling, got {other:?}"),
+        }
+        assert!(sink.text.contains("I ran out of room"));
+    }
+
+    /// The local-call ceiling stops the turn at the call that crossed it, and
+    /// still ends with a message rather than silence.
+    #[test]
+    fn the_local_call_ceiling_stops_the_turn() {
+        let mut agent = test_support::agent_config();
+        agent.max_local_tool_calls = 1;
+        let fixture = fixture("calls", agent);
+        let transport = Scripted::new(vec![Scene::Calls(vec![
+            read("c1", "index.html"),
+            read("c2", "about.html"),
+        ])]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a limit outcome");
+        match completion.outcome {
+            AgentTurnOutcome::LimitReached { kind, .. } => {
+                assert_eq!(kind, AgentLimitKind::LocalToolCalls)
+            }
+            other => panic!("expected the local-call ceiling, got {other:?}"),
+        }
+    }
+
+    /// The tool-token ceiling stops the turn, and the result that crossed it
+    /// is still shown: it has been produced and paid for, and the finalization
+    /// round can use what it says.
+    #[test]
+    fn the_tool_token_ceiling_stops_the_turn() {
+        let mut agent = test_support::agent_config();
+        agent.max_tool_tokens = 1;
+        let fixture = fixture("tokens", agent);
+        let listing = json!({"path_prefix":null,"query":null,"extensions":null,"max_results":null});
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call("c1", "list_project_files", listing.clone())]),
+            Scene::Calls(vec![call("c2", "list_project_files", listing)]),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a limit outcome");
+        match completion.outcome {
+            AgentTurnOutcome::LimitReached { kind, .. } => {
+                assert_eq!(kind, AgentLimitKind::ToolResultTokens)
+            }
+            other => panic!("expected the tool-token ceiling, got {other:?}"),
+        }
+        assert!(transport.finalized());
+    }
+
+    /// Every call the model made comes back with something, even the ones a
+    /// ceiling stopped the loop from reaching. An assistant turn holding an
+    /// unanswered call is a protocol error on the next request — and the next
+    /// request, after a ceiling, is the finalization call.
+    #[test]
+    fn every_call_in_a_round_is_answered_even_at_a_ceiling() {
+        let mut agent = test_support::agent_config();
+        agent.max_local_tool_calls = 1;
+        let fixture = fixture("answered", agent);
+        let transport = Scripted::new(vec![Scene::Calls(vec![
+            read("c1", "index.html"),
+            read("c2", "about.html"),
+            read("c3", "contact.html"),
+        ])]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a limit outcome");
+
+        let sent = transport.last_sent();
+        let answered = sent
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(answered, vec!["c1", "c2", "c3"]);
+    }
+
+    /// The failure this whole change exists for: a provider that goes away
+    /// mid-turn used to take the draft with it.
+    #[test]
+    fn a_provider_failure_keeps_the_draft_the_turn_had_built() {
+        let fixture = fixture("salvage", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.html","content":"<h1>new</h1>"}),
+            )]),
+            Scene::Fails(|| ModelError::Provider("502 Bad Gateway".to_owned())),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a salvaged failure, not a bare error");
+        match completion.outcome {
+            AgentTurnOutcome::ProviderFailed {
+                changeset_call: Some(call),
+                ..
+            } => {
+                assert!(call.arguments.contains("new.html"));
+            }
+            other => panic!("expected the draft to survive the failure, got {other:?}"),
+        }
+    }
+
+    /// Stopping is the user's decision; the files already staged are still
+    /// theirs to keep or discard.
+    #[test]
+    fn stopping_keeps_the_draft_too() {
+        let fixture = fixture("stopped", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.html","content":"<h1>new</h1>"}),
+            )]),
+            Scene::Fails(|| ModelError::Cancelled),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a cancelled outcome");
+        assert!(matches!(
+            completion.outcome,
+            AgentTurnOutcome::Cancelled {
+                changeset_call: Some(_)
+            }
+        ));
+    }
+
+    /// A failure with nothing staged has nothing to save, and stays the error
+    /// it was.
+    #[test]
+    fn a_failure_with_no_draft_is_still_a_failure() {
+        let fixture = fixture("bare-failure", test_support::agent_config());
+        let transport = Scripted::new(vec![Scene::Fails(|| {
+            ModelError::Provider("502 Bad Gateway".to_owned())
+        })]);
+        let mut sink = TextSink::default();
+        let result = runtime().block_on(drive(
+            &fixture,
+            &transport,
+            &mut sink,
+            &CancellationToken::new(),
+        ));
+        assert!(matches!(result, Err(ModelError::Provider(_))));
+    }
+
+    /// The provider saying "your prompt is too long" is the one refusal the
+    /// loop can answer by itself.
+    #[test]
+    fn a_context_overflow_is_pruned_and_retried() {
+        let fixture = fixture("overflow", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "big.html")]),
+            Scene::Fails(|| ModelError::ContextOverflow("prompt is too long".to_owned())),
+            Scene::Prose("Recovered."),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a recovered turn");
+        assert!(matches!(completion.outcome, AgentTurnOutcome::Responded));
+        assert_eq!(sink.text, "Recovered.");
+        let retried = transport.last_sent();
+        let pruned = retried.iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("result_pruned"))
+        });
+        assert!(
+            pruned,
+            "the retry should carry a pruned result: {retried:?}"
+        );
+    }
+
+    /// A prompt that has outgrown the window fails the same way every round,
+    /// and the failure costs a round trip to discover. When the window is
+    /// known, the loop makes room before asking.
+    #[test]
+    fn a_known_window_is_pruned_against_before_the_round() {
+        let fixture = fixture_with_window("window", test_support::agent_config(), Some(2_000));
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "big.html")]),
+            Scene::Prose("Fits now."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        let second = transport.last_sent();
+        let pruned = second.iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("result_pruned"))
+        });
+        assert!(
+            pruned,
+            "the oversized result should have been dropped before the round: {second:?}"
+        );
+    }
+
+    /// A model the price table has never heard of has no window to prune
+    /// against, and nothing is guessed at: the transcript goes as it is.
+    #[test]
+    fn an_unknown_window_prunes_nothing() {
+        let fixture = fixture("no-window", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "big.html")]),
+            Scene::Prose("Sent whole."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        let pruned = transport.last_sent().iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("result_pruned"))
+        });
+        assert!(!pruned, "nothing should be dropped without a known window");
+    }
+
+    /// A dropped result has to be askable again: deduplication would otherwise
+    /// leave the model unable to see it or to fetch it.
+    #[test]
+    fn a_pruned_result_can_be_asked_for_again() {
+        let fixture = fixture_with_window("repruned", test_support::agent_config(), Some(2_000));
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "big.html")]),
+            Scene::Calls(vec![read("c2", "big.html")]),
+            Scene::Prose("Read it again."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        let refused = transport.last_sent().iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("duplicate_tool_call"))
+        });
+        assert!(
+            !refused,
+            "a call whose result was pruned must be repeatable"
+        );
+    }
+
+    /// An overflow that pruning cannot fix is reported rather than retried
+    /// forever.
+    #[test]
+    fn an_overflow_with_nothing_left_to_prune_is_reported() {
+        let fixture = fixture("overflow-stuck", test_support::agent_config());
+        let transport = Scripted::new(vec![Scene::Fails(|| {
+            ModelError::ContextOverflow("prompt is too long".to_owned())
+        })]);
+        let mut sink = TextSink::default();
+        let result = runtime().block_on(drive(
+            &fixture,
+            &transport,
+            &mut sink,
+            &CancellationToken::new(),
+        ));
+        assert!(matches!(result, Err(ModelError::ContextOverflow(_))));
+        assert_eq!(transport.rounds_used(), 1, "nothing to prune, so no retry");
+    }
+
+    /// Reading three files in one round is one round of work, and the results
+    /// come back in the order the model asked for them however they finished.
+    #[test]
+    fn independent_reads_run_together_and_come_back_in_order() {
+        let fixture = fixture("parallel", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![
+                read("c1", "index.html"),
+                read("c2", "about.html"),
+                read("c3", "contact.html"),
+            ]),
+            Scene::Prose("Read all three."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+
+        let sent = transport.last_sent();
+        let ids = sent
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["c1", "c2", "c3"]);
+
+        // The audit trail numbers them in the order the model made them, not
+        // the order they happened to finish in.
+        let db = fixture.app.state::<Db>();
+        let rows = db
+            .with(|conn| {
+                crate::store::agent_tools::list_for_message(conn, fixture.seeded.message_id)
+            })
+            .expect("audit rows");
+        let indexes = rows.iter().map(|row| row.call_index).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![1, 2, 3]);
+        assert!(rows.iter().all(|row| row.status == "completed"));
+    }
+
+    /// A ceiling message should say what is left in the turn's own terms.
+    ///
+    /// The harness is holding the model's plan when the turn runs out of
+    /// rounds, and used to ask it to remember instead of telling it.
+    #[test]
+    fn a_ceiling_hands_the_turn_its_own_plan_back() {
+        let mut agent = test_support::agent_config();
+        agent.max_rounds = 2;
+        let fixture = fixture("plan-finalize", agent);
+        let plan = json!({
+            "explanation": "three files to add",
+            "steps": [
+                {"step":"add the route","status":"completed"},
+                {"step":"add the page","status":"in_progress"},
+                {"step":"wire the nav","status":"pending"},
+            ],
+        });
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call("c1", "update_plan", plan)]),
+            Scene::Calls(vec![read("c2", "index.html")]),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a limit outcome");
+
+        assert!(transport.finalized(), "finalization should have run");
+        let sent = transport.last_sent();
+        let carried = sent.iter().any(|item| {
+            item.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("wire the nav") && text.contains("in_progress"))
+        });
+        assert!(
+            carried,
+            "the finalization call should carry the unfinished plan: {sent:?}"
+        );
+    }
+
+    /// The gate this exists for: a draft that does not build never reaches the
+    /// review pane, and the model gets the compiler's own words to fix it.
+    ///
+    /// Unix only — the fixture's command runs through `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_that_fails_the_build_is_sent_back_not_proposed() {
+        let fixture = fixture("gate-fails", test_support::agent_config());
+        test_support::set_command(
+            &fixture.app,
+            fixture.seeded.project_id,
+            crate::store::projects::Stage::Build,
+            "echo 'TS2304: cannot find name garbage' >&2; exit 2",
+        );
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.ts","content":"export const a = garbage;"}),
+            )]),
+            Scene::Seal("add a file"),
+            Scene::Prose("The build fails and I cannot fix it."),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+
+        // The turn did not end at the proposal: it got a round to correct.
+        assert_eq!(transport.rounds_used(), 3, "the seal should have been held");
+        let sent = transport.last_sent();
+        let told = sent.iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| {
+                    output.contains("verification_failed") && output.contains("TS2304")
+                })
+        });
+        assert!(told, "the model should see the build output: {sent:?}");
+        // And having failed to fix it, the turn answers in prose rather than
+        // proposing a change that does not compile.
+        assert!(matches!(completion.outcome, AgentTurnOutcome::Responded));
+    }
+
+    /// A draft that builds is proposed immediately: the rehearsal costs one
+    /// build and no extra round.
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_that_passes_the_build_is_proposed() {
+        let fixture = fixture("gate-passes", test_support::agent_config());
+        test_support::set_command(
+            &fixture.app,
+            fixture.seeded.project_id,
+            crate::store::projects::Stage::Build,
+            "test -f new.ts",
+        );
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.ts","content":"export const a = 1;"}),
+            )]),
+            Scene::Seal("add a file"),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        assert!(matches!(
+            completion.outcome,
+            AgentTurnOutcome::Proposed { .. }
+        ));
+        assert_eq!(transport.rounds_used(), 2, "no correction round was needed");
+    }
+
+    /// Most projects have no build configured, and for them nothing changes.
+    #[test]
+    fn a_project_with_no_build_command_proposes_as_before() {
+        let fixture = fixture("gate-absent", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.ts","content":"export const a = 1;"}),
+            )]),
+            Scene::Seal("add a file"),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        assert!(matches!(
+            completion.outcome,
+            AgentTurnOutcome::Proposed { .. }
+        ));
+        assert_eq!(transport.rounds_used(), 2);
+    }
+
+    /// A model that rehearsed the draft itself is not made to pay for a second
+    /// build of the same thing — and if its own rehearsal failed, the verdict
+    /// stands whoever ran it.
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_the_model_already_rehearsed_is_not_rehearsed_again() {
+        let fixture = fixture("gate-once", test_support::agent_config());
+        // The command counts its own runs somewhere the throwaway copy cannot
+        // take with it.
+        // No parentheses: this path goes into a shell command.
+        let counter =
+            std::env::temp_dir().join(format!("devloop-builds-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_file(&counter);
+        test_support::set_command(
+            &fixture.app,
+            fixture.seeded.project_id,
+            crate::store::projects::Stage::Build,
+            // Counts its runs, and fails, so this covers both halves: the
+            // build is not repeated, and the failed verdict holds the seal.
+            &format!("echo ran >> {}; exit 1", counter.display()),
+        );
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call(
+                "c1",
+                "create_file",
+                json!({"path":"new.ts","content":"export const a = 1;"}),
+            )]),
+            Scene::Calls(vec![call(
+                "c2",
+                "verify_proposal",
+                json!({"stage":"build"}),
+            )]),
+            Scene::Seal("add a file"),
+            Scene::Prose("The build fails for a reason this change cannot fix."),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        let runs = std::fs::read_to_string(&counter).unwrap_or_default();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "the build should have run once, for the model's own call"
+        );
+        assert!(
+            !matches!(completion.outcome, AgentTurnOutcome::Proposed { .. }),
+            "a draft the model itself watched fail must not be proposed"
+        );
+        let _ = std::fs::remove_file(&counter);
+    }
+
+    /// Draft edits are not independent: two patches to one file only mean
+    /// anything applied in the order they were written.
+    #[test]
+    fn draft_edits_stay_in_order() {
+        let fixture = fixture("serial-edits", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![
+                call(
+                    "c1",
+                    "create_file",
+                    json!({"path":"new.html","content":"one"}),
+                ),
+                call(
+                    "c2",
+                    "replace_file",
+                    json!({"path":"new.html","content":"two"}),
+                ),
+            ]),
+            Scene::Prose("Wrote it."),
+        ]);
+        let mut sink = TextSink::default();
+        let completion = runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        match completion.outcome {
+            AgentTurnOutcome::Proposed { changeset_call } => {
+                assert!(changeset_call.arguments.contains("two"));
+                assert!(!changeset_call.arguments.contains("\"one\""));
+            }
+            other => panic!("expected the sealed draft, got {other:?}"),
+        }
+    }
+
+    /// The same call twice is refused, because its result is already in front
+    /// of the model.
+    #[test]
+    fn an_unchanged_repeat_call_is_refused() {
+        let fixture = fixture("duplicate", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![read("c1", "index.html")]),
+            Scene::Calls(vec![read("c2", "index.html")]),
+            Scene::Prose("Fine."),
+        ]);
+        let mut sink = TextSink::default();
+        runtime()
+            .block_on(drive(
+                &fixture,
+                &transport,
+                &mut sink,
+                &CancellationToken::new(),
+            ))
+            .expect("a completed turn");
+        let refused = transport.last_sent().iter().any(|item| {
+            item.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("duplicate_tool_call"))
+        });
+        assert!(refused, "the repeat should have been refused");
+    }
+
+    /// A tool the harness does not have gets one correction, then the turn
+    /// stops rather than looping on it.
+    #[test]
+    fn an_unknown_tool_is_corrected_once() {
+        let fixture = fixture("unknown-tool", test_support::agent_config());
+        let transport = Scripted::new(vec![
+            Scene::Calls(vec![call("c1", "run_shell_command", json!({"cmd":"ls"}))]),
+            Scene::Calls(vec![call("c2", "run_shell_command", json!({"cmd":"ls"}))]),
+        ]);
+        let mut sink = TextSink::default();
+        let result = runtime().block_on(drive(
+            &fixture,
+            &transport,
+            &mut sink,
+            &CancellationToken::new(),
+        ));
+        assert!(matches!(result, Err(ModelError::Parse(_))));
     }
 }

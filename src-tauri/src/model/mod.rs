@@ -44,6 +44,15 @@ pub enum ModelError {
     #[error("the request base URL is invalid: {0}")]
     InvalidBaseUrl(String),
 
+    /// The prompt no longer fits the model's context window.
+    ///
+    /// Named separately from `Provider` because it is the one provider refusal
+    /// the agent can act on by itself: the transcript it sent is too long, and
+    /// dropping the oldest tool results makes the same request fit. Everything
+    /// else a provider refuses needs a human.
+    #[error("the conversation no longer fits the model's context window ({0})")]
+    ContextOverflow(String),
+
     /// The provider stopped before finishing — usually the model's own output
     /// ceiling, reached while writing a whole file. Named separately because
     /// the remedy is the user's, not the model's: ask for the change in
@@ -67,6 +76,33 @@ pub fn bounded_error(message: impl AsRef<str>) -> String {
         .collect::<String>();
     out.push_str("… [truncated]");
     out
+}
+
+/// Whether a provider's refusal is "your prompt is too long".
+///
+/// Every provider says this differently and none of them says it in a
+/// machine-readable field that all three share: OpenAI sends
+/// `context_length_exceeded` in `error.code`, Anthropic sends a
+/// `prompt is too long: N tokens > M maximum` message with an
+/// `invalid_request_error` type, and OpenAI-compatible servers vary. The text
+/// is what they agree on, so the text is what is matched — conservatively, so
+/// that a miss leaves the old behaviour (a plain provider error) untouched.
+pub fn is_context_overflow(status: reqwest::StatusCode, body: &str, message: &str) -> bool {
+    // Only ever a 400-class refusal. A 429 or a 5xx that happens to mention
+    // tokens is a rate limit or an outage, and pruning would not help.
+    if status.as_u16() != 400 && status.as_u16() != 413 {
+        return false;
+    }
+    let haystack = format!("{body} {message}").to_ascii_lowercase();
+    const SIGNALS: [&str; 6] = [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "too many tokens",
+        "maximum context",
+    ];
+    SIGNALS.iter().any(|signal| haystack.contains(signal))
 }
 
 /// One line of conversation history handed to the provider. Deliberately not

@@ -23,7 +23,7 @@ use crate::model::history::{self, HistoryPolicy};
 use crate::model::openai::OpenAiProvider;
 use crate::model::prompt::{self, ChangesetSummary, ContextFile, PromptMode};
 use crate::model::{
-    ChatRequest, Completion, HistoryMessage, ImageAttachment, ModelError, Provider, Sink,
+    ChatRequest, Completion, HistoryMessage, ImageAttachment, ModelError, Provider, Sink, ToolCall,
     ToolChoice,
 };
 use crate::store::changesets::{self as cs_store, ChangesetStatus, NewChangeset, Origin};
@@ -339,9 +339,87 @@ impl Sink for EventSink {
 }
 
 enum CallOutcome {
-    Cancelled,
-    Failed(TurnFailure),
+    /// Stopped or failed turns carry `salvaged`: the draft the agent had
+    /// already staged, if any. It is still the user's work — they paid for it
+    /// and they are the ones who decide whether to apply it — so it is
+    /// recorded as a changeset even though the turn did not finish.
+    Cancelled {
+        salvaged: Option<ToolCall>,
+    },
+    Failed {
+        failure: TurnFailure,
+        salvaged: Option<ToolCall>,
+    },
     Completed(Completion),
+}
+
+/// How an assistant row is announced as finished.
+///
+/// AGENTS.md section 4: exactly one terminal event per assistant row. That was
+/// a rule written in prose and enforced by remembering it, and the moment an
+/// outcome moved from the error channel to the outcome channel the emit was
+/// left behind — the row stopped streaming in the database and kept streaming
+/// on screen. Routing every ending through one function makes the rule
+/// something the compiler helps with: a new outcome has to say how it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminal {
+    /// `message:complete`, `stopped: false`.
+    Completed,
+    /// `message:complete`, `stopped: true`.
+    Stopped,
+    /// `message:error`.
+    Failed,
+}
+
+/// The ending each agent outcome has.
+fn terminal_for(outcome: &crate::agent::AgentTurnOutcome) -> Terminal {
+    use crate::agent::AgentTurnOutcome as Outcome;
+    match outcome {
+        // A turn that answered or proposed is completed later, by the
+        // changeset path, which owns the row until it knows what it holds.
+        Outcome::Responded | Outcome::Proposed { .. } | Outcome::LimitReached { .. } => {
+            Terminal::Completed
+        }
+        Outcome::Cancelled { .. } => Terminal::Stopped,
+        Outcome::ProviderFailed { .. } => Terminal::Failed,
+    }
+}
+
+/// Announce the end of an assistant row. The only emitter of either event on
+/// the agent path.
+fn announce<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    message_id: i64,
+    terminal: Terminal,
+    failure: Option<&TurnFailure>,
+) {
+    match terminal {
+        Terminal::Completed | Terminal::Stopped => {
+            app.emit(
+                "message:complete",
+                &serde_json::json!({
+                    "messageId": message_id,
+                    "usage": null,
+                    "stopped": terminal == Terminal::Stopped,
+                }),
+            )
+            .ok();
+        }
+        Terminal::Failed => {
+            let (code, message) = failure
+                .map(|failure| (failure.code.as_str(), failure.message.as_str()))
+                .unwrap_or(("provider_error", "the turn failed"));
+            app.emit(
+                "message:error",
+                &serde_json::json!({
+                    "messageId": message_id,
+                    "code": code,
+                    "message": message,
+                }),
+            )
+            .ok();
+        }
+    }
 }
 
 async fn stream_agent(
@@ -377,7 +455,13 @@ async fn stream_agent(
     let final_text = sink.buffer;
     if let Err(error) = db.with(|conn| messages::set_content(conn, message_id, &final_text)) {
         let failure = persistence_failure(app, message_id, &error.to_string());
-        return (CallOutcome::Failed(failure), final_text);
+        return (
+            CallOutcome::Failed {
+                failure,
+                salvaged: None,
+            },
+            final_text,
+        );
     }
     match result {
         Ok(done) => {
@@ -386,12 +470,20 @@ async fn stream_agent(
                     db.with(|conn| messages::set_annotations(conn, message_id, &json))
                 {
                     let failure = persistence_failure(app, message_id, &error.to_string());
-                    return (CallOutcome::Failed(failure), final_text);
+                    return (
+                        CallOutcome::Failed {
+                            failure,
+                            salvaged: None,
+                        },
+                        final_text,
+                    );
                 }
             }
             // V3 Phase 4: the factual runtime outcome drives persistence. The
             // durable text was already committed to the buffer by the
             // round-scoped sink; only a proposal carries a terminal tool call.
+            // Asked of the real outcome, before it is taken apart.
+            let terminal = terminal_for(&done.outcome);
             let completion = match done.outcome {
                 crate::agent::AgentTurnOutcome::Responded => Completion::default(),
                 // A ceiling stops the turn; it does not void the work. When the
@@ -406,9 +498,12 @@ async fn stream_agent(
                     usage: Default::default(),
                     tool_calls: vec![changeset_call],
                 },
-                // The orchestrator surfaces these through the Err channel; they
-                // are named here for exhaustiveness only.
-                crate::agent::AgentTurnOutcome::ProviderFailed(error) => {
+                // A turn that failed or was stopped after staging files still
+                // hands those files back; only the prose is missing.
+                crate::agent::AgentTurnOutcome::ProviderFailed {
+                    error,
+                    changeset_call,
+                } => {
                     let (code, message) = model_error_parts(&error);
                     let failure = TurnFailure {
                         budget: matches!(error, ModelError::Budget { .. }),
@@ -418,18 +513,26 @@ async fn stream_agent(
                     let _ = db.with(|conn| {
                         messages::set_delivery_status(conn, message_id, DeliveryStatus::Failed)
                     });
-                    app.emit(
-                        "message:error",
-                        &serde_json::json!({"messageId":message_id,"message":message}),
-                    )
-                    .ok();
-                    return (CallOutcome::Failed(failure), final_text);
+                    announce(app, message_id, terminal, Some(&failure));
+                    return (
+                        CallOutcome::Failed {
+                            failure,
+                            salvaged: changeset_call,
+                        },
+                        final_text,
+                    );
                 }
-                crate::agent::AgentTurnOutcome::Cancelled => {
+                crate::agent::AgentTurnOutcome::Cancelled { changeset_call } => {
                     let _ = db.with(|conn| {
                         messages::set_delivery_status(conn, message_id, DeliveryStatus::Cancelled)
                     });
-                    return (CallOutcome::Cancelled, final_text);
+                    announce(app, message_id, terminal, None);
+                    return (
+                        CallOutcome::Cancelled {
+                            salvaged: changeset_call,
+                        },
+                        final_text,
+                    );
                 }
             };
             (CallOutcome::Completed(completion), final_text)
@@ -443,7 +546,7 @@ async fn stream_agent(
                 &serde_json::json!({"messageId":message_id,"usage":null,"stopped":true}),
             )
             .ok();
-            (CallOutcome::Cancelled, final_text)
+            (CallOutcome::Cancelled { salvaged: None }, final_text)
         }
         Err(err) => {
             let (code, message) = model_error_parts(&err);
@@ -460,7 +563,13 @@ async fn stream_agent(
                 &serde_json::json!({"messageId":message_id,"code":code,"message":message}),
             )
             .ok();
-            (CallOutcome::Failed(failure), final_text)
+            (
+                CallOutcome::Failed {
+                    failure,
+                    salvaged: None,
+                },
+                final_text,
+            )
         }
     }
 }
@@ -487,11 +596,13 @@ pub async fn run_turn(
     };
     let completion = match outcome {
         CallOutcome::Completed(c) => c,
-        CallOutcome::Cancelled => {
+        CallOutcome::Cancelled { salvaged } => {
+            salvage(&app, &spec, message_id, salvaged);
             inflight.finish(message_id);
             return TurnResult::Cancelled;
         }
-        CallOutcome::Failed(failure) => {
+        CallOutcome::Failed { failure, salvaged } => {
+            salvage(&app, &spec, message_id, salvaged);
             inflight.finish(message_id);
             return TurnResult::Failed(failure);
         }
@@ -604,8 +715,8 @@ pub async fn run_turn(
     audit_prompt_manifest(&app, &retry_spec, second_row.id, &retry);
     let (outcome, _) = stream_one(&app, &retry_spec, second_row.id, &retry, &token).await;
     let result = match outcome {
-        CallOutcome::Cancelled => TurnResult::Cancelled,
-        CallOutcome::Failed(failure) => TurnResult::Failed(failure),
+        CallOutcome::Cancelled { .. } => TurnResult::Cancelled,
+        CallOutcome::Failed { failure, .. } => TurnResult::Failed(failure),
         CallOutcome::Completed(completion) => {
             match completion.tool_calls.iter().find(|c| c.name == TOOL_NAME) {
                 Some(call) => match evaluate(&app, &spec, second_row.id, &call.arguments) {
@@ -744,7 +855,13 @@ async fn stream_one(
     let final_text = sink.buffer;
     if let Err(error) = db.with(|conn| messages::set_content(conn, message_id, &final_text)) {
         let failure = persistence_failure(app, message_id, &error.to_string());
-        return (CallOutcome::Failed(failure), final_text);
+        return (
+            CallOutcome::Failed {
+                failure,
+                salvaged: None,
+            },
+            final_text,
+        );
     }
 
     match result {
@@ -774,7 +891,7 @@ async fn stream_one(
                     .to_string(),
                 ),
             );
-            (CallOutcome::Cancelled, final_text)
+            (CallOutcome::Cancelled { salvaged: None }, final_text)
         }
         Some(Ok(completion)) => {
             let usage = completion.usage;
@@ -810,7 +927,13 @@ async fn stream_one(
             });
             if let Err(error) = persisted {
                 let failure = persistence_failure(app, message_id, &error.to_string());
-                return (CallOutcome::Failed(failure), final_text);
+                return (
+                    CallOutcome::Failed {
+                        failure,
+                        salvaged: None,
+                    },
+                    final_text,
+                );
             }
             // G4: the 80 % daily warning, once per local day.
             if let Ok(settings) = db.with(crate::store::settings::get) {
@@ -888,7 +1011,13 @@ async fn stream_one(
                 &serde_json::json!({ "messageId": message_id, "code": code, "message": message }),
             )
             .ok();
-            (CallOutcome::Failed(failure), final_text)
+            (
+                CallOutcome::Failed {
+                    failure,
+                    salvaged: None,
+                },
+                final_text,
+            )
         }
     }
 }
@@ -912,6 +1041,46 @@ enum Evaluated {
 /// Parses the tool arguments, validates against disk, and records the
 /// result: a `proposed` row (superseding any earlier proposal — section 10)
 /// or an `invalid` one. Emits `changeset:proposed` on success.
+/// Record the draft a stopped or failed turn had already staged.
+///
+/// The turn does not become a success — the error or the cancellation still
+/// stands — but the files it wrote are recorded as a changeset the user can
+/// review, apply, or discard. Losing them was never part of reporting the
+/// failure: they cost real tokens and real minutes, and a retry pays for both
+/// again.
+fn salvage(app: &AppHandle, spec: &TurnSpec, message_id: i64, call: Option<ToolCall>) {
+    let Some(call) = call else {
+        return;
+    };
+    match evaluate(app, spec, message_id, &call.arguments) {
+        Evaluated::Proposed { changeset_id } => {
+            let db = app.state::<Db>();
+            logging::audit(
+                &db,
+                Level::Warn,
+                "changeset",
+                "kept the draft an unfinished turn had staged",
+                Some(
+                    &serde_json::json!({
+                        "changesetId": changeset_id,
+                        "conversationId": spec.conversation_id,
+                        "messageId": message_id,
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+        Evaluated::Invalid {
+            changeset_id,
+            reasons,
+            ..
+        } => emit_invalid(app, changeset_id, message_id, &reasons, false),
+        Evaluated::Persistence(message) => {
+            persistence_failure(app, message_id, &message);
+        }
+    }
+}
+
 fn evaluate(app: &AppHandle, spec: &TurnSpec, message_id: i64, arguments: &str) -> Evaluated {
     let db = app.state::<Db>();
     let db: &Db = &db;
@@ -1125,6 +1294,7 @@ pub fn model_error_parts(err: &ModelError) -> (String, String) {
         ModelError::Transport(_) => ("transport_error".to_owned(), err.to_string()),
         ModelError::Parse(_) => ("parse_error".to_owned(), err.to_string()),
         ModelError::InvalidBaseUrl(_) => ("invalid_base_url".to_owned(), err.to_string()),
+        ModelError::ContextOverflow(_) => ("context_overflow".to_owned(), err.to_string()),
     }
 }
 
@@ -1234,5 +1404,91 @@ mod reformat_feedback_tests {
         let json: serde_json::Value =
             serde_json::from_str(feedback.split_once("\n\n").unwrap().1).unwrap();
         assert_eq!(json["edits"].as_array().unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::{announce, terminal_for, Terminal};
+
+    /// Every way an agent turn can end has to say how the row is announced.
+    ///
+    /// The regression this exists for: cancellation moved from the error
+    /// channel to the outcome channel, and its `message:complete` was left
+    /// behind. The row was marked cancelled in the database while the
+    /// interface kept showing a spinner and a "stopping" composer, because
+    /// clearing those is what the event does. Adding an outcome now means
+    /// answering this question — the match in `terminal_for` will not compile
+    /// until it is.
+    #[test]
+    fn every_outcome_announces_the_end_of_its_row() {
+        use crate::agent::AgentTurnOutcome as Outcome;
+        use crate::model::{ModelError, ToolCall};
+
+        let call = || ToolCall {
+            call_id: "c1".to_owned(),
+            name: "propose_changeset".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let cases = [
+            (Outcome::Responded, Terminal::Completed),
+            (
+                Outcome::Proposed {
+                    changeset_call: call(),
+                },
+                Terminal::Completed,
+            ),
+            (
+                Outcome::LimitReached {
+                    kind: crate::agent::AgentLimitKind::AgentRounds,
+                    final_message: String::new(),
+                    changeset_call: None,
+                },
+                Terminal::Completed,
+            ),
+            (
+                Outcome::Cancelled {
+                    changeset_call: Some(call()),
+                },
+                Terminal::Stopped,
+            ),
+            (
+                Outcome::ProviderFailed {
+                    error: ModelError::Provider("502".to_owned()),
+                    changeset_call: None,
+                },
+                Terminal::Failed,
+            ),
+        ];
+        for (outcome, expected) in cases {
+            assert_eq!(
+                terminal_for(&outcome),
+                expected,
+                "{outcome:?} announces the wrong ending"
+            );
+        }
+    }
+
+    /// A stop and a completion are the same event carrying different meaning,
+    /// and the interface reads `stopped` to tell them apart.
+    #[test]
+    fn a_stop_is_announced_once_and_as_a_stop() {
+        use tauri::Listener;
+
+        let app = crate::test_support::app();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        app.listen("message:complete", move |event| {
+            recorder.lock().unwrap().push(event.payload().to_owned());
+        });
+
+        announce(&app, 7, Terminal::Stopped, None);
+        // The event bus delivers on its own schedule; give it a moment.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one terminal event per row");
+        assert!(seen[0].contains("\"stopped\":true"), "{}", seen[0]);
+        assert!(seen[0].contains("\"messageId\":7"), "{}", seen[0]);
     }
 }
