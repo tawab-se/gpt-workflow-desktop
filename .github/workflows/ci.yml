@@ -93,7 +93,12 @@ jobs:
 
       # Windows is where the platform-specific paths actually run: process
       # trees, shells, path separators.
-      - run: cargo test --all-targets
+      #
+      # `--no-fail-fast` because cargo otherwise stops at the first test
+      # binary that fails. The lib harness currently aborts in the loader, and
+      # without this the main-binary and integration harnesses never run at
+      # all — their status on Windows would be unknown rather than green.
+      - run: cargo test --all-targets --no-fail-fast
         working-directory: src-tauri
 
       # The test binary has aborted here with STATUS_ENTRYPOINT_NOT_FOUND
@@ -122,20 +127,54 @@ jobs:
           & $exe --list 2>&1 | Select-Object -First 40
           Write-Host "exit code: $LASTEXITCODE"
 
-          # dumpbin ships with MSVC and lists the imports the loader resolves.
+          # `/dependents` named only system DLLs the working release binary
+          # imports too, so the DLL list is not the answer — the missing
+          # *export* is. `/imports` lists every function per DLL, which is
+          # what has to be checked against the OS.
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
           if (Test-Path $vswhere) {
             $root = & $vswhere -latest -property installationPath
             $dumpbin = Get-ChildItem "$root\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
               Select-Object -First 1
-            if ($dumpbin) {
-              & $dumpbin.FullName /dependents $exe.FullName
+          }
+          if (-not $dumpbin) { Write-Host 'dumpbin not found'; exit 0 }
+
+          # The loader resolves imports DLL by DLL. Compare what the binary
+          # asks of each against what that DLL on this machine exports, and
+          # print only the names with no match — the entry points that are
+          # actually missing.
+          $imports = & $dumpbin.FullName /imports $exe.FullName
+          $dll = $null
+          $wanted = @{}
+          foreach ($line in $imports) {
+            if ($line -match '^\s{4}(\S+\.dll)$') {
+              $dll = $matches[1].ToLower()
+              if (-not $wanted.ContainsKey($dll)) { $wanted[$dll] = New-Object System.Collections.ArrayList }
+              continue
+            }
+            # Ordinal/hint then name, e.g. "        1B4 PdhOpenQueryW".
+            if ($dll -and $line -match '^\s+[0-9A-F]+\s+([A-Za-z_][A-Za-z0-9_@?$]*)\s*$') {
+              [void]$wanted[$dll].Add($matches[1])
             }
           }
 
-          # Which of those DLLs are actually present beside the binary, and
-          # which are being picked up from elsewhere on PATH.
-          Get-ChildItem target/debug/deps -Filter '*.dll' | Select-Object Name, Length
+          foreach ($name in $wanted.Keys) {
+            $path = Join-Path $env:SystemRoot "System32\$name"
+            if (-not (Test-Path $path)) {
+              Write-Host "MISSING DLL: $name"
+              continue
+            }
+            $exports = & $dumpbin.FullName /exports $path |
+              ForEach-Object {
+                if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)') { $matches[1] }
+              }
+            $absent = $wanted[$name] | Where-Object { $exports -notcontains $_ }
+            if ($absent) {
+              Write-Host "=== $name is missing these exports ==="
+              $absent | ForEach-Object { Write-Host "    $_" }
+            }
+          }
           exit 0
 
       - run: pnpm tauri build
