@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Where a hand-written site keeps its entry point, in the order tried. The
 /// project root comes first, because that is where a bare HTML page lives.
-/// Where a project's `index.html` is looked for, in order.
+/// Where a project's pages are looked for, in order.
 ///
 /// The project root is last, not first: a built or public directory holds only
 /// what the project means to publish, while the root holds everything it has.
@@ -174,9 +174,29 @@ fn percent_decode(path: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The directory holding this project's `index.html`, or `None` when it has
-/// none and there is nothing to serve.
-pub fn site_root(project_root: &Path) -> Option<PathBuf> {
+/// A directory to serve, and the page within it to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub root: PathBuf,
+    /// The entry page, relative to `root`. Empty when it is `index.html`,
+    /// which a static server already serves for the directory itself.
+    pub entry: String,
+}
+
+/// Where this project's pages are, and which one to open.
+///
+/// `index.html` is only a convention, not a rule. Asking a model for "a
+/// landing page for Cafe Blue" gets `cafe-blue.html`, and looking only for
+/// `index.html` reported a project with a perfectly good page as having
+/// nothing to preview — then told the user to configure a start command,
+/// which a folder of HTML files has no use for.
+///
+/// So any HTML file counts. `index.html` still wins where it exists, because
+/// that is what a site with several pages means by its front door; otherwise
+/// the single page is unambiguous, and among several the shortest name is the
+/// most likely entry point — `about.html` and `menu.html` sit beside a
+/// `home.html`, not the other way round.
+pub fn site_root(project_root: &Path) -> Option<Site> {
     SITE_DIRS
         .iter()
         .map(|dir| {
@@ -186,7 +206,95 @@ pub fn site_root(project_root: &Path) -> Option<PathBuf> {
                 project_root.join(dir)
             }
         })
-        .find(|dir| dir.join("index.html").is_file())
+        .find_map(|dir| entry_page(&dir).map(|entry| Site { root: dir, entry }))
+}
+
+/// Whether a path is a file with anything in it.
+///
+/// Size rather than readability: a zero-byte file exists, is readable, and
+/// renders as a blank page, which is the case this exists to catch.
+fn has_content(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// The page to open in `dir`, or `None` when it holds no HTML at all.
+fn entry_page(dir: &Path) -> Option<String> {
+    // `index.html` wins only if it has something in it.
+    //
+    // An empty one is common and misleading: a scaffold touches the file, or a
+    // tool creates it and writes nothing, and preferring it served a blank
+    // page beside a perfectly good `landing-page.html` — a white screen with
+    // no error, which reads as the preview being broken.
+    if has_content(&dir.join("index.html")) {
+        // Served for the directory itself, so the URL needs no filename.
+        return Some(String::new());
+    }
+
+    let mut pages: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        // An empty page is not a page. Skipping them here means a folder
+        // holding only a touched `index.html` is correctly reported as having
+        // nothing to preview, rather than serving a blank screen.
+        .filter(|entry| has_content(&entry.path()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            lower.ends_with(".html") || lower.ends_with(".htm")
+        })
+        .collect();
+
+    if pages.len() == 1 {
+        return pages.into_iter().next();
+    }
+
+    // Among several pages, the entry point is the one the others link to.
+    //
+    // Shortest-name was the first rule here and it is arbitrary: `about.html`
+    // sorts before `landing-page.html` and is plainly not the front door. A
+    // site's own links say which page is the entry — `about.html` and
+    // `menu.html` carry a link back to the landing page, not the reverse — so
+    // that is what is counted, and it needs no naming convention to hold.
+    let inbound = count_inbound_links(dir, &pages);
+
+    // Most linked-to first; ties fall back to the shorter name, then
+    // alphabetical, so the answer never depends on directory order.
+    pages.sort_by(|a, b| {
+        inbound
+            .get(b)
+            .unwrap_or(&0)
+            .cmp(inbound.get(a).unwrap_or(&0))
+            .then_with(|| a.len().cmp(&b.len()))
+            .then_with(|| a.cmp(b))
+    });
+    pages.into_iter().next()
+}
+
+/// How many of `pages` link to each of `pages`.
+///
+/// A substring search for the filename inside each page's own markup. Cruder
+/// than parsing the HTML and enough for this: a link is written as
+/// `href="landing-page.html"` whatever else surrounds it, and the count only
+/// has to rank pages against each other rather than be exact.
+///
+/// A page is never credited for linking to itself, which would otherwise give
+/// every page a floor of one and flatten the ranking.
+fn count_inbound_links(dir: &Path, pages: &[String]) -> std::collections::HashMap<String, usize> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for source in pages {
+        let Ok(markup) = std::fs::read_to_string(dir.join(source)) else {
+            continue;
+        };
+        for target in pages {
+            if target == source {
+                continue;
+            }
+            if markup.contains(target.as_str()) {
+                *counts.entry(target.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -204,7 +312,9 @@ mod tests {
         assert_eq!(site_root(&root), None);
 
         std::fs::write(root.join("index.html"), "<h1>hospital</h1>").unwrap();
-        assert_eq!(site_root(&root).as_deref(), Some(root.as_path()));
+        let site = site_root(&root).expect("a page was written");
+        assert_eq!(site.root, root);
+        assert_eq!(site.entry, "", "index.html needs no filename in the URL");
     }
 
     /// A built output takes precedence over the source that produced it, so a
@@ -215,10 +325,7 @@ mod tests {
         std::fs::create_dir_all(root.join("dist")).unwrap();
         std::fs::write(root.join("index.html"), "source").unwrap();
         std::fs::write(root.join("dist/index.html"), "built").unwrap();
-        assert_eq!(
-            site_root(&root).as_deref(),
-            Some(root.join("dist").as_path())
-        );
+        assert_eq!(site_root(&root).map(|s| s.root), Some(root.join("dist")));
     }
     use super::*;
 
@@ -233,11 +340,149 @@ mod tests {
         dir
     }
 
+    /// The reported case: an empty folder, then "create a landing page for
+    /// Cafe Blue" produced `cafe-blue.html`. Looking only for `index.html`
+    /// reported a project with a working page as having nothing to preview.
+    #[test]
+    fn a_page_that_is_not_called_index_is_still_the_site() {
+        let dir = scratch("cafe");
+        std::fs::write(dir.join("cafe-blue.html"), "<h1>Cafe Blue</h1>").unwrap();
+        let site = site_root(&dir).expect("an HTML page is a site");
+        assert_eq!(site.root, dir);
+        assert_eq!(
+            site.entry, "cafe-blue.html",
+            "the URL has to name the page, or the server shows a listing",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reported white screen: a 0-byte `index.html` sat beside a real
+    /// `landing-page.html`, and preferring `index.html` unconditionally served
+    /// the blank one — no error, just an empty pane.
+    #[test]
+    fn an_empty_index_does_not_win_over_a_real_page() {
+        let dir = scratch("empty-index");
+        std::fs::write(dir.join("index.html"), "").unwrap();
+        std::fs::write(dir.join("landing-page.html"), "<h1>Cafe Blue</h1>").unwrap();
+        let site = site_root(&dir).expect("the real page is a site");
+        assert_eq!(site.entry, "landing-page.html");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder whose only page is empty has nothing to show, and must say so
+    /// rather than serving a blank screen.
+    #[test]
+    fn a_folder_of_only_empty_pages_is_not_a_site() {
+        let dir = scratch("all-empty");
+        std::fs::write(dir.join("index.html"), "").unwrap();
+        assert_eq!(site_root(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The multi-page question: with `about`, `menu` and `landing-page` all
+    /// present and no `index.html`, the entry is the one the others link to —
+    /// not the shortest name, which would wrongly pick `about.html`.
+    #[test]
+    fn the_page_the_others_link_to_is_the_entry() {
+        let dir = scratch("linked");
+        std::fs::write(
+            dir.join("landing-page.html"),
+            "<h1>Cafe Blue</h1><a href=\"menu.html\">Menu</a>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("about.html"),
+            "<a href=\"landing-page.html\">Home</a><h1>About</h1>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("menu.html"),
+            "<a href=\"landing-page.html\">Home</a><h1>Menu</h1>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("info.html"),
+            "<a href=\"landing-page.html\">Home</a><h1>Info</h1>",
+        )
+        .unwrap();
+
+        let site = site_root(&dir).expect("site");
+        assert_eq!(
+            site.entry, "landing-page.html",
+            "three pages link to it; `about.html` merely sorts first",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reported flow: one page served, an `index.html` added and serving,
+    /// then that change reverted. The entry has to hand back to the original
+    /// page rather than staying pointed at a file that no longer exists.
+    #[test]
+    fn the_entry_follows_a_file_being_added_and_removed_again() {
+        let dir = scratch("revert-entry");
+        std::fs::write(dir.join("landing-page.html"), "<h1>Landing</h1>").unwrap();
+        assert_eq!(site_root(&dir).unwrap().entry, "landing-page.html");
+
+        std::fs::write(dir.join("index.html"), "<h1>New version</h1>").unwrap();
+        assert_eq!(
+            site_root(&dir).unwrap().entry,
+            "",
+            "a real index.html takes over as the front door",
+        );
+
+        std::fs::remove_file(dir.join("index.html")).unwrap();
+        assert_eq!(
+            site_root(&dir).unwrap().entry,
+            "landing-page.html",
+            "and hands it back when the change is reverted",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A site with several pages means `index.html` by its front door, even
+    /// though another name would sort first.
+    #[test]
+    fn index_wins_over_other_pages() {
+        let dir = scratch("many");
+        std::fs::write(dir.join("about.html"), "about").unwrap();
+        std::fs::write(dir.join("index.html"), "home").unwrap();
+        std::fs::write(dir.join("menu.html"), "menu").unwrap();
+        let site = site_root(&dir).expect("site");
+        assert_eq!(site.entry, "", "index.html is served for the directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Among pages with no `index.html`, the choice has to be stable rather
+    /// than whatever order the filesystem returned.
+    #[test]
+    fn the_shortest_name_is_chosen_and_the_choice_is_stable() {
+        let dir = scratch("stable");
+        std::fs::write(dir.join("contact-us.html"), "contact").unwrap();
+        std::fs::write(dir.join("home.html"), "home").unwrap();
+        std::fs::write(dir.join("about-the-cafe.html"), "about").unwrap();
+        for _ in 0..3 {
+            assert_eq!(site_root(&dir).unwrap().entry, "home.html");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.htm` is the same thing, and a folder of only CSS is not a site.
+    #[test]
+    fn htm_counts_and_a_folder_without_pages_does_not() {
+        let dir = scratch("htm");
+        std::fs::write(dir.join("styles.css"), "body{}").unwrap();
+        assert_eq!(site_root(&dir), None, "CSS alone is not a page");
+
+        std::fs::write(dir.join("landing.htm"), "<h1>hi</h1>").unwrap();
+        assert_eq!(site_root(&dir).unwrap().entry, "landing.htm");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_bare_page_at_the_root_is_the_site() {
         let dir = scratch("bare");
         std::fs::write(dir.join("index.html"), "<h1>hi</h1>").expect("write");
-        assert_eq!(site_root(&dir).as_deref(), Some(dir.as_path()));
+        assert_eq!(site_root(&dir).map(|s| s.root), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -246,7 +491,7 @@ mod tests {
         let dir = scratch("public");
         std::fs::create_dir_all(dir.join("public")).expect("mkdir");
         std::fs::write(dir.join("public/index.html"), "<h1>hi</h1>").expect("write");
-        assert_eq!(site_root(&dir), Some(dir.join("public")));
+        assert_eq!(site_root(&dir).map(|s| s.root), Some(dir.join("public")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

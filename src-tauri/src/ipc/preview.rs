@@ -62,14 +62,22 @@ pub async fn start_preview_server(
     let root = std::path::Path::new(&project.root_path);
     let Some(site) = preview::site_root(root) else {
         return Ok(StaticPreview::nothing(
-            "There is no index.html in this project, so there is no page to serve.",
+            "This project has no page yet. Ask for one in the chat and it will appear here.",
         ));
     };
 
     let url = servers
-        .serve(project_id, &site)
+        .serve(project_id, &site.root)
         .await
         .map_err(|error| IpcError::InvalidInput(error.to_string()))?;
+    // The entry page is named in the URL unless it is `index.html`, which the
+    // static server already serves for the directory itself. Without this a
+    // project whose page is `cafe-blue.html` served a directory listing.
+    let url = if site.entry.is_empty() {
+        url
+    } else {
+        format!("{url}/{}", site.entry)
+    };
     Ok(StaticPreview {
         url: Some(url),
         reason: None,

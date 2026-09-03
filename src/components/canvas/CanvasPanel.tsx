@@ -110,14 +110,27 @@ export function CanvasPanel() {
     };
   }, [projectId, appUrl, serveAttempt]);
 
-  // A run that finished may have written the very file that makes this project
-  // servable, so the question is asked again rather than kept from mount.
+  // Anything that changes the project's files changes which page is served,
+  // so all three are watched rather than only the first.
+  //
+  // A run may have written the file that makes the project servable. A
+  // timeline move — or the older checkpoint revert — may have taken it away
+  // again: reverting the change that added `index.html` left the preview still
+  // pointed at it, showing a page that no longer exists while the project's
+  // real entry was `landing-page.html` all along.
   useEffect(() => {
-    const unlisten = ipc.onRunComplete(({ status }) => {
-      if (status === "succeeded") setServeAttempt((n) => n + 1);
-    });
+    const recheck = () => setServeAttempt((n) => n + 1);
+    const unlisten = [
+      ipc.onRunComplete(({ status }) => {
+        if (status === "succeeded") recheck();
+      }),
+      ipc.onTimelineMoved(recheck),
+      ipc.onRunState(({ state }) => {
+        if (state === "reverted") recheck();
+      }),
+    ];
     return () => {
-      void unlisten.then((off) => off());
+      for (const pending of unlisten) void pending.then((off) => off());
     };
   }, []);
 
