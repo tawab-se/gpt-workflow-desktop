@@ -134,21 +134,46 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     // than executed. An in-memory database answers "memory" and that is fine.
     let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // A second copy of the app — a second launch, or one left running in a
+    // terminal — writes to the same file. Without a busy timeout the loser of
+    // any overlap gets `SQLITE_BUSY` immediately and the user sees a
+    // persistence error for what is a five-millisecond wait.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     migrate(conn)
 }
 
 /// Apply every migration newer than the recorded `user_version`.
 ///
-/// Each migration is written to be idempotent, so a partially applied version
-/// re-runs safely.
+/// Each migration runs inside its own transaction together with the
+/// `user_version` bump, so a migration either happened and is recorded, or
+/// neither. Migrations are still written to be idempotent — SQLite cannot roll
+/// back every schema change on every version — but that is now the second line
+/// of defence rather than the only one.
 fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
     for (version, sql) in MIGRATIONS {
-        if *version > current {
-            conn.execute_batch(sql)?;
-            conn.pragma_update(None, "user_version", *version)?;
+        if *version <= current {
+            continue;
         }
+        // Foreign keys go off *outside* the transaction, because
+        // `PRAGMA foreign_keys` is a documented no-op inside one. Two
+        // migrations rebuild a table by copying it, which is exactly the
+        // recipe SQLite says to turn them off for; leaving them on would have
+        // let the drop half of a rebuild cascade into rows the copy had not
+        // been written back to yet.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let applied = conn.execute_batch(&format!(
+            "BEGIN;\n{sql}\nPRAGMA user_version = {version};\nCOMMIT;"
+        ));
+        if applied.is_err() {
+            // `execute_batch` stops at the failing statement and leaves the
+            // transaction open; without this the connection stays inside it
+            // for the rest of the process.
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        applied?;
     }
     Ok(())
 }
