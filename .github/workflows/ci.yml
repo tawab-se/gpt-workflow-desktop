@@ -96,6 +96,48 @@ jobs:
       - run: cargo test --all-targets
         working-directory: src-tauri
 
+      # The test binary has aborted here with STATUS_ENTRYPOINT_NOT_FOUND
+      # (0xc0000139): a DLL it imports was found, but without an export it
+      # asked for. The harness never reaches `main`, so no test name and no
+      # panic message is printed, and the exit code alone does not say which
+      # import is unresolved.
+      #
+      # Windows can answer that directly, so on failure ask it rather than
+      # inferring from the dependency graph. Development is on Linux, which
+      # links these crates statically and cannot reproduce the fault at all.
+      - name: Identify the unresolved import
+        if: failure()
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          # Build without running, then locate the harness cargo just built.
+          cargo test --all-targets --no-run 2>&1 | Tee-Object -Variable build
+          $exe = Get-ChildItem target/debug/deps -Filter 'devloop_lib-*.exe' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) { Write-Host 'no test binary was produced'; exit 0 }
+          Write-Host "harness: $($exe.FullName)"
+
+          # Run it directly. Outside cargo the loader failure surfaces as a
+          # message naming the DLL, which the cargo wrapper swallows.
+          & $exe --list 2>&1 | Select-Object -First 40
+          Write-Host "exit code: $LASTEXITCODE"
+
+          # dumpbin ships with MSVC and lists the imports the loader resolves.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $root = & $vswhere -latest -property installationPath
+            $dumpbin = Get-ChildItem "$root\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($dumpbin) {
+              & $dumpbin.FullName /dependents $exe.FullName
+            }
+          }
+
+          # Which of those DLLs are actually present beside the binary, and
+          # which are being picked up from elsewhere on PATH.
+          Get-ChildItem target/debug/deps -Filter '*.dll' | Select-Object Name, Length
+          exit 0
+
       - run: pnpm tauri build
 
       - uses: actions/upload-artifact@v4
