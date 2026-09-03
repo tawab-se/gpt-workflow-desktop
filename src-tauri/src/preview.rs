@@ -6,9 +6,19 @@
 //! webview will not frame it, and a page's relative asset paths would not
 //! resolve — so the app serves the project itself.
 //!
-//! Bound to `127.0.0.1` on a port the operating system picks, so the project's
-//! files are reachable from this machine and nowhere else, and only for as long
-//! as a preview of that project is open.
+//! Bound to `127.0.0.1`, so the project's files are reachable from this machine
+//! and nowhere else.
+//!
+//! The port is derived from the project's own root path, so the same project
+//! previews at the same address every time — across closing the pane and
+//! across restarting the app. Asking the operating system for a free port
+//! instead meant a new address on every launch, which invalidated any browser
+//! tab or bookmark the user had kept.
+//!
+//! It is a preference, not a promise: if that port is taken — by another
+//! program, or by a second copy of this app — the OS picks a free one rather
+//! than the preview failing. A fixed port for every project could not do that,
+//! and could not serve two projects at once.
 
 use std::collections::HashMap;
 use std::io;
@@ -100,13 +110,43 @@ fn poisoned() -> io::Error {
     io::Error::other("the preview server registry was poisoned")
 }
 
+/// The port this project prefers, derived from its root path.
+///
+/// A stable address matters more than a specific number: the user copies the
+/// URL into a browser and expects it to keep working. Hashing the root path
+/// gives every project its own port and gives the same project the same one on
+/// every run, with no state to persist and nothing to migrate.
+///
+/// The range is above the well-known and registered ports and below the top of
+/// the dynamic range. It overlaps the range Windows hands out for outbound
+/// connections, which is unavoidable for any port chosen in advance — hence
+/// the fallback in `bind` rather than a hard failure.
+fn preferred_port(root: &Path) -> u16 {
+    const FIRST: u16 = 49_152;
+    const COUNT: u16 = 16_000;
+
+    // FNV-1a: a few lines, no dependency, and well spread for short strings.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in root.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FIRST + (hash % u64::from(COUNT)) as u16
+}
+
 /// Bind a static file server to a loopback port and hand it to the runtime.
 ///
 /// `ServeDir` is what serves: it resolves an index for a directory, guesses
 /// content types, and — the reason it is worth a dependency — refuses a request
 /// that climbs out of the directory it was given.
 async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    // The project's preferred port first, then whatever is free. Binding is
+    // the only honest test of availability — checking and then binding leaves
+    // a gap another process can take.
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port(root))).await {
+        Ok(bound) => bound,
+        Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+    };
     let port = listener.local_addr()?.port();
 
     let files = tower_http::services::ServeDir::new(root).append_index_html_on_directories(true);
@@ -509,6 +549,63 @@ mod tests {
         let dir = scratch("dirname");
         std::fs::create_dir_all(dir.join("index.html")).expect("mkdir");
         assert_eq!(site_root(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole point: the same project gets the same address every run, so
+    /// a URL the user copied into a browser keeps working.
+    #[test]
+    fn a_project_prefers_the_same_port_every_time() {
+        let root = Path::new("/home/someone/projects/distribution-site");
+        assert_eq!(preferred_port(root), preferred_port(root));
+    }
+
+    /// And two projects do not collide, so both can preview at once.
+    #[test]
+    fn different_projects_prefer_different_ports() {
+        let a = preferred_port(Path::new("/home/someone/projects/alpha"));
+        let b = preferred_port(Path::new("/home/someone/projects/beta"));
+        assert_ne!(a, b);
+    }
+
+    /// Inside the dynamic range, so no privileged or registered port is asked
+    /// for, and never 0 — which would mean "any port" and defeat the purpose.
+    #[test]
+    fn the_preferred_port_is_in_the_dynamic_range() {
+        for name in ["a", "/", "/home/x/y", "C:\\Users\\x\\site", ""] {
+            let port = preferred_port(Path::new(name));
+            assert!(
+                (49_152..=65_151).contains(&port),
+                "{name:?} gave {port}, outside the dynamic range"
+            );
+        }
+    }
+
+    /// A taken port must not break the preview. Something else holding the
+    /// preferred port is ordinary — another program, or a second copy of this
+    /// app — so the server falls back to a free one instead of failing.
+    #[tokio::test]
+    async fn a_taken_preferred_port_falls_back() {
+        let dir = scratch("port-taken");
+        std::fs::write(dir.join("index.html"), "<h1>fallback</h1>").expect("write");
+
+        // Occupy the port this root would ask for, and hold it.
+        let blocker = tokio::net::TcpListener::bind(("127.0.0.1", preferred_port(&dir)))
+            .await
+            .expect("occupy the preferred port");
+
+        let servers = PreviewServers::default();
+        let url = servers.serve(11, &dir).await.expect("serve anyway");
+        let page = reqwest::get(&url)
+            .await
+            .expect("get")
+            .text()
+            .await
+            .expect("body");
+        assert!(page.contains("fallback"), "got {page:?}");
+
+        drop(blocker);
+        servers.stop(11);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
