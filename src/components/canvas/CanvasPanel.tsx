@@ -93,7 +93,15 @@ export function CanvasPanel() {
   const [serveAttempt, setServeAttempt] = useState(0);
 
   // A project that announces its own address is left to do so. One that does
-  // not is served here, and stops being served when this pane goes away.
+  // not is served here.
+  //
+  // The server deliberately outlives this pane. It used to be stopped on
+  // unmount, which made closing the preview kill it: reopening bound a fresh
+  // random port, so the address changed on every open, and any tab the user
+  // had opened on the old one was dead. `serve` already returns the running
+  // server's address for an unchanged root, so leaving it up is what makes
+  // reopening cheap and the URL stable. It is stopped when the project
+  // changes, or by the Stop control.
   useEffect(() => {
     if (projectId === null || appUrl) {
       setServed(null);
@@ -106,9 +114,26 @@ export function CanvasPanel() {
       .catch((e) => live && setServed({ url: null, reason: ipc.describeError(e) }));
     return () => {
       live = false;
-      void ipc.stopPreviewServer(projectId);
     };
   }, [projectId, appUrl, serveAttempt]);
+
+  // Switching project is the one case that must reclaim the port: that
+  // project's server is serving a directory the user has navigated away from.
+  //
+  // Deliberately not an effect cleanup keyed on `projectId`. A cleanup runs on
+  // unmount as well as on a dependency change, and this pane is unmounted
+  // whenever the preview is closed — so that form would have gone on stopping
+  // the server on close, which is the bug being fixed. Comparing against the
+  // previous id stops the outgoing project's server only when the project
+  // genuinely changed.
+  const servedProject = useRef<number | null>(null);
+  useEffect(() => {
+    const previous = servedProject.current;
+    if (previous !== null && previous !== projectId) {
+      void ipc.stopPreviewServer(previous);
+    }
+    servedProject.current = projectId;
+  }, [projectId]);
 
   // Anything that changes the project's files changes which page is served,
   // so all three are watched rather than only the first.
@@ -146,15 +171,20 @@ export function CanvasPanel() {
 
   // A dev server can stop at any time, and a frame that has already painted
   // would otherwise show that page for as long as the pane stayed open.
+  //
+  // `reachable` is reset to `null` whenever the address changes, not only when
+  // it becomes invalid. Without that, the previous address's answer was shown
+  // against the new one: a preview reopened on a new port kept the `false`
+  // from the old dead port and claimed nothing was running, while that exact
+  // URL served the page correctly in a browser. `null` means "not yet asked",
+  // which is the honest state until the first probe returns.
   useEffect(() => {
-    if (!valid) {
-      setReachable(null);
-      return;
-    }
+    setReachable(null);
+    if (!valid) return;
     void check();
     const timer = setInterval(() => void check(), PREVIEW_POLL_MS);
     return () => clearInterval(timer);
-  }, [check, valid]);
+  }, [check, valid, url]);
 
   // A start command that has just come up is the one moment the answer changes
   // faster than the poll would notice.
