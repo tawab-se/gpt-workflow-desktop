@@ -24,7 +24,7 @@ pub enum DetectError {
         source: std::io::Error,
     },
 
-    #[error("a project root cannot contain DevLoop's own data directory")]
+    #[error("a project root cannot contain DevAssist's own data directory")]
     ContainsAppData,
 }
 
@@ -41,7 +41,7 @@ pub struct SuggestedCommand {
 /// Confirms the path exists, is a directory, and canonicalises it.
 ///
 /// Rejects a root that is, or is an ancestor of, `app_data_dir` — registering
-/// DevLoop's own data directory (or a parent of it) as a project would let a
+/// DevAssist's own data directory (or a parent of it) as a project would let a
 /// later run write over the database and run logs it depends on.
 pub fn validate_root(path: &str, app_data_dir: &Path) -> Result<PathBuf, DetectError> {
     let raw = Path::new(path);

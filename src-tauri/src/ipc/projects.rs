@@ -117,7 +117,7 @@ pub fn create_project(
             "This folder is already in Archived projects. Restore it from the project switcher."
                 .into()
         } else {
-            "This project folder has already been added to DevLoop.".into()
+            "This project folder has already been added to DevAssist.".into()
         }));
     }
 

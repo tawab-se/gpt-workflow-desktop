@@ -23,7 +23,7 @@ use git2::{IndexAddOption, Repository, Signature, StatusOptions};
 use serde::{Deserialize, Serialize};
 
 /// Fallback identity when the repository has no `user.name`/`user.email`.
-const FALLBACK_NAME: &str = "DevLoop";
+const FALLBACK_NAME: &str = "DevAssist";
 const FALLBACK_EMAIL: &str = "devloop@local";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

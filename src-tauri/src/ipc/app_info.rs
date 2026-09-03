@@ -13,7 +13,7 @@ pub struct AppInfo {
     pub name: String,
     pub version: String,
     pub tauri_version: String,
-    /// The DevLoop data directory — database, logs, runs (section 6).
+    /// The DevAssist data directory — database, logs, runs (section 6).
     pub data_dir: String,
     /// Where the price table came from and how many models it prices (§17).
     pub price_table_source: String,

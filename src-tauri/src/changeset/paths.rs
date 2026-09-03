@@ -22,7 +22,7 @@ pub enum PathEscape {
     Absolute(String),
     #[error("`{0}` contains `..` and would leave the project root")]
     ParentComponent(String),
-    #[error("`{0}` is inside `.git`, which DevLoop never writes")]
+    #[error("`{0}` is inside `.git`, which DevAssist never writes")]
     GitInternal(String),
     #[error("`{0}` resolves outside the project root (a symlink points out of it)")]
     Symlink(String),
