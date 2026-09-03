@@ -175,12 +175,17 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         name: pending.name,
         initGit: false,
       });
+      // A folder that was archived comes back restored, with everything it
+      // already had. Its own app URL is the one the user or a previous run
+      // settled on, so the freshly detected default must not overwrite it.
+      const restored = get().archivedProjects.some((p) => p.id === created.id);
+
       // The stack's own address, so the field is right for the common case and
       // the user only edits it to choose a different port. Failing to set it
       // is not worth failing the import over: the field stays blank and the
       // first run fills it from what the server reports.
       let project = created;
-      if (pending.inspection.appUrl) {
+      if (pending.inspection.appUrl && !created.appUrl?.trim()) {
         const updated = await ipc
           .updateProject({
             id: created.id,
@@ -193,19 +198,31 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         if (updated) project = updated;
       }
       set((s) => ({
-        projects: [project, ...s.projects],
+        // Replace rather than prepend: a restored project may already be in
+        // the list, and adding it again would show the same folder twice.
+        projects: [project, ...s.projects.filter((p) => p.id !== project.id)],
+        // And it is no longer archived, so it must leave that list too.
+        archivedProjects: s.archivedProjects.filter((p) => p.id !== project.id),
         pendingImport: null,
         importing: false,
-        importStatus: `Project “${project.name}” added.`,
+        importStatus: restored
+          ? `Project “${project.name}” restored.`
+          : `Project “${project.name}” added.`,
       }));
       get().setActiveProjectId(project.id);
-      useLayoutStore
-        .getState()
-        .openProjectSettings(
-          project.id,
-          pending.inspection.isGit ? "commands" : "general",
-          pending.inspection.commands,
-        );
+      // A restored project keeps the commands it was archived with, so the
+      // settings sheet is not opened over it with freshly detected
+      // suggestions — that would offer to replace configuration the user
+      // already settled, for a project they are simply returning to.
+      if (!restored) {
+        useLayoutStore
+          .getState()
+          .openProjectSettings(
+            project.id,
+            pending.inspection.isGit ? "commands" : "general",
+            pending.inspection.commands,
+          );
+      }
       return project;
     } catch (e) {
       set({ error: ipc.describeError(e), importing: false });

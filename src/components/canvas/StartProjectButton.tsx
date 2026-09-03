@@ -144,8 +144,11 @@ export function StartProjectButton({
 
   if (plan === null) return null;
 
-  // Nothing is guessed for a project with no command: the honest answer names
-  // where to set one.
+  // A project with no start command is usually not misconfigured — it is a
+  // folder of HTML files, which this app serves itself. The old wording led
+  // with "set a start command", which sent the user to configure something
+  // their project has no use for; the page they asked for simply had not been
+  // written yet, or was found a moment later.
   if (plan.command === null) {
     return (
       <div className="flex flex-col items-center gap-2">
@@ -155,8 +158,8 @@ export function StartProjectButton({
           </Button>
         )}
         <p className="text-muted-foreground max-w-xs text-center text-xs">
-          A project with a page of its own is served here directly. One that
-          runs its own server needs a start command.
+          Ask for a page in the chat and it appears here — a project of HTML
+          files needs no command. Only one that runs its own dev server does.
         </p>
         <Button
           size="sm"

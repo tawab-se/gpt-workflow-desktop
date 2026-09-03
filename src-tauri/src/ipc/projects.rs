@@ -113,12 +113,43 @@ pub fn create_project(
     let root = detect::validate_root(&input.root_path, &data_dir).map_err(detect_error_to_ipc)?;
     let root_display = root.display().to_string();
     if let Some(existing) = db.with(|conn| projects::get_by_root(conn, &root_display))? {
-        return Err(IpcError::InvalidInput(if existing.archived {
-            "This folder is already in Archived projects. Restore it from the project switcher."
-                .into()
-        } else {
-            "This project folder has already been added to DevLoop.".into()
-        }));
+        if !existing.archived {
+            return Err(IpcError::InvalidInput(
+                "This project folder has already been added to DevLoop.".into(),
+            ));
+        }
+
+        // Adding a folder that is already archived restores it rather than
+        // refusing.
+        //
+        // The old message told the user to restore it from the project
+        // switcher, which no longer offers that — archiving became silent and
+        // the restore control went with it, so the advice named a path that
+        // does not exist and the project could not be recovered at all.
+        //
+        // Restoring is also what the action means: someone pointing the picker
+        // at a folder they archived is asking to work on it again, and its
+        // history, commands, and conversations are all still here. Creating a
+        // second row for the same directory would strand them.
+        db.with(|conn| projects::restore(conn, existing.id))?;
+        let restored = db
+            .with(|conn| projects::get(conn, existing.id))?
+            .ok_or_else(|| IpcError::NotFound(format!("project {}", existing.id)))?;
+
+        logging::audit(
+            &db,
+            Level::Info,
+            "projects",
+            "archived project restored by re-adding its folder",
+            Some(
+                &serde_json::json!({
+                    "id": restored.id,
+                    "name": restored.name,
+                })
+                .to_string(),
+            ),
+        );
+        return Ok(restored);
     }
 
     let is_git = if input.init_git {

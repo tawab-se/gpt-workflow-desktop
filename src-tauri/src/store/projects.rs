@@ -374,6 +374,77 @@ fn map_command(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectCommand> {
 mod tests {
     use super::*;
 
+    fn seeded() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// Re-adding an archived folder has to bring the same project back, not
+    /// create a second row for the same directory. Its conversations, runs and
+    /// commands all hang off the original id.
+    #[test]
+    fn restoring_keeps_the_original_project_and_its_id() {
+        let mut conn = seeded();
+        let created = insert(
+            &mut conn,
+            &NewProject {
+                name: "app",
+                root_path: "/tmp/app",
+                is_git: false,
+            },
+            |_| 600,
+            Shell::default_for_platform(),
+        )
+        .unwrap();
+
+        archive(&conn, created.id).unwrap();
+        let archived = get_by_root(&conn, "/tmp/app").unwrap().unwrap();
+        assert!(archived.archived, "archived first");
+        assert_eq!(archived.id, created.id);
+
+        restore(&conn, archived.id).unwrap();
+        let back = get_by_root(&conn, "/tmp/app").unwrap().unwrap();
+        assert!(!back.archived, "and restored");
+        assert_eq!(back.id, created.id, "the same project, not a new one");
+        assert_eq!(list(&conn).unwrap().len(), 1, "no duplicate row");
+    }
+
+    /// The commands a project was archived with survive, which is why
+    /// restoring is the right answer rather than adding it afresh.
+    #[test]
+    fn a_restored_project_still_has_its_commands() {
+        let mut conn = seeded();
+        let created = insert(
+            &mut conn,
+            &NewProject {
+                name: "app",
+                root_path: "/tmp/app2",
+                is_git: false,
+            },
+            |_| 600,
+            Shell::default_for_platform(),
+        )
+        .unwrap();
+        let mut commands = commands_for(&conn, created.id).unwrap();
+        for command in &mut commands {
+            if command.stage == Stage::Start {
+                command.command = Some("npm run dev -- --port 4100".to_owned());
+            }
+        }
+        upsert_commands(&mut conn, created.id, &commands).unwrap();
+
+        archive(&conn, created.id).unwrap();
+        restore(&conn, created.id).unwrap();
+
+        let start = commands_for(&conn, created.id)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.stage == Stage::Start)
+            .unwrap();
+        assert_eq!(start.command.as_deref(), Some("npm run dev -- --port 4100"));
+    }
+
     /// A stage command runs in front of every start, so the shell's own
     /// startup cost is on the critical path. `Powershell` was used on every
     /// platform, which added hundreds of milliseconds on Windows and named a
