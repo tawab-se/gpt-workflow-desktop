@@ -10,7 +10,21 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "devloop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# `rlib` only.
+#
+# Tauri's template also asks for `staticlib` and `cdylib`, which exist for its
+# mobile targets: an Android or iOS build loads the crate as a shared library
+# rather than linking a Rust binary. This project builds for desktop, where
+# `main.rs` uses the crate as an ordinary dependency and only `rlib` is read.
+#
+# Keeping `cdylib` broke `cargo test` on Windows. The test harness was linked
+# against the DLL form and then could not find `devloop_lib.dll` beside it,
+# which aborts before a single test runs — `STATUS_ENTRYPOINT_NOT_FOUND`,
+# exit code 0xc0000139. Linux links statically and never noticed.
+#
+# The `#[cfg_attr(mobile, tauri::mobile_entry_point)]` in `lib.rs` stays, so
+# restoring the other two is all that a future mobile target needs.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
