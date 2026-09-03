@@ -125,20 +125,52 @@ fn poisoned() -> io::Error {
 /// collision that the fallback in `bind` already handles.
 pub const PREVIEW_PORT: u16 = 55_000;
 
+/// Loopback listeners for `port`, one per address family.
+///
+/// Both are needed. A single IPv6 socket does not cover IPv4 here: tokio sets
+/// `IPV6_V6ONLY`, so `::1` alone is refused by anything asking for
+/// `127.0.0.1` — which a test proved by failing exactly that way.
+///
+/// IPv4 is bound first and is the one that must succeed, because it is the
+/// address every client can reach. IPv6 is added when available; a machine
+/// with the stack disabled still gets a working preview.
+async fn loopback_listeners(port: u16) -> io::Result<Vec<tokio::net::TcpListener>> {
+    let v4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    // The port is taken from the IPv4 socket, so asking for 0 still pairs the
+    // two on one number rather than binding two different ports.
+    let port = v4.local_addr()?.port();
+    let mut listeners = vec![v4];
+    if let Ok(v6) = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+        listeners.push(v6);
+    }
+    Ok(listeners)
+}
+
 /// Bind a static file server to a loopback port and hand it to the runtime.
 ///
 /// `ServeDir` is what serves: it resolves an index for a directory, guesses
 /// content types, and — the reason it is worth a dependency — refuses a request
 /// that climbs out of the directory it was given.
 async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
-    // The preview port first, then whatever is free. Binding is the only
-    // honest test of availability — checking and then binding leaves a gap
-    // another process can take.
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PREVIEW_PORT)).await {
+    // Bound on IPv6 loopback, which on both platforms this ships to also
+    // accepts IPv4 — so `::1` and `127.0.0.1` both answer.
+    //
+    // This is what made the preview fail on Windows while working on Linux.
+    // The URL says `localhost`, and Windows resolves that to `::1` before
+    // `127.0.0.1`, while Linux does the reverse. Bound only to `127.0.0.1`,
+    // the page loaded on Linux and was refused inside the Windows webview —
+    // which renders an empty frame. Pasting the same URL into a browser
+    // worked, because a browser retries the other address and an iframe does
+    // not, so the address looked fine while the preview stayed blank.
+    //
+    // The port is tried first and any free one accepted after: binding is the
+    // only honest test of availability, since checking and then binding
+    // leaves a gap another process can take.
+    let listeners = match loopback_listeners(PREVIEW_PORT).await {
         Ok(bound) => bound,
-        Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+        Err(_) => loopback_listeners(0).await?,
     };
-    let port = listener.local_addr()?.port();
+    let port = listeners[0].local_addr()?.port();
 
     let files = tower_http::services::ServeDir::new(root).append_index_html_on_directories(true);
     let app = axum::Router::new()
@@ -149,11 +181,17 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
         // project's secrets, which is the read the denylist exists to prevent.
         .layer(axum::middleware::from_fn(refuse_denylisted));
 
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { stop.cancelled().await })
-            .await;
-    });
+    // One task per listener, sharing the router and the stop token, so
+    // cancelling shuts both down together.
+    for listener in listeners {
+        let app = app.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { stop.cancelled().await })
+                .await;
+        });
+    }
 
     Ok(port)
 }
@@ -579,6 +617,40 @@ mod tests {
         // Only a project with no address of its own is served here.
         assert_eq!(shown("", &served), served);
         assert_eq!(shown("   ", &served), served);
+    }
+
+    /// The Windows failure this fix addresses.
+    ///
+    /// The URL says `localhost`. Windows resolves that to `::1` before
+    /// `127.0.0.1`; Linux does the reverse. A server bound only to
+    /// `127.0.0.1` therefore served fine on Linux and was refused inside the
+    /// Windows webview, which shows an empty frame — while the same URL
+    /// pasted into a browser worked, because a browser retries the other
+    /// address and an iframe does not.
+    ///
+    /// So both must answer. Asserted by connecting to each literal rather
+    /// than to `localhost`, whose resolution order is the thing under test.
+    #[tokio::test]
+    async fn both_loopback_families_answer() {
+        let dir = scratch("dual-stack");
+        std::fs::write(dir.join("index.html"), "<h1>both</h1>").expect("write");
+
+        let servers = PreviewServers::default();
+        let url = servers.serve(21, &dir).await.expect("serve");
+        let port: u16 = url.rsplit(':').next().expect("port").parse().expect("u16");
+
+        for host in ["127.0.0.1", "[::1]"] {
+            let page = reqwest::get(format!("http://{host}:{port}"))
+                .await
+                .unwrap_or_else(|e| panic!("{host} refused the connection: {e}"))
+                .text()
+                .await
+                .expect("body");
+            assert!(page.contains("both"), "{host} served {page:?}");
+        }
+
+        servers.stop(21);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A taken port must not break the preview. The port sits in the range
