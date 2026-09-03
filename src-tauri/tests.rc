@@ -1,0 +1,3 @@
+/* The manifest resource for test binaries. See tests-manifest.xml. */
+#define RT_MANIFEST 24
+1 RT_MANIFEST "tests-manifest.xml"

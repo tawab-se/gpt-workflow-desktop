@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!--
+    Common Controls v6, for test binaries only.
+
+    `tauri-build` embeds an equivalent manifest into the app, but it does so
+    with `cargo:rustc-link-arg-bins`, which reaches `devloop.exe` and nothing
+    else. Test harnesses link the same library — including the dialog code in
+    `rfd`, which imports `TaskDialogIndirect` — but got no manifest, so the
+    loader bound them to comctl32 v5, where that function does not exist. The
+    harness then died before `main` with STATUS_ENTRYPOINT_NOT_FOUND.
+
+    Keep this in step with tauri-build's `windows-app-manifest.xml`.
+  -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
