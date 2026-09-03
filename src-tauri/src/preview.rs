@@ -9,16 +9,17 @@
 //! Bound to `127.0.0.1`, so the project's files are reachable from this machine
 //! and nowhere else.
 //!
-//! The port is derived from the project's own root path, so the same project
-//! previews at the same address every time — across closing the pane and
-//! across restarting the app. Asking the operating system for a free port
-//! instead meant a new address on every launch, which invalidated any browser
-//! tab or bookmark the user had kept.
+//! One port, `PREVIEW_PORT`, for whichever project is being previewed. Only
+//! one ever is: the pane follows the selected project, every chat in a project
+//! shares it, and switching project stops the outgoing project's server. So
+//! the address is the same every time — across closing the pane, across
+//! restarting the app, and across projects — which is what makes a URL the
+//! user copied into a browser keep working.
 //!
-//! It is a preference, not a promise: if that port is taken — by another
-//! program, or by a second copy of this app — the OS picks a free one rather
-//! than the preview failing. A fixed port for every project could not do that,
-//! and could not serve two projects at once.
+//! It is still a preference rather than a promise. The port sits in the range
+//! Windows also draws on for outbound connections, so an unrelated program can
+//! be holding it; when that happens the OS picks a free one and the preview
+//! works at a different address, rather than failing outright.
 
 use std::collections::HashMap;
 use std::io;
@@ -110,29 +111,13 @@ fn poisoned() -> io::Error {
     io::Error::other("the preview server registry was poisoned")
 }
 
-/// The port this project prefers, derived from its root path.
+/// The port the preview asks for.
 ///
-/// A stable address matters more than a specific number: the user copies the
-/// URL into a browser and expects it to keep working. Hashing the root path
-/// gives every project its own port and gives the same project the same one on
-/// every run, with no state to persist and nothing to migrate.
-///
-/// The range is above the well-known and registered ports and below the top of
-/// the dynamic range. It overlaps the range Windows hands out for outbound
-/// connections, which is unavoidable for any port chosen in advance — hence
-/// the fallback in `bind` rather than a hard failure.
-fn preferred_port(root: &Path) -> u16 {
-    const FIRST: u16 = 49_152;
-    const COUNT: u16 = 16_000;
-
-    // FNV-1a: a few lines, no dependency, and well spread for short strings.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    FIRST + (hash % u64::from(COUNT)) as u16
-}
+/// A single number, because only one project is ever previewed at a time: the
+/// pane follows the selected project, and switching project stops the previous
+/// server. A stable, predictable address is worth more here than avoiding a
+/// collision that the fallback in `bind` already handles.
+pub const PREVIEW_PORT: u16 = 55_000;
 
 /// Bind a static file server to a loopback port and hand it to the runtime.
 ///
@@ -140,10 +125,10 @@ fn preferred_port(root: &Path) -> u16 {
 /// content types, and — the reason it is worth a dependency — refuses a request
 /// that climbs out of the directory it was given.
 async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
-    // The project's preferred port first, then whatever is free. Binding is
-    // the only honest test of availability — checking and then binding leaves
-    // a gap another process can take.
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port(root))).await {
+    // The preview port first, then whatever is free. Binding is the only
+    // honest test of availability — checking and then binding leaves a gap
+    // another process can take.
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PREVIEW_PORT)).await {
         Ok(bound) => bound,
         Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
     };
@@ -552,47 +537,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The whole point: the same project gets the same address every run, so
-    /// a URL the user copied into a browser keeps working.
-    #[test]
-    fn a_project_prefers_the_same_port_every_time() {
-        let root = Path::new("/home/someone/projects/distribution-site");
-        assert_eq!(preferred_port(root), preferred_port(root));
-    }
-
-    /// And two projects do not collide, so both can preview at once.
-    #[test]
-    fn different_projects_prefer_different_ports() {
-        let a = preferred_port(Path::new("/home/someone/projects/alpha"));
-        let b = preferred_port(Path::new("/home/someone/projects/beta"));
-        assert_ne!(a, b);
-    }
-
-    /// Inside the dynamic range, so no privileged or registered port is asked
-    /// for, and never 0 — which would mean "any port" and defeat the purpose.
-    #[test]
-    fn the_preferred_port_is_in_the_dynamic_range() {
-        for name in ["a", "/", "/home/x/y", "C:\\Users\\x\\site", ""] {
-            let port = preferred_port(Path::new(name));
-            assert!(
-                (49_152..=65_151).contains(&port),
-                "{name:?} gave {port}, outside the dynamic range"
-            );
-        }
-    }
-
-    /// A taken port must not break the preview. Something else holding the
-    /// preferred port is ordinary — another program, or a second copy of this
-    /// app — so the server falls back to a free one instead of failing.
+    /// A taken port must not break the preview. The port sits in the range
+    /// Windows also draws on for outbound connections, so an unrelated program
+    /// holding it is ordinary — the server falls back to a free one instead of
+    /// failing, and the preview still shows the page.
     #[tokio::test]
-    async fn a_taken_preferred_port_falls_back() {
+    async fn a_taken_port_falls_back_and_still_serves() {
         let dir = scratch("port-taken");
         std::fs::write(dir.join("index.html"), "<h1>fallback</h1>").expect("write");
 
-        // Occupy the port this root would ask for, and hold it.
-        let blocker = tokio::net::TcpListener::bind(("127.0.0.1", preferred_port(&dir)))
-            .await
-            .expect("occupy the preferred port");
+        // Hold the preview port for the duration of the attempt.
+        let blocker = tokio::net::TcpListener::bind(("127.0.0.1", PREVIEW_PORT)).await;
 
         let servers = PreviewServers::default();
         let url = servers.serve(11, &dir).await.expect("serve anyway");
