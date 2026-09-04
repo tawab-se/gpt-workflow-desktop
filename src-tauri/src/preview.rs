@@ -175,6 +175,20 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
     let files = tower_http::services::ServeDir::new(root).append_index_html_on_directories(true);
     let app = axum::Router::new()
         .fallback_service(files)
+        // Never cached.
+        //
+        // Every project is served from the same address, so switching from one
+        // static project to another changes what this server serves without
+        // changing a single byte of the URL. `ServeDir` sends `Last-Modified`
+        // and `ETag` and nothing else, so the webview was free to reuse the
+        // page it already had: the preview kept showing the previous project
+        // while the same address, opened in a browser, served the new one.
+        //
+        // The same applies after an apply or a revert, where the file changes
+        // underneath an unchanged URL. A preview is always meant to show what
+        // is on disk right now, and these files are local — so there is
+        // nothing to gain by caching them and a stale frame to lose.
+        .layer(axum::middleware::from_fn(no_store))
         // The document root can be the project root itself, so the same
         // denylist that keeps `.env` and `.git` from the model keeps them off
         // the wire. Without it, a page this server frames could fetch its own
@@ -194,6 +208,23 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
     }
 
     Ok(port)
+}
+
+/// Stamp every response as uncacheable.
+///
+/// `no-store` rather than `no-cache`: the latter still permits a stored copy
+/// revalidated by `ETag`, and a revalidation that returns 304 leaves the old
+/// page on screen — which is the failure this prevents.
+async fn no_store(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store, must-revalidate"),
+    );
+    response
 }
 
 /// Refuse a request for a path the secret denylist covers.
@@ -739,6 +770,47 @@ mod tests {
         servers.stop(52);
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    /// The preview must never be answered from cache.
+    ///
+    /// Every project is served from the same address, so a switch changes what
+    /// this server serves without changing the URL. Without `no-store` the
+    /// webview reused the page it already had and the preview showed the
+    /// previous project — while the same address in a browser served the new
+    /// one. `no-cache` would not do: it still allows a stored copy
+    /// revalidated by `ETag`, and a 304 leaves the old page on screen.
+    #[tokio::test]
+    async fn responses_forbid_caching() {
+        let dir = scratch("no-store");
+        std::fs::write(dir.join("index.html"), "<h1>fresh</h1>").expect("write");
+
+        let servers = PreviewServers::default();
+        let url = servers.serve(61, &dir).await.expect("serve");
+        let response = reqwest::get(&url).await.expect("get");
+        let cache_control = response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            cache_control.contains("no-store"),
+            "cache-control was {cache_control:?}"
+        );
+
+        // A query the pane appends to force a refetch must not affect which
+        // file is served, and must not reach the filesystem.
+        let busted = reqwest::get(format!("{url}/?devassist=61-2"))
+            .await
+            .expect("get with query")
+            .text()
+            .await
+            .expect("body");
+        assert!(busted.contains("fresh"), "served {busted:?}");
+
+        servers.stop(61);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A taken port must not break the preview. The port sits in the range

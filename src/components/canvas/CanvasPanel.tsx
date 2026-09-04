@@ -85,6 +85,26 @@ export function CanvasPanel() {
   // one the project or the user provided.
   const url = appUrl || served?.url || "";
   const valid = url.length > 0 && isHttpUrl(url);
+  /**
+   * What the frame is actually pointed at.
+   *
+   * Every static project is served from the same address, so switching from
+   * one to another leaves the URL byte-identical and the webview reuses the
+   * page it already has — the preview kept showing the previous project while
+   * that same address, opened in a browser, served the new one. Remounting the
+   * frame is not enough on its own: an unchanged `src` can still be answered
+   * from cache.
+   *
+   * So the address the frame is given carries the project and the reload
+   * counter. The server ignores the query, and it changes on exactly the two
+   * occasions the frame must refetch: a different project, and an explicit
+   * reload.
+   *
+   * Only for the app's own static server. A project that announces its own
+   * address is left exactly as it is, since a dev server may care what is
+   * appended to its URLs.
+   */
+  const frameUrl = !appUrl && served?.url ? `${url}${url.includes("?") ? "&" : "?"}devassist=${projectId ?? 0}-${reloadKey}` : url;
 
   /**
    * Bumped to ask the static server again.
@@ -478,7 +498,7 @@ export function CanvasPanel() {
                 // showed this because its own port differs, which changes
                 // `src` and remounts the frame anyway.
                 key={`${projectId ?? "none"}:${reloadKey}`}
-                src={url}
+                src={frameUrl}
                 title="Project preview"
                 // No `allow-top-navigation`: a framed page must not be able to
                 // navigate DevAssist's own webview away from the app. The rest is
