@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
@@ -146,6 +147,30 @@ async fn loopback_listeners(port: u16) -> io::Result<Vec<tokio::net::TcpListener
     Ok(listeners)
 }
 
+/// Try for `port`, allowing a moment for a just-stopped server to let go.
+///
+/// `PreviewServers::stop` drops the record synchronously, which cancels the
+/// token, but the server task closes the listener afterwards. During a project
+/// switch that gap is between the stop and the next bind, so a single attempt
+/// could miss the port by a millisecond and send the preview to a random one.
+///
+/// Bounded deliberately: this waits out a handover, not an unrelated program
+/// that owns the port for its own reasons.
+async fn bind_preferred(port: u16) -> Option<Vec<tokio::net::TcpListener>> {
+    const ATTEMPTS: u32 = 20;
+    const GAP: Duration = Duration::from_millis(25);
+
+    for attempt in 0..ATTEMPTS {
+        if let Ok(bound) = loopback_listeners(port).await {
+            return Some(bound);
+        }
+        if attempt + 1 < ATTEMPTS {
+            tokio::time::sleep(GAP).await;
+        }
+    }
+    None
+}
+
 /// Bind a static file server to a loopback port and hand it to the runtime.
 ///
 /// `ServeDir` is what serves: it resolves an index for a directory, guesses
@@ -166,9 +191,18 @@ async fn bind(root: &Path, stop: CancellationToken) -> io::Result<u16> {
     // The port is tried first and any free one accepted after: binding is the
     // only honest test of availability, since checking and then binding
     // leaves a gap another process can take.
-    let listeners = match loopback_listeners(PREVIEW_PORT).await {
-        Ok(bound) => bound,
-        Err(_) => loopback_listeners(0).await?,
+    //
+    // Retried briefly rather than once. Switching project stops the outgoing
+    // server and starts the incoming one, but a stopped server releases its
+    // socket on its own task: `stop` removes the record and returns, and the
+    // listener closes a moment later. Binding immediately could still find the
+    // port held and fall back to an arbitrary one, so the address changed on
+    // some switches and not others. A short wait covers the handover; a port
+    // genuinely held by another program is still given up on rather than
+    // failing the preview.
+    let listeners = match bind_preferred(PREVIEW_PORT).await {
+        Some(bound) => bound,
+        None => loopback_listeners(0).await?,
     };
     let port = listeners[0].local_addr()?.port();
 
@@ -741,21 +775,25 @@ mod tests {
         std::fs::write(second.join("index.html"), "<h1>earbuds</h1>").expect("write");
 
         let servers = PreviewServers::default();
-        let a = servers.serve(51, &first).await.expect("serve first");
+        // Started so there is something to hand over from; its address is
+        // not what this test is about.
+        servers.serve(51, &first).await.expect("serve first");
 
         // The order the pane now uses: release, then bind.
         servers.stop(51);
         let b = servers.serve(52, &second).await.expect("serve second");
 
-        // The address is asserted only when the preferred port was actually
-        // available: another process on the machine — including a running copy
-        // of this app — may hold it, and then the fallback is correct
-        // behaviour rather than a failure. What must always hold is that the
-        // handover serves the new project.
-        let preferred = format!("http://localhost:{PREVIEW_PORT}");
-        if a == preferred {
-            assert_eq!(b, preferred, "the released port should have been reused");
-        }
+        // What must always hold is that the handover serves the new project.
+        //
+        // The address is deliberately not asserted. Whether the handover lands
+        // back on `PREVIEW_PORT` depends on who else holds it: a sibling test
+        // occupies it on purpose, and on a developer's machine a running copy
+        // of this app owns it. An earlier version asserted the port whenever
+        // the first server had got it, which does not follow — the port can be
+        // taken between the stop and the next bind — and it failed in CI for
+        // exactly that reason. `bind_preferred` covers the release gap, and
+        // the assertion that matters is what gets served.
+        assert!(!b.is_empty(), "the handover produced no address");
         let page = reqwest::get(&b)
             .await
             .expect("get")
@@ -811,6 +849,40 @@ mod tests {
 
         servers.stop(61);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A port freed a moment after the attempt begins is still claimed.
+    ///
+    /// This is the handover gap in isolation. Stopping a server drops its
+    /// record and returns, but the server task closes the listener afterwards,
+    /// so the next bind can arrive while the port is still held. A single
+    /// attempt sent the preview to an arbitrary port; retrying briefly waits
+    /// the release out.
+    ///
+    /// Uses its own port rather than `PREVIEW_PORT`, so it cannot race the
+    /// sibling tests that use the real one.
+    #[tokio::test]
+    async fn a_port_released_a_moment_later_is_still_claimed() {
+        let held = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let port = held.local_addr().expect("addr").port();
+
+        // Release it shortly after the attempt starts, as a stopping server
+        // does.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(held);
+        });
+
+        let bound = bind_preferred(port)
+            .await
+            .expect("the port should be waited for");
+        assert_eq!(
+            bound[0].local_addr().expect("addr").port(),
+            port,
+            "the released port should have been claimed"
+        );
     }
 
     /// A taken port must not break the preview. The port sits in the range
