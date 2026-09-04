@@ -107,38 +107,50 @@ export function CanvasPanel() {
   // server's address for an unchanged root, so leaving it up is what makes
   // reopening cheap and the URL stable. It is stopped when the project
   // changes, or by the Stop control.
+  //
+  // Which project was last asked for is tracked in a ref rather than by an
+  // effect cleanup: a cleanup also runs on unmount, and this pane unmounts
+  // whenever the preview is closed, which would stop the server on close and
+  // churn the port on reopen.
+  const servedProject = useRef<number | null>(null);
   useEffect(() => {
     if (projectId === null || appUrl) {
       setServed(null);
       return;
     }
     let live = true;
-    void ipc
-      .startPreviewServer(projectId)
-      .then((result) => live && setServed(result))
-      .catch((e) => live && setServed({ url: null, reason: ipc.describeError(e) }));
+    // Discard the previous project's address before asking for this one.
+    //
+    // Without this the pane went on showing the old address for the moment
+    // between the switch and the new one arriving — and because the frame's
+    // key had already changed, it remounted onto that stale address and never
+    // remounted again once the real one came back. The result was a preview
+    // that visibly reloaded and still showed the previous project's page.
+    setServed(null);
+    // Stop the outgoing project's server before binding this one, and wait
+    // for it. Both projects want the same port, so starting first left the
+    // old server still holding it and the new one fell back to an arbitrary
+    // free port — the address changed on every switch, which is exactly what
+    // the fixed port exists to avoid. Released first, the port is free and
+    // the new project gets it.
+    const previous = servedProject.current;
+    servedProject.current = projectId;
+    void (async () => {
+      if (previous !== null && previous !== projectId) {
+        await ipc.stopPreviewServer(previous).catch(() => {});
+      }
+      if (!live) return;
+      try {
+        const result = await ipc.startPreviewServer(projectId);
+        if (live) setServed(result);
+      } catch (e) {
+        if (live) setServed({ url: null, reason: ipc.describeError(e) });
+      }
+    })();
     return () => {
       live = false;
     };
   }, [projectId, appUrl, serveAttempt]);
-
-  // Switching project is the one case that must reclaim the port: that
-  // project's server is serving a directory the user has navigated away from.
-  //
-  // Deliberately not an effect cleanup keyed on `projectId`. A cleanup runs on
-  // unmount as well as on a dependency change, and this pane is unmounted
-  // whenever the preview is closed — so that form would have gone on stopping
-  // the server on close, which is the bug being fixed. Comparing against the
-  // previous id stops the outgoing project's server only when the project
-  // genuinely changed.
-  const servedProject = useRef<number | null>(null);
-  useEffect(() => {
-    const previous = servedProject.current;
-    if (previous !== null && previous !== projectId) {
-      void ipc.stopPreviewServer(previous);
-    }
-    servedProject.current = projectId;
-  }, [projectId]);
 
   // Anything that changes the project's files changes which page is served,
   // so all three are watched rather than only the first.

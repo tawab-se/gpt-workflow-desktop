@@ -695,6 +695,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&second);
     }
 
+    /// Releasing the outgoing project's server first is what keeps the port.
+    ///
+    /// Two static projects both want `PREVIEW_PORT`. The pane used to start
+    /// the incoming server before its stop of the outgoing one had landed, so
+    /// the old server still held the port and the new one fell back to an
+    /// arbitrary free one — the address changed on every switch. Stopped
+    /// first, the port is free and the next project is served on it.
+    #[tokio::test]
+    async fn stopping_first_hands_the_port_to_the_next_project() {
+        let first = scratch("handover-a");
+        std::fs::write(first.join("index.html"), "<h1>laptops</h1>").expect("write");
+        let second = scratch("handover-b");
+        std::fs::write(second.join("index.html"), "<h1>earbuds</h1>").expect("write");
+
+        let servers = PreviewServers::default();
+        let a = servers.serve(51, &first).await.expect("serve first");
+
+        // The order the pane now uses: release, then bind.
+        servers.stop(51);
+        let b = servers.serve(52, &second).await.expect("serve second");
+
+        // The address is asserted only when the preferred port was actually
+        // available: another process on the machine — including a running copy
+        // of this app — may hold it, and then the fallback is correct
+        // behaviour rather than a failure. What must always hold is that the
+        // handover serves the new project.
+        let preferred = format!("http://localhost:{PREVIEW_PORT}");
+        if a == preferred {
+            assert_eq!(b, preferred, "the released port should have been reused");
+        }
+        let page = reqwest::get(&b)
+            .await
+            .expect("get")
+            .text()
+            .await
+            .expect("body");
+        assert!(
+            page.contains("earbuds") && !page.contains("laptops"),
+            "served {page:?}"
+        );
+
+        servers.stop(52);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
     /// A taken port must not break the preview. The port sits in the range
     /// Windows also draws on for outbound connections, so an unrelated program
     /// holding it is ordinary — the server falls back to a free one instead of
