@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ChevronRight, Gauge, Info, Keyboard, KeyRound, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ChevronRight, Gauge, Info, Keyboard, KeyRound, RefreshCw, RotateCcw, Search, SlidersHorizontal } from "lucide-react";
 
 import { SettingsGroup, SettingsShell, type ShellSection } from "@/components/settings/SettingsShell";
 import { ShortcutsTab } from "@/components/settings/ShortcutsTab";
@@ -147,6 +147,8 @@ export function AppSettingsWindow() {
   const active: AppSettingsSection = section ?? "provider";
 
   const [baseUrl, setBaseUrl] = useState("");
+  /** What the user has typed to narrow the model list. Display only. */
+  const [modelQuery, setModelQuery] = useState("");
   const [providerPreset, setProviderPreset] = useState<ProviderId>("openai");
   const [model, setModel] = useState("");
   const [utilityModel, setUtilityModel] = useState("");
@@ -161,6 +163,15 @@ export function AppSettingsWindow() {
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [clearKeyOpen, setClearKeyOpen] = useState(false);
+
+  // Filtering only. A provider can return a long list, and finding a name in
+  // it meant scrolling; this narrows what is drawn and nothing else.
+  const shownModels = useMemo(() => {
+    const all = modelChoices(providerPreset, availableModels, model);
+    const needle = modelQuery.trim().toLowerCase();
+    if (!needle) return all;
+    return all.filter((name) => name.toLowerCase().includes(needle));
+  }, [providerPreset, availableModels, model, modelQuery]);
 
   // Re-seed whenever the window opens, so a cancelled edit never lingers.
   useEffect(() => {
@@ -379,13 +390,46 @@ export function AppSettingsWindow() {
               <Select
                 value={model}
                 onValueChange={setModel}
+                // Cleared on open and on close, so reopening never starts with
+                // a filter left over from last time hiding models. The
+                // disabled test deliberately uses the full list, not the
+                // filtered one: a query that matches nothing must not disable
+                // the control the user is typing into.
+                onOpenChange={() => setModelQuery("")}
                 disabled={loadingModels || modelChoices(providerPreset, availableModels, model).length === 0}
               >
                 <SelectTrigger id="provider-model" className="w-full" aria-invalid={!model.trim()}>
                   <SelectValue placeholder={loadingModels ? "Loading models…" : "Choose a model"} />
                 </SelectTrigger>
                 <SelectContent>
-                  {modelChoices(providerPreset, availableModels, model).map((available) => (
+                  {/* Filtering only: the list, its order, and what choosing a
+                      model does are unchanged. `onKeyDown` stops Radix's own
+                      type-ahead from taking the keystrokes and moving the
+                      highlight instead of filling the field. */}
+                  <div className="p-1">
+                    <div className="relative">
+                      <Search
+                        className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
+                        strokeWidth={1.5}
+                      />
+                      <input
+                        value={modelQuery}
+                        onChange={(event) => setModelQuery(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Escape") event.stopPropagation();
+                        }}
+                        placeholder="Search models…"
+                        aria-label="Search models"
+                        className="border-input bg-background placeholder:text-muted-foreground focus-visible:ring-ring/50 h-8 w-full rounded-md border pl-7 pr-2 text-sm outline-none focus-visible:ring-[3px]"
+                      />
+                    </div>
+                  </div>
+                  {shownModels.length === 0 && (
+                    <p className="text-muted-foreground px-2 py-1.5 text-xs">
+                      No model matches that name.
+                    </p>
+                  )}
+                  {shownModels.map((available) => (
                     <SelectItem key={available} value={available}>{available}</SelectItem>
                   ))}
                 </SelectContent>

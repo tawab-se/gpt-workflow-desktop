@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Check, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, Search, Sparkles } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -40,6 +40,8 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
 
   const [fetched, setFetched] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
+  /** What the user has typed to narrow the list. Display only. */
+  const [query, setQuery] = useState("");
 
   const provider = settings?.provider ?? "openai";
   const model = settings?.model ?? "";
@@ -62,6 +64,15 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
     .filter(Boolean)
     .sort();
 
+  // Filtering only — the list, its order, and what selecting one does are
+  // unchanged. A provider can return a long list, and finding a name in it
+  // meant scrolling.
+  const shown = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return choices;
+    return choices.filter((name) => name.toLowerCase().includes(needle));
+  }, [choices, query]);
+
   async function choose(next: string) {
     if (!settings || next === settings.model) return;
     setSaving(true);
@@ -75,7 +86,9 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
   if (!settings) return null;
 
   return (
-    <DropdownMenu>
+    // The query is cleared whenever the menu opens or closes, so reopening
+    // never starts with a filter left over from last time hiding models.
+    <DropdownMenu onOpenChange={() => setQuery("")}>
       <DropdownMenuTrigger asChild>
         <Button
           size="sm"
@@ -90,7 +103,32 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" side="top" className="scrollbar-visible max-h-80 w-56 overflow-y-auto">
         <DropdownMenuLabel>Model</DropdownMenuLabel>
-        {choices.map((name) => (
+        {/* Typing here narrows the list below. `onKeyDown` stops the menu's
+            own type-ahead from stealing the keystrokes and moving the
+            highlight instead of filling the field; Escape still closes the
+            menu, which is why it is left to propagate. */}
+        <div className="px-1 py-1">
+          <div className="relative">
+            <Search
+              className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
+              strokeWidth={1.5}
+            />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") event.stopPropagation();
+              }}
+              placeholder="Search models…"
+              aria-label="Search models"
+              className="border-input bg-background placeholder:text-muted-foreground focus-visible:ring-ring/50 h-7 w-full rounded-md border pl-7 pr-2 text-xs outline-none focus-visible:ring-[3px]"
+            />
+          </div>
+        </div>
+        {shown.length === 0 && (
+          <p className="text-muted-foreground px-2 py-1.5 text-xs">No model matches that name.</p>
+        )}
+        {shown.map((name) => (
           <DropdownMenuItem key={name} onSelect={() => void choose(name)}>
             <span className="min-w-0 flex-1 truncate font-mono text-xs">{name}</span>
             {name === model && <Check className="text-primary size-3.5 shrink-0" strokeWidth={1.5} />}
